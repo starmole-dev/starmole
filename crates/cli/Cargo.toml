@@ -7,7 +7,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-iroh.workspace = true
+iroh = { workspace = true, features = ["unstable-net-report"] }
 tailormesh-core.workspace = true
 tailormesh-daemon.workspace = true
 tailormesh-proto-fwd.workspace = true

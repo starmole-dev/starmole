@@ -110,6 +110,8 @@ enum Command {
         #[arg(short, long, default_value_t = 1.0)]
         interval: f64,
     },
+    /// Report NAT type, public addresses and relay latency, like `tailscale netcheck`
+    Netcheck,
     /// Accept echo connections without a daemon, until interrupted
     Listen,
 }
@@ -224,6 +226,7 @@ async fn main() -> Result<()> {
                 ping_embedded(&dir, &peer, count, interval).await
             }
         }
+        Command::Netcheck => netcheck(&dir).await,
         Command::Listen => listen(&dir).await,
     }
 }
@@ -571,6 +574,65 @@ async fn ping_embedded(dir: &ConfigDir, peer: &str, count: u64, interval: f64) -
     .await;
 
     conn.close(0u32.into(), b"done");
+    ep.close().await;
+    Ok(())
+}
+
+async fn netcheck(dir: &ConfigDir) -> Result<()> {
+    use iroh::Watcher;
+
+    let config = dir.load_config()?;
+    // A throwaway key, so this doesn't compete with the daemon's identity.
+    let mut network = config.network;
+    network.port = None;
+    let ep = endpoint::builder(iroh::SecretKey::generate(), &network)?
+        .bind()
+        .await?;
+    let mut reports = ep.net_report();
+    let report = tokio::time::timeout(Duration::from_secs(15), reports.initialized())
+        .await
+        .context("no net report within 15s (are any relays reachable?)")?;
+    // The first report can be partial; give probes a moment to finish.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let report = reports.get().unwrap_or(report);
+
+    let yes_no = |b: bool| if b { "yes" } else { "no" };
+    let varies = |v: Option<bool>| match v {
+        Some(true) => "yes (hard NAT: the public port changes per destination)",
+        Some(false) => "no (easy NAT)",
+        None => "unknown",
+    };
+    println!(
+        "udp        ipv4 {}  ipv6 {}",
+        yes_no(report.udp_v4),
+        yes_no(report.udp_v6)
+    );
+    match report.global_v4 {
+        Some(addr) => println!("public v4  {addr}"),
+        None => println!("public v4  none"),
+    }
+    match report.global_v6 {
+        Some(addr) => println!("public v6  {addr}"),
+        None => println!("public v6  none"),
+    }
+    println!("varies v4  {}", varies(report.mapping_varies_by_dest_ipv4));
+    println!("varies v6  {}", varies(report.mapping_varies_by_dest_ipv6));
+    if report.captive_portal == Some(true) {
+        println!("captive portal detected");
+    }
+    match &report.preferred_relay {
+        Some(url) => println!("relay      {url}"),
+        None => println!("relay      none"),
+    }
+    let mut latencies: Vec<_> = report.relay_latency.iter().collect();
+    latencies.sort_by_key(|(_, _, d)| *d);
+    for (probe, url, latency) in latencies {
+        println!("  {latency:>8.1?}  {probe:?}  {url}");
+    }
+    println!("local addresses");
+    for addr in ep.addr().addrs.iter().filter(|a| !a.is_relay()) {
+        println!("  {addr}");
+    }
     ep.close().await;
     Ok(())
 }
