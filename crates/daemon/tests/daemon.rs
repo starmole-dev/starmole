@@ -205,3 +205,28 @@ async fn stale_socket_is_replaced() {
     assert!(path.exists());
     bind_socket(&path).await.unwrap();
 }
+
+#[tokio::test]
+async fn exec_through_socket() {
+    use tailormesh_proto_shell::exec::{self, ExecRequest};
+
+    let (a, _b) = pair(r#"["shell"]"#).await;
+    let request = Request::OpenStream {
+        peer: "b".into(),
+        alpn: exec::ALPN.to_vec(),
+    };
+    let (response, stream) = ipc::call(&a.socket, &request).await.unwrap();
+    assert_eq!(response, Response::StreamOpened);
+
+    let (recv, send) = stream.into_split();
+    let request = ExecRequest {
+        command: vec!["tr a-z A-Z; exit 2".into()],
+        env: vec![],
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = exec::run(recv, send, &request, &b"piped\n"[..], &mut out, &mut err)
+        .await
+        .unwrap();
+    assert_eq!(code, 2);
+    assert_eq!(out, b"PIPED\n");
+}

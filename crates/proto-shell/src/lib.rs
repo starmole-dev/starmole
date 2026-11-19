@@ -1,10 +1,12 @@
-//! `x/shell/1`: PTY sessions over a single framed QUIC stream.
+//! `x/shell/1`: PTY sessions over a single framed QUIC stream. See [`exec`] for
+//! `x/exec/1`, which runs commands without a PTY.
 //!
 //! The client opens a bi-stream and sends a [`ShellRequest`]; the server answers with a
 //! [`ShellReply`]. After `Ok`, the client sends [`ClientFrame`]s and the server sends
 //! [`ServerFrame`]s, ending with [`ServerFrame::Exit`].
 
 pub mod client;
+pub mod exec;
 pub mod server;
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,45 @@ pub const ALPN: &[u8] = b"x/shell/1";
 /// Environment variables a client passes on and a server accepts.
 fn is_forwarded_env(key: &str) -> bool {
     key == "LANG" || key == "COLORTERM" || key.starts_with("LC_")
+}
+
+/// This process's environment variables that pass [`is_forwarded_env`].
+fn forwarded_env() -> Vec<(String, String)> {
+    std::env::vars()
+        .filter(|(k, _)| is_forwarded_env(k))
+        .collect()
+}
+
+/// The user's shell: `$SHELL` if executable, else the password database entry.
+fn login_shell() -> String {
+    portable_pty::CommandBuilder::new_default_prog().get_shell()
+}
+
+/// Decodes frames on a separate task, since `read_frame` isn't cancel-safe and can't sit
+/// directly in a `select!`. The channel closes when the stream ends or a frame is bad.
+fn spawn_frame_reader<R, T>(mut recv: R) -> tokio::sync::mpsc::Receiver<T>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    T: serde::de::DeserializeOwned + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(async move {
+        loop {
+            match tailormesh_core::framing::read_frame(&mut recv).await {
+                Ok(Some(frame)) => {
+                    if tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::debug!("bad frame: {e:#}");
+                    break;
+                }
+            }
+        }
+    });
+    rx
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

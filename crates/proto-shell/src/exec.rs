@@ -1,0 +1,290 @@
+//! `x/exec/1`: runs a command without a PTY, with stdin, stdout and stderr kept apart
+//! and binary-safe, like ssh's exec mode. One framed bi-stream per command.
+//!
+//! The client sends an [`ExecRequest`], the server answers with a [`ShellReply`]. After
+//! `Ok`, the client sends [`ExecClientFrame`]s and the server sends [`ExecServerFrame`]s,
+//! ending with [`ExecServerFrame::Exit`]. The client keeps its side open until then;
+//! closing it early counts as a hangup and kills the command.
+
+use std::os::unix::process::ExitStatusExt;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use iroh::EndpointId;
+use iroh::endpoint::{Connection, SendStream};
+use iroh::protocol::{AcceptError, ProtocolHandler};
+use serde::{Deserialize, Serialize};
+use tailormesh_core::framing::{read_frame, write_frame};
+use tailormesh_core::policy::{Capability, Policy};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{ShellReply, forwarded_env, is_forwarded_env, login_shell, spawn_frame_reader};
+
+pub const ALPN: &[u8] = b"x/exec/1";
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to keep forwarding output after the command exits, for background
+/// processes that inherited its stdout or stderr.
+const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
+const CHUNK: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecRequest {
+    /// Run through the user's shell with `-c`, arguments joined with spaces, as ssh does.
+    pub command: Vec<String>,
+    /// Client environment to pass on. The server only accepts `LANG`, `LC_*` and
+    /// `COLORTERM`.
+    pub env: Vec<(String, String)>,
+}
+
+impl ExecRequest {
+    /// A request for `command` with the locale variables of this process.
+    pub fn new(command: Vec<String>) -> Self {
+        Self {
+            command,
+            env: forwarded_env(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecClientFrame {
+    Stdin(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// Closes the command's stdin.
+    StdinEof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecServerFrame {
+    Stdout(#[serde(with = "serde_bytes")] Vec<u8>),
+    Stderr(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// Exit code, or 128 + signal number if the command was killed.
+    Exit(i32),
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecServer {
+    policy: Arc<dyn Policy>,
+}
+
+impl ExecServer {
+    pub fn new(policy: Arc<dyn Policy>) -> Self {
+        Self { policy }
+    }
+}
+
+impl ProtocolHandler for ExecServer {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let peer = conn.remote_id();
+        while let Ok((send, recv)) = conn.accept_bi().await {
+            let policy = self.policy.clone();
+            tokio::spawn(async move {
+                if let Err(e) = serve(peer, policy.as_ref(), recv, send).await {
+                    tracing::warn!(peer = %peer.fmt_short(), "exec failed: {e:#}");
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Runs one command over a stream pair. Requires [`Capability::Shell`].
+///
+/// The command is killed if the client stops reading or the connection goes, even
+/// while its stdin is blocked on a command that doesn't read it.
+pub async fn serve<R>(
+    peer: EndpointId,
+    policy: &dyn Policy,
+    mut recv: R,
+    mut send: SendStream,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let request: ExecRequest = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut recv))
+        .await
+        .context("timed out waiting for exec request")??
+        .context("stream closed before exec request")?;
+
+    if !policy.authorize(&peer, &Capability::Shell) {
+        tracing::warn!(peer = %peer.fmt_short(), "exec denied");
+        write_frame(&mut send, &ShellReply::Denied).await?;
+        return Ok(());
+    }
+
+    let mut cmd = Command::new(login_shell());
+    cmd.arg("-c")
+        .arg(request.command.join(" "))
+        .envs(
+            request
+                .env
+                .iter()
+                .filter(|(k, _)| is_forwarded_env(k))
+                .cloned(),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(home) = std::env::var_os("HOME") {
+        cmd.current_dir(home);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            write_frame(&mut send, &ShellReply::Error(e.to_string())).await?;
+            return Err(e.into());
+        }
+    };
+    write_frame(&mut send, &ShellReply::Ok).await?;
+    tracing::info!(peer = %peer.fmt_short(), command = ?request.command, "exec started");
+
+    let stdin = child.stdin.take().expect("stdin is piped");
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+
+    let mut hangup = spawn_stdin_writer(recv, stdin);
+    let (out_tx, mut output) = mpsc::channel(32);
+    spawn_pipe_reader(stdout, out_tx.clone(), ExecServerFrame::Stdout);
+    spawn_pipe_reader(stderr, out_tx, ExecServerFrame::Stderr);
+
+    let mut exit_code = None;
+    let mut output_done = false;
+    let drain = tokio::time::sleep(Duration::MAX);
+    tokio::pin!(drain);
+
+    while exit_code.is_none() || !output_done {
+        tokio::select! {
+            _ = &mut hangup => bail!("client disconnected"),
+            _ = send.stopped() => bail!("client stopped reading"),
+            frame = output.recv(), if !output_done => match frame {
+                Some(frame) => write_frame(&mut send, &frame).await?,
+                None => output_done = true,
+            },
+            status = child.wait(), if exit_code.is_none() => {
+                let status = status?;
+                exit_code = Some(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+                drain.as_mut().reset(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
+            }
+            () = &mut drain => break,
+        }
+    }
+
+    let code = exit_code.expect("loop only ends after exit");
+    write_frame(&mut send, &ExecServerFrame::Exit(code)).await?;
+    tracing::info!(peer = %peer.fmt_short(), code, "exec ended");
+    Ok(())
+}
+
+/// Feeds client frames into the command's stdin. Writing here, rather than in the main
+/// loop, means a command that doesn't read stdin only stalls the client's input, not
+/// the output. The returned receiver resolves when the client stream ends.
+fn spawn_stdin_writer<R>(recv: R, stdin: ChildStdin) -> oneshot::Receiver<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let mut frames = spawn_frame_reader(recv);
+    let (gone_tx, gone_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut stdin = Some(stdin);
+        while let Some(frame) = frames.recv().await {
+            match frame {
+                ExecClientFrame::Stdin(data) => {
+                    if let Some(pipe) = stdin.as_mut()
+                        && pipe.write_all(&data).await.is_err()
+                    {
+                        stdin = None;
+                    }
+                }
+                ExecClientFrame::StdinEof => stdin = None,
+            }
+        }
+        let _ = gone_tx.send(());
+    });
+    gone_rx
+}
+
+fn spawn_pipe_reader<P>(
+    mut pipe: P,
+    tx: mpsc::Sender<ExecServerFrame>,
+    frame: fn(Vec<u8>) -> ExecServerFrame,
+) where
+    P: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; CHUNK];
+        while let Ok(n @ 1..) = pipe.read(&mut buf).await {
+            if tx.send(frame(buf[..n].to_vec())).await.is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// Runs `request` against the server on `recv`/`send`, copying `stdin` to the command
+/// and its output to `stdout`/`stderr`. Returns the remote exit code.
+pub async fn run<R, W, I, O, E>(
+    mut recv: R,
+    mut send: W,
+    request: &ExecRequest,
+    stdin: I,
+    mut stdout: O,
+    mut stderr: E,
+) -> Result<i32>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+    I: AsyncRead + Unpin + Send + 'static,
+    O: AsyncWrite + Unpin,
+    E: AsyncWrite + Unpin,
+{
+    write_frame(&mut send, request).await?;
+    let reply: ShellReply = read_frame(&mut recv)
+        .await?
+        .context("server closed the stream before replying")?;
+    match reply {
+        ShellReply::Ok => {}
+        ShellReply::Denied => bail!("exec denied"),
+        ShellReply::Error(e) => bail!("server failed to run command: {e}"),
+    }
+
+    let writer = tokio::spawn(forward_stdin(send, stdin));
+    let result = loop {
+        match read_frame(&mut recv).await? {
+            Some(ExecServerFrame::Stdout(data)) => {
+                stdout.write_all(&data).await?;
+                stdout.flush().await?;
+            }
+            Some(ExecServerFrame::Stderr(data)) => {
+                stderr.write_all(&data).await?;
+                stderr.flush().await?;
+            }
+            Some(ExecServerFrame::Exit(code)) => break Ok(code),
+            None => break Err(anyhow!("connection closed without exit status")),
+        }
+    };
+    writer.abort();
+    result
+}
+
+async fn forward_stdin<W, I>(mut send: W, mut stdin: I) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+    I: AsyncRead + Unpin,
+{
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        match stdin.read(&mut buf).await? {
+            0 => break,
+            n => write_frame(&mut send, &ExecClientFrame::Stdin(buf[..n].to_vec())).await?,
+        }
+    }
+    write_frame(&mut send, &ExecClientFrame::StdinEof).await?;
+    // Keep `send` open: the server treats a closed stream as a hangup. The task is
+    // aborted once the exit status arrives.
+    std::future::pending().await
+}

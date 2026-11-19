@@ -5,7 +5,7 @@ use tailormesh_core::framing::{read_frame, write_frame};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::{ClientFrame, ServerFrame, ShellReply, ShellRequest, is_forwarded_env};
+use crate::{ClientFrame, ServerFrame, ShellReply, ShellRequest, forwarded_env};
 
 /// Runs a session against the server on `recv`/`send`, copying `input` to the remote
 /// PTY and remote output to `output`. `resizes` delivers terminal size changes.
@@ -82,14 +82,11 @@ where
 /// Builds a request for the current terminal: `$TERM`, size, and locale variables.
 pub fn request_for_terminal(command: Option<Vec<String>>) -> ShellRequest {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-    let env = std::env::vars()
-        .filter(|(k, _)| is_forwarded_env(k))
-        .collect();
     ShellRequest {
         term: std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into()),
         cols,
         rows,
-        env,
+        env: forwarded_env(),
         command,
     }
 }

@@ -12,7 +12,10 @@ use tailormesh_core::policy::{Capability, Policy};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
-use crate::{ClientFrame, ServerFrame, ShellReply, ShellRequest, is_forwarded_env};
+use crate::{
+    ClientFrame, ServerFrame, ShellReply, ShellRequest, is_forwarded_env, login_shell,
+    spawn_frame_reader,
+};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to keep forwarding output after the child exits, for processes that
@@ -96,8 +99,7 @@ impl Pty {
 
         let mut cmd = CommandBuilder::new_default_prog();
         if let Some(command) = &request.command {
-            let shell = cmd.get_shell();
-            cmd = CommandBuilder::new(shell);
+            cmd = CommandBuilder::new(login_shell());
             cmd.args(["-c", &command.join(" ")]);
             if let Some(home) = std::env::var_os("HOME") {
                 cmd.cwd(home);
@@ -221,30 +223,4 @@ fn spawn_writer(mut writer: Box<dyn Write + Send>) -> mpsc::UnboundedSender<Vec<
         }
     });
     tx
-}
-
-/// Decodes client frames on a separate task, since `read_frame` isn't cancel-safe and
-/// can't sit directly in a `select!`. The channel closes when the client stream ends.
-fn spawn_frame_reader<R>(mut recv: R) -> mpsc::Receiver<ClientFrame>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    let (tx, rx) = mpsc::channel(32);
-    tokio::spawn(async move {
-        loop {
-            match read_frame(&mut recv).await {
-                Ok(Some(frame)) => {
-                    if tx.send(frame).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    tracing::debug!("bad client frame: {e:#}");
-                    break;
-                }
-            }
-        }
-    });
-    rx
 }

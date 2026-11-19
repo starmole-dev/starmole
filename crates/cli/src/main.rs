@@ -54,6 +54,15 @@ enum Command {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Run a command on a peer without a PTY, like `ssh host cmd`. Works as
+    /// `rsync -e "x exec"` or `GIT_SSH_COMMAND="x exec"`.
+    Exec {
+        /// Peer alias or node id
+        peer: String,
+        /// Command and arguments, joined with spaces and run by the remote shell
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Show peers and connection paths
     Status,
     /// Measure round-trip time to a peer and show the path in use
@@ -138,6 +147,10 @@ async fn main() -> Result<()> {
         Command::Shell { peer, command } => {
             let code = shell(&socket, peer, command).await?;
             // Exit right away: tokio's stdin reader may still be blocked on a read.
+            std::process::exit(code);
+        }
+        Command::Exec { peer, command } => {
+            let code = exec(&socket, peer, command).await?;
             std::process::exit(code);
         }
         Command::Status => status(&socket).await,
@@ -255,20 +268,39 @@ async fn peer_add(
     Ok(())
 }
 
-async fn shell(socket: &Path, peer: String, command: Vec<String>) -> Result<i32> {
+/// Asks the daemon for a stream to `peer` on `alpn`.
+async fn open_stream(socket: &Path, peer: String, alpn: &[u8]) -> Result<tokio::net::UnixStream> {
     let request = Request::OpenStream {
         peer,
-        alpn: tailormesh_proto_shell::ALPN.to_vec(),
+        alpn: alpn.to_vec(),
     };
-    let (response, stream) = ipc::call(socket, &request).await?;
-    match response {
-        Response::StreamOpened => {}
-        Response::Error(e) => bail!("{e}"),
-        other => bail!("unexpected response from daemon: {other:?}"),
+    match ipc::call(socket, &request).await? {
+        (Response::StreamOpened, stream) => Ok(stream),
+        (Response::Error(e), _) => bail!("{e}"),
+        (other, _) => bail!("unexpected response from daemon: {other:?}"),
     }
-    let (recv, send) = stream.into_split();
+}
+
+async fn shell(socket: &Path, peer: String, command: Vec<String>) -> Result<i32> {
+    let (recv, send) = open_stream(socket, peer, tailormesh_proto_shell::ALPN)
+        .await?
+        .into_split();
     let command = (!command.is_empty()).then_some(command);
     tailormesh_proto_shell::client::run_terminal(recv, send, command).await
+}
+
+async fn exec(socket: &Path, peer: String, command: Vec<String>) -> Result<i32> {
+    use tailormesh_proto_shell::exec;
+    let (recv, send) = open_stream(socket, peer, exec::ALPN).await?.into_split();
+    exec::run(
+        recv,
+        send,
+        &exec::ExecRequest::new(command),
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        tokio::io::stderr(),
+    )
+    .await
 }
 
 async fn status(socket: &Path) -> Result<()> {

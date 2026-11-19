@@ -19,6 +19,7 @@ use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::guard::Guarded;
 use tailormesh_core::policy::{AllowlistPolicy, Capability, Policy};
 use tailormesh_core::{endpoint, keyfile};
+use tailormesh_proto_shell::exec::ExecServer;
 use tailormesh_proto_shell::server::ShellServer;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
@@ -76,7 +77,11 @@ impl Daemon {
             .accept(echo::ALPN, Guarded::new(Echo, shared.clone()))
             .accept(
                 tailormesh_proto_shell::ALPN,
-                Guarded::new(ShellServer::new(shared.clone()), shared),
+                Guarded::new(ShellServer::new(shared.clone()), shared.clone()),
+            )
+            .accept(
+                tailormesh_proto_shell::exec::ALPN,
+                Guarded::new(ExecServer::new(shared.clone()), shared),
             )
             .spawn();
 
