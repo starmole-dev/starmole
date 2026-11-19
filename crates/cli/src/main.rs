@@ -1,13 +1,14 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use iroh::protocol::Router;
-use tailormesh_core::config::ConfigDir;
+use tailormesh_core::config::{Config, ConfigDir};
 use tailormesh_core::echo::{self, Echo};
 use tailormesh_core::network::NetworkId;
-use tailormesh_core::{addr, endpoint, keyfile};
+use tailormesh_core::{EndpointId, addr, endpoint, keyfile};
+use tailormesh_daemon::ipc::{self, Request, Response};
 
 #[derive(Parser)]
 #[command(
@@ -18,6 +19,10 @@ struct Cli {
     /// Config directory [default: $XDG_CONFIG_HOME/x]
     #[arg(long, global = true, env = "X_CONFIG_DIR")]
     config_dir: Option<PathBuf>,
+
+    /// Daemon socket [default: $XDG_RUNTIME_DIR/x/daemon.sock]
+    #[arg(long, global = true, env = "X_SOCKET")]
+    socket: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -34,8 +39,23 @@ enum Command {
         #[command(subcommand)]
         command: NetCommand,
     },
-    /// Accept echo connections until interrupted
-    Listen,
+    /// Peer management
+    Peer {
+        #[command(subcommand)]
+        command: PeerCommand,
+    },
+    /// Run the daemon in the foreground
+    Daemon,
+    /// Open a shell on a peer, or run a command there
+    Shell {
+        /// Peer alias or node id
+        peer: String,
+        /// Command to run instead of an interactive shell
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Show peers and connection paths
+    Status,
     /// Measure round-trip time to a peer and show the path in use
     Ping {
         /// Peer alias or node id
@@ -47,12 +67,26 @@ enum Command {
         #[arg(short, long, default_value_t = 1.0)]
         interval: f64,
     },
+    /// Accept echo connections without a daemon, until interrupted
+    Listen,
 }
 
 #[derive(Subcommand)]
 enum NetCommand {
     /// Generate a network keypair (once per network)
     Init,
+}
+
+#[derive(Subcommand)]
+enum PeerCommand {
+    /// Add a peer to config.toml and reload the daemon
+    Add {
+        name: String,
+        node: EndpointId,
+        /// Capabilities to grant: shell, forward
+        #[arg(long, value_delimiter = ',')]
+        caps: Vec<String>,
+    },
 }
 
 const CONFIG_TEMPLATE: &str = r#"# [network]
@@ -68,17 +102,27 @@ const CONFIG_TEMPLATE: &str = r#"# [network]
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let default_level = if matches!(cli.command, Command::Daemon) {
+        "info"
+    } else {
+        "warn"
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| default_level.into()),
         )
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
     let dir = match cli.config_dir {
         Some(path) => ConfigDir::new(path),
         None => ConfigDir::default_location()?,
+    };
+    let socket = match cli.socket {
+        Some(path) => path,
+        None => ipc::default_socket_path()?,
     };
 
     match cli.command {
@@ -87,22 +131,38 @@ async fn main() -> Result<()> {
         Command::Net {
             command: NetCommand::Init,
         } => net_init(&dir),
-        Command::Listen => listen(&dir).await,
+        Command::Peer {
+            command: PeerCommand::Add { name, node, caps },
+        } => peer_add(&dir, &socket, &name, node, &caps).await,
+        Command::Daemon => tailormesh_daemon::run(dir, socket).await,
+        Command::Shell { peer, command } => {
+            let code = shell(&socket, peer, command).await?;
+            // Exit right away: tokio's stdin reader may still be blocked on a read.
+            std::process::exit(code);
+        }
+        Command::Status => status(&socket).await,
         Command::Ping {
             peer,
             count,
             interval,
-        } => ping(&dir, &peer, count, interval).await,
+        } => {
+            if tokio::net::UnixStream::connect(&socket).await.is_ok() {
+                ping_via_daemon(&socket, &peer, count, interval).await
+            } else {
+                ping_embedded(&dir, &peer, count, interval).await
+            }
+        }
+        Command::Listen => listen(&dir).await,
     }
 }
 
 fn init(dir: &ConfigDir) -> Result<()> {
-    let identity = dir.identity_key();
-    let (key, created) = keyfile::load_or_create(&identity)?;
+    let key_path = dir.identity_key();
+    let (key, created) = keyfile::load_or_create(&key_path)?;
     if created {
-        eprintln!("created {}", identity.display());
+        eprintln!("created {}", key_path.display());
     } else {
-        eprintln!("identity already exists at {}", identity.display());
+        eprintln!("identity already exists at {}", key_path.display());
     }
     let config = dir.config_file();
     if !config.exists() {
@@ -117,7 +177,7 @@ fn init(dir: &ConfigDir) -> Result<()> {
 fn load_identity(dir: &ConfigDir) -> Result<iroh::SecretKey> {
     let path = dir.identity_key();
     if !path.exists() {
-        anyhow::bail!("no identity at {}, run `x init` first", path.display());
+        bail!("no identity at {}, run `x init` first", path.display());
     }
     keyfile::read(&path)
 }
@@ -153,6 +213,176 @@ fn net_init(dir: &ConfigDir) -> Result<()> {
     Ok(())
 }
 
+/// Returns `config` with a `[[peer]]` block appended, after checking the result parses.
+fn append_peer(config: &str, name: &str, node: EndpointId, caps: &[String]) -> Result<String> {
+    let caps = caps
+        .iter()
+        .map(|c| format!("{c:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut text = config.to_string();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&format!(
+        "\n[[peer]]\nname = {name:?}\nnode = \"{node}\"\ncaps = [{caps}]\n"
+    ));
+    Config::parse(&text)?;
+    Ok(text)
+}
+
+async fn peer_add(
+    dir: &ConfigDir,
+    socket: &Path,
+    name: &str,
+    node: EndpointId,
+    caps: &[String],
+) -> Result<()> {
+    let path = dir.config_file();
+    let current = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let updated = append_peer(&current, name, node, caps)?;
+    std::fs::write(&path, updated).with_context(|| format!("writing {}", path.display()))?;
+    eprintln!("added {name} to {}", path.display());
+
+    match ipc::request(socket, &Request::Reload).await {
+        Ok(_) => eprintln!("daemon reloaded"),
+        Err(_) => eprintln!("daemon not running; it will pick this up on start"),
+    }
+    Ok(())
+}
+
+async fn shell(socket: &Path, peer: String, command: Vec<String>) -> Result<i32> {
+    let request = Request::OpenStream {
+        peer,
+        alpn: tailormesh_proto_shell::ALPN.to_vec(),
+    };
+    let (response, stream) = ipc::call(socket, &request).await?;
+    match response {
+        Response::StreamOpened => {}
+        Response::Error(e) => bail!("{e}"),
+        other => bail!("unexpected response from daemon: {other:?}"),
+    }
+    let (recv, send) = stream.into_split();
+    let command = (!command.is_empty()).then_some(command);
+    tailormesh_proto_shell::client::run_terminal(recv, send, command).await
+}
+
+async fn status(socket: &Path) -> Result<()> {
+    let Response::Status(status) = ipc::request(socket, &Request::Status).await? else {
+        bail!("unexpected response from daemon");
+    };
+    println!("node    {}", status.node);
+    match status.network {
+        Some(net) => println!("network {net}"),
+        None => println!("network (none)"),
+    }
+    if status.peers.is_empty() {
+        println!("no peers");
+        return Ok(());
+    }
+    let width = status
+        .peers
+        .iter()
+        .filter_map(|p| p.name.as_ref())
+        .map(String::len)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    for peer in &status.peers {
+        let name = peer.name.as_deref().unwrap_or("-");
+        let state = match (&peer.path, peer.rtt_micros) {
+            (Some(path), Some(rtt)) => format!("{path} ({:.1?})", Duration::from_micros(rtt)),
+            (Some(path), None) => path.clone(),
+            (None, _) => "not connected".into(),
+        };
+        println!("{name:<width$}  {}  {state}", peer.node.fmt_short());
+    }
+    Ok(())
+}
+
+/// Sends `count` pings `interval` seconds apart, printing each reply and a summary.
+/// `ping` returns the round-trip time and the path in use.
+async fn ping_loop<F, Fut>(count: u64, interval: f64, mut ping: F)
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = Result<(Duration, String)>>,
+{
+    let mut ticker = tokio::time::interval(Duration::from_secs_f64(interval));
+    let mut rtts = Vec::new();
+    for seq in 0..count {
+        ticker.tick().await;
+        match ping(seq).await {
+            Ok((rtt, path)) => {
+                println!("seq={seq} rtt={rtt:.1?} path={path}");
+                rtts.push(rtt);
+            }
+            Err(e) => println!("seq={seq} error: {e:#}"),
+        }
+    }
+
+    if let (Some(min), Some(max)) = (rtts.iter().min(), rtts.iter().max()) {
+        let avg = rtts.iter().sum::<Duration>() / rtts.len() as u32;
+        println!(
+            "{}/{count} replies, rtt min/avg/max = {min:.1?}/{avg:.1?}/{max:.1?}",
+            rtts.len()
+        );
+    } else {
+        println!("0/{count} replies");
+    }
+}
+
+async fn ping_via_daemon(socket: &Path, peer: &str, count: u64, interval: f64) -> Result<()> {
+    ping_loop(count, interval, |seq| async move {
+        let request = Request::Ping {
+            peer: peer.into(),
+            seq,
+        };
+        match ipc::request(socket, &request).await? {
+            Response::Pong { rtt_micros, path } => Ok((Duration::from_micros(rtt_micros), path)),
+            other => bail!("unexpected response: {other:?}"),
+        }
+    })
+    .await;
+    Ok(())
+}
+
+async fn ping_embedded(dir: &ConfigDir, peer: &str, count: u64, interval: f64) -> Result<()> {
+    let key = load_identity(dir)?;
+    let config = dir.load_config()?;
+    let target = config.resolve_peer(peer)?;
+    let ep = endpoint::builder(key, &config.network).bind().await?;
+
+    let start = Instant::now();
+    let conn = match ep.connect(target, echo::ALPN).await {
+        Ok(conn) => conn,
+        Err(e) => {
+            ep.close().await;
+            return Err(e).with_context(|| format!("connecting to {}", target.fmt_short()));
+        }
+    };
+    println!(
+        "connected to {} in {:.0?} via {}",
+        target.fmt_short(),
+        start.elapsed(),
+        echo::selected_path(&conn)
+    );
+
+    let conn_ref = &conn;
+    ping_loop(count, interval, |seq| async move {
+        let rtt = echo::ping(conn_ref, seq).await?;
+        Ok((rtt, echo::selected_path(conn_ref).to_string()))
+    })
+    .await;
+
+    conn.close(0u32.into(), b"done");
+    ep.close().await;
+    Ok(())
+}
+
 async fn listen(dir: &ConfigDir) -> Result<()> {
     let key = load_identity(dir)?;
     let config = dir.load_config()?;
@@ -176,49 +406,45 @@ async fn listen(dir: &ConfigDir) -> Result<()> {
     Ok(())
 }
 
-async fn ping(dir: &ConfigDir, peer: &str, count: u64, interval: f64) -> Result<()> {
-    let key = load_identity(dir)?;
-    let config = dir.load_config()?;
-    let target = config.resolve_peer(peer)?;
-    let ep = endpoint::builder(key, &config.network).bind().await?;
+#[cfg(test)]
+mod tests {
+    use iroh::SecretKey;
 
-    let start = Instant::now();
-    let conn = ep
-        .connect(target, echo::ALPN)
-        .await
-        .with_context(|| format!("connecting to {}", target.fmt_short()))?;
-    println!(
-        "connected to {} in {:.0?} via {}",
-        target.fmt_short(),
-        start.elapsed(),
-        echo::selected_path(&conn)
-    );
+    use super::*;
 
-    let mut ticker = tokio::time::interval(Duration::from_secs_f64(interval));
-    let mut rtts = Vec::new();
-    for seq in 0..count {
-        ticker.tick().await;
-        match echo::ping(&conn, seq).await {
-            Ok(rtt) => {
-                println!(
-                    "seq={seq} rtt={rtt:.1?} path={}",
-                    echo::selected_path(&conn)
-                );
-                rtts.push(rtt);
-            }
-            Err(e) => println!("seq={seq} error: {e:#}"),
-        }
+    fn node() -> EndpointId {
+        SecretKey::generate().public()
     }
 
-    if let (Some(min), Some(max)) = (rtts.iter().min(), rtts.iter().max()) {
-        let avg = rtts.iter().sum::<Duration>() / rtts.len() as u32;
-        println!(
-            "{}/{count} replies, rtt min/avg/max = {min:.1?}/{avg:.1?}/{max:.1?}",
-            rtts.len()
-        );
+    #[test]
+    fn append_to_template_keeps_comments() {
+        let n = node();
+        let text = append_peer(CONFIG_TEMPLATE, "laptop", n, &["shell".into()]).unwrap();
+        assert!(text.starts_with(CONFIG_TEMPLATE));
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.resolve_peer("laptop").unwrap(), n);
     }
 
-    conn.close(0u32.into(), b"done");
-    ep.close().await;
-    Ok(())
+    #[test]
+    fn append_to_empty_and_unterminated_configs() {
+        assert!(append_peer("", "a", node(), &[]).is_ok());
+        let text = append_peer("[network]\nrelays = []", "a", node(), &[]).unwrap();
+        assert!(Config::parse(&text).is_ok());
+    }
+
+    #[test]
+    fn append_rejects_unknown_cap() {
+        assert!(append_peer("", "a", node(), &["root".into()]).is_err());
+    }
+
+    #[test]
+    fn append_rejects_duplicate_name() {
+        let text = append_peer("", "a", node(), &[]).unwrap();
+        assert!(append_peer(&text, "a", node(), &[]).is_err());
+    }
+
+    #[test]
+    fn append_rejects_bad_name() {
+        assert!(append_peer("", "we\"ird", node(), &[]).is_err());
+    }
 }

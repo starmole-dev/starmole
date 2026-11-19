@@ -80,6 +80,17 @@ impl Config {
         let mut names = HashSet::new();
         let mut nodes = HashSet::new();
         for peer in &self.peers {
+            if peer.name.is_empty()
+                || !peer
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                bail!(
+                    "peer name {:?} may only contain letters, digits, -, _ and .",
+                    peer.name
+                );
+            }
             if !names.insert(peer.name.as_str()) {
                 bail!("duplicate peer name {:?}", peer.name);
             }
@@ -301,6 +312,16 @@ mod tests {
     fn rejects_peer_name_that_is_a_node_id() {
         let toml = format!("[[peer]]\nname = \"{}\"\nnode = \"{}\"", node(), node());
         assert!(Config::parse(&toml).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_peer_names() {
+        for name in ["", "has space", "quo\\\"te", "sl/ash"] {
+            let toml = format!("[[peer]]\nname = {name:?}\nnode = \"{}\"", node());
+            assert!(Config::parse(&toml).is_err(), "{name:?}");
+        }
+        let toml = format!("[[peer]]\nname = \"work-pc_2.lan\"\nnode = \"{}\"", node());
+        assert!(Config::parse(&toml).is_ok());
     }
 
     #[test]

@@ -3054,8 +3054,10 @@ dependencies = [
  "clap",
  "iroh",
  "tailormesh-core",
+ "tailormesh-daemon",
+ "tailormesh-proto-shell",
+ "tempfile",
  "tokio",
- "tracing",
  "tracing-subscriber",
 ]
 
