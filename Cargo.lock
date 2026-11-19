@@ -3355,6 +3355,7 @@ dependencies = [
  "blake3",
  "ipnet",
  "iroh",
+ "noq-proto",
  "postcard",
  "serde",
  "tailormesh-core",

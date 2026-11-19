@@ -3,6 +3,8 @@
 # with real x0 devices, an overlay ping, an IPv4 ping, a subnet route and its removal.
 #
 # Needs unshare/nsenter (util-linux), ip (iproute2) and ping. No root required.
+# TUN_CONGESTION picks the tun congestion controller (fixed, cubic or bbr). TUN_BENCH=1
+# adds iperf3 throughput and latency-under-load runs.
 #
 #   scripts/tun-netns-test.sh [path/to/x]
 set -euo pipefail
@@ -61,6 +63,7 @@ port = 4433
 cat > "$tmp/a/config.toml" <<EOT
 $common
 [tun]
+congestion = "${TUN_CONGESTION:-fixed}"
 enable = true
 accept_routes = true
 ipv4 = "100.64.0.1"
@@ -75,6 +78,7 @@ EOT
 cat > "$tmp/b/config.toml" <<EOT
 $common
 [tun]
+congestion = "${TUN_CONGESTION:-fixed}"
 enable = true
 ipv4 = "100.64.0.2"
 
@@ -159,14 +163,23 @@ if [[ "${TUN_BENCH:-}" == 1 ]]; then
   wait_until "iperf3 on the veth" in_b sh -c "ss -ltn | grep -q :5201"
   echo "bench: veth baseline      $(iperf3 -c 10.200.0.2 -t "$secs" | mbps)"
 
+  # Average RTT in ms of pings to the overlay address, from ping's summary line.
+  rtt() { awk -F/ '/^rtt/ {print $5}'; }
+  echo "bench: overlay idle rtt   $(ping -6 -q -c 5 -i 0.2 "$b_overlay" | rtt) ms"
+
+  # Prints throughput, latency under load (pings alongside the transfer) and CPU.
   run() {
     local label=$1; shift
     in_b iperf3 -s -D -1 -B "$b_overlay" >/dev/null
     wait_until "iperf3 on the overlay" in_b sh -c "ss -ltn | grep -q :5201"
     local a0 b0 result
+    ping -6 -q -i 0.2 -w "$secs" "$b_overlay" > "$tmp/ping" 2>&1 &
+    local ping_pid=$!
     a0=$(cpu "$a_pid"); b0=$(cpu "$b_pid")
     result=$(iperf3 -6 -c "$b_overlay" -t "$secs" "$@" | mbps)
-    printf 'bench: %-18s %s  (cpu a %ss b %ss over %ss)\n' "$label" "$result" \
+    wait "$ping_pid" || true
+    printf 'bench: %-18s %s  rtt %s ms  (cpu a %ss b %ss over %ss)\n' "$label" "$result" \
+      "$(rtt < "$tmp/ping")" \
       "$(awk "BEGIN {print $(cpu "$a_pid") - $a0}")" \
       "$(awk "BEGIN {print $(cpu "$b_pid") - $b0}")" "$secs"
   }

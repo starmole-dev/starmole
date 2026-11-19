@@ -1,6 +1,7 @@
 //! The per-machine daemon: owns the iroh endpoint, serves protocols to peers, and opens
 //! streams for the local CLI over a Unix socket.
 
+mod accept;
 mod forwards;
 pub mod ipc;
 mod tun;
@@ -13,8 +14,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use iroh::address_lookup::MemoryLookup;
-use iroh::endpoint::{Connection, RecvStream, SendStream};
-use iroh::protocol::Router;
+use iroh::endpoint::{ConnectOptions, Connection, QuicTransportConfig, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointId};
 use tailormesh_core::config::{Config, ConfigDir};
 use tailormesh_core::echo::{self, Echo};
@@ -28,6 +28,7 @@ use tailormesh_proto_shell::server::ShellServer;
 use tokio::io::{AsyncWriteExt, Join};
 use tokio::net::{UnixListener, UnixStream};
 
+use crate::accept::Acceptor;
 use crate::forwards::Forwards;
 use crate::ipc::{PeerStatus, Request, Response, Status};
 use crate::tun::Tun;
@@ -60,7 +61,7 @@ impl Policy for SharedPolicy {
 
 pub struct Daemon {
     inner: Arc<Inner>,
-    router: Router,
+    acceptor: Acceptor,
 }
 
 struct Inner {
@@ -89,25 +90,34 @@ impl Daemon {
             .inspect_err(|e| tracing::warn!("static peer addresses unavailable: {e:#}"))
             .ok();
         let tun = Tun::default();
-        let router = Router::builder(endpoint.clone())
-            .accept(echo::ALPN, Guarded::new(Echo, shared.clone()))
-            .accept(
+        let handlers: accept::Handlers = vec![
+            (echo::ALPN, Box::new(Guarded::new(Echo, shared.clone()))),
+            (
                 tailormesh_proto_shell::ALPN,
-                Guarded::new(ShellServer::new(shared.clone()), shared.clone()),
-            )
-            .accept(
+                Box::new(Guarded::new(
+                    ShellServer::new(shared.clone()),
+                    shared.clone(),
+                )),
+            ),
+            (
                 tailormesh_proto_shell::exec::ALPN,
-                Guarded::new(ExecServer::new(shared.clone()), shared.clone()),
-            )
-            .accept(
+                Box::new(Guarded::new(
+                    ExecServer::new(shared.clone()),
+                    shared.clone(),
+                )),
+            ),
+            (
                 tailormesh_proto_fwd::ALPN,
-                Guarded::new(ForwardServer::new(shared.clone()), shared.clone()),
-            )
-            .accept(
+                Box::new(Guarded::new(
+                    ForwardServer::new(shared.clone()),
+                    shared.clone(),
+                )),
+            ),
+            (
                 tailormesh_proto_tun::ALPN,
-                Guarded::new(tun.server.clone(), shared),
-            )
-            .spawn();
+                Box::new(Guarded::new(tun.server.clone(), shared)),
+            ),
+        ];
 
         let wanted = Forwards::wanted(&config);
         let tun_enabled = config.tun.enable;
@@ -126,7 +136,13 @@ impl Daemon {
         if tun_enabled && let Err(e) = inner.tun_up() {
             tracing::error!("tun not started: {e:#}");
         }
-        Self { inner, router }
+        let weak = inner.this.clone();
+        let acceptor = Acceptor::spawn(
+            inner.endpoint.clone(),
+            handlers,
+            Arc::new(move |alpn| weak.upgrade()?.transport_for(alpn)),
+        );
+        Self { inner, acceptor }
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -155,7 +171,7 @@ impl Daemon {
     pub async fn shutdown(self) -> Result<()> {
         self.inner.forwards.stop_all();
         self.inner.tun.down();
-        self.router.shutdown().await?;
+        self.acceptor.shutdown().await;
         Ok(())
     }
 }
@@ -267,6 +283,15 @@ impl Inner {
         Ok(tokio::io::join(recv, send))
     }
 
+    /// Transport settings for connections on `alpn`, dialed or accepted, when they differ
+    /// from the endpoint's: tun connections use the configured congestion control.
+    fn transport_for(&self, alpn: &[u8]) -> Option<QuicTransportConfig> {
+        (alpn == tailormesh_proto_tun::ALPN).then(|| {
+            let config = self.config.read().expect("config lock poisoned");
+            config.tun.congestion.transport_config()
+        })
+    }
+
     /// Returns the open connection to `peer` on `alpn`, dialing if there is none.
     async fn connection(&self, peer: EndpointId, alpn: &[u8]) -> Result<Connection> {
         let key = (peer, alpn.to_vec());
@@ -275,7 +300,19 @@ impl Inner {
         {
             return Ok(conn.clone());
         }
-        let conn = tokio::time::timeout(DIAL_TIMEOUT, self.endpoint.connect(peer, alpn))
+        let mut options = ConnectOptions::new();
+        if let Some(transport) = self.transport_for(alpn) {
+            options = options.with_transport_config(transport);
+        }
+        let dial = async {
+            anyhow::Ok(
+                self.endpoint
+                    .connect_with_opts(peer, alpn, options)
+                    .await?
+                    .await?,
+            )
+        };
+        let conn = tokio::time::timeout(DIAL_TIMEOUT, dial)
             .await
             .map_err(|_| anyhow!("timed out connecting to {}", peer.fmt_short()))?
             .with_context(|| format!("connecting to {}", peer.fmt_short()))?;

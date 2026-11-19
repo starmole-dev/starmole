@@ -11,6 +11,7 @@ use ipnet::IpNet;
 use iroh::RelayUrl;
 use serde::{Deserialize, Deserializer};
 
+use crate::congestion::Congestion;
 use crate::forward::{ExposeRule, LocalForward, SocksListen};
 use crate::{EndpointId, network::NetworkId};
 
@@ -265,6 +266,9 @@ pub struct TunConfig {
     /// An IPv4 address for this node on the device, for IPv4 subnet routes. Peers list it
     /// as `ipv4` on their entry for this node.
     pub ipv4: Option<Ipv4Addr>,
+    /// Congestion control for tun connections.
+    #[serde(default)]
+    pub congestion: Congestion,
 }
 
 /// Capabilities a peer can be granted in `config.toml`.

@@ -2,6 +2,7 @@
 
 pub mod addr;
 pub mod config;
+pub mod congestion;
 pub mod echo;
 pub mod endpoint;
 pub mod forward;
