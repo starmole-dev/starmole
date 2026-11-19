@@ -71,7 +71,7 @@ impl Tun {
                         inner.connection(peer, ALPN).await
                     })
                 }),
-                on_route: device::kernel_routes(DEVICE_NAME.into(), ipv4),
+                on_route: device::kernel_routes(device.index, ipv4)?,
                 max_datagram: None,
             },
             from_device,

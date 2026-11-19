@@ -9,6 +9,7 @@ anyhow.workspace = true
 bytes.workspace = true
 ipnet.workspace = true
 iroh.workspace = true
+rtnetlink.workspace = true
 serde.workspace = true
 tailormesh-core.workspace = true
 thiserror.workspace = true

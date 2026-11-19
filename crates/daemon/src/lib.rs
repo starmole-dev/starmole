@@ -216,6 +216,7 @@ impl Inner {
                 }
                 self.policy.set(AllowlistPolicy::from_config(&config));
                 self.forwards.apply(Forwards::wanted(&config), &self.this);
+                let want_tun = self.tun.is_up() || config.tun.enable;
                 *self.config.write().expect("config lock poisoned") = config;
                 if want_tun {
                     self.tun_up()?;
