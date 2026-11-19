@@ -30,6 +30,10 @@
     ls -lh target/x86_64-unknown-linux-musl/release/x
   '';
 
+  scripts.test-tun.exec = ''
+    cargo build -p tailormesh-cli && scripts/tun-netns-test.sh target/debug/x
+  '';
+
   git-hooks.hooks = {
     rustfmt.enable = true;
     clippy.enable = true;

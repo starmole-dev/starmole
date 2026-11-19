@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# End-to-end test of the tun device in unprivileged network namespaces: two daemons
+# with real x0 devices, an overlay ping, an IPv4 ping, a subnet route and its removal.
+#
+# Needs unshare/nsenter (util-linux), ip (iproute2) and ping. No root required.
+#
+#   scripts/tun-netns-test.sh [path/to/x]
+set -euo pipefail
+
+if [[ "${TUN_TEST_INSIDE:-}" != 1 ]]; then
+  x=$(realpath "${1:-target/debug/x}")
+  exec env TUN_TEST_INSIDE=1 unshare --user --map-root-user --net bash "$0" "$x"
+fi
+x=$1
+
+tmp=$(mktemp -d)
+pids=()
+cleanup() {
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+fail() { echo "FAIL: $*" >&2; for n in a b; do echo "--- $n.log" >&2; cat "$tmp/$n.log" >&2 || true; done; exit 1; }
+pass() { echo "ok: $*"; }
+
+# Node A lives in this namespace, node B in a nested one, joined by a veth pair.
+ip link set lo up
+unshare --net sleep infinity &
+b_ns=$!
+pids+=("$b_ns")
+sleep 0.2
+in_b() { nsenter --target "$b_ns" --net -- "$@"; }
+
+ip link add va type veth peer name vb
+ip link set vb netns "$b_ns"
+ip addr add 10.200.0.1/24 dev va
+ip link set va up
+in_b ip link set lo up
+in_b ip addr add 10.200.0.2/24 dev vb
+in_b ip link set vb up
+# A stand-in for a LAN behind B.
+in_b ip link add lan0 type dummy
+in_b ip addr add 192.168.77.1/24 dev lan0
+in_b ip link set lan0 up
+
+xa() { "$x" --config-dir "$tmp/a" --socket "$tmp/a.sock" "$@"; }
+xb() { in_b "$x" --config-dir "$tmp/b" --socket "$tmp/b.sock" "$@"; }
+
+a_id=$(xa init 2>/dev/null)
+b_id=$(xb init 2>/dev/null)
+net=$(xa net init 2>/dev/null)
+
+common="[network]
+id = \"$net\"
+relays = []
+address_lookup = false
+port = 4433
+"
+cat > "$tmp/a/config.toml" <<EOT
+$common
+[tun]
+enable = true
+accept_routes = true
+ipv4 = "100.64.0.1"
+
+[[peer]]
+name = "b"
+node = "$b_id"
+caps = ["tun"]
+ipv4 = "100.64.0.2"
+addrs = ["10.200.0.2:4433"]
+EOT
+cat > "$tmp/b/config.toml" <<EOT
+$common
+[tun]
+enable = true
+ipv4 = "100.64.0.2"
+
+[expose]
+routes = ["192.168.77.0/24"]
+
+[[peer]]
+name = "a"
+node = "$a_id"
+caps = ["tun"]
+ipv4 = "100.64.0.1"
+addrs = ["10.200.0.1:4433"]
+EOT
+
+RUST_LOG=info xa daemon > "$tmp/a.log" 2>&1 &
+pids+=($!)
+RUST_LOG=info xb daemon > "$tmp/b.log" 2>&1 &
+pids+=($!)
+
+wait_until() {
+  local what=$1; shift
+  for _ in $(seq 50); do "$@" >/dev/null 2>&1 && return 0; sleep 0.1; done
+  fail "timed out waiting for $what"
+}
+wait_until "x0 on a" ip link show x0
+wait_until "x0 on b" in_b ip link show x0
+
+b_overlay=$(xb id | awk '/^overlay/ {print $2}')
+[[ $(ip -br link show x0 | awk '{print $1}') == x0 ]] || fail "no x0"
+ip -6 addr show dev x0 | grep -q "$(xa id | awk '/^overlay/ {print $2}')" || fail "overlay address not on x0"
+pass "x0 up on both nodes, overlay address assigned"
+
+ping -6 -c 3 -W 2 "$b_overlay" >/dev/null || fail "ping6 $b_overlay"
+pass "ping6 to b's overlay address $b_overlay"
+
+ping -c 3 -W 2 100.64.0.2 >/dev/null || fail "ping 100.64.0.2"
+pass "ping to b's tun ipv4 100.64.0.2"
+
+wait_until "route to 192.168.77.0/24" sh -c 'ip route show 192.168.77.0/24 | grep -q "dev x0"'
+ip route show 192.168.77.0/24 | grep -q "src 100.64.0.1" || fail "subnet route lacks src"
+pass "subnet route installed: $(ip route show 192.168.77.0/24)"
+
+ping -c 3 -W 2 192.168.77.1 >/dev/null || fail "ping 192.168.77.1"
+pass "ping to 192.168.77.1 on b's LAN through the subnet route"
+
+xa status | grep -q "192.168.77.0/24 -> b" || fail "status lacks the route"
+pass "status lists the route"
+
+if command -v socat >/dev/null; then
+  head -c 20000000 /dev/urandom > "$tmp/blob"
+  in_b socat -u "TCP6-LISTEN:5000,bind=[$b_overlay]" "OPEN:$tmp/received,creat,trunc" &
+  pids+=($!)
+  wait_until "listener on b" in_b sh -c "ss -ltn | grep -q :5000"
+  start=$(date +%s%N)
+  socat -u "OPEN:$tmp/blob" "TCP6:[$b_overlay]:5000" || fail "tcp transfer"
+  wait_until "transfer to finish" cmp -s "$tmp/blob" "$tmp/received"
+  ms=$(( ($(date +%s%N) - start) / 1000000 ))
+  pass "20 MB over TCP across the overlay, intact (${ms} ms)"
+else
+  echo "skip: tcp transfer (no socat)"
+fi
+
+xb down 2>/dev/null
+wait_until "route removal" sh -c '! ip route show 192.168.77.0/24 | grep -q x0'
+pass "route removed when b goes down"
+
+if ping -6 -c 1 -W 1 "$b_overlay" >/dev/null 2>&1; then fail "ping6 still works with b down"; fi
+pass "overlay unreachable with b down"
+
+xb up 2>/dev/null
+wait_until "x0 on b again" in_b ip link show x0
+ping -6 -c 2 -W 2 "$b_overlay" >/dev/null || fail "ping6 after b came back"
+pass "ping6 works again after x up"
+
+echo "all tun checks passed"
