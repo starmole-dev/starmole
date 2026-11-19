@@ -30,7 +30,7 @@ use tailormesh_core::policy::{Capability, Policy};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::frag::{Fragmenter, Reassembler};
+use crate::frag::{Fragmenter, Packet, Reassembler};
 use crate::packet;
 use crate::routes::RouteTable;
 
@@ -144,7 +144,7 @@ pub struct Engine {
     config: EngineConfig,
     table: RwLock<RouteTable>,
     conns: Mutex<HashMap<EndpointId, Connection>>,
-    queued: Mutex<HashMap<EndpointId, Vec<Bytes>>>,
+    queued: Mutex<HashMap<EndpointId, Vec<Packet>>>,
     fragmenter: Mutex<Fragmenter>,
     to_device: mpsc::Sender<Bytes>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -159,7 +159,7 @@ impl Engine {
     /// Starts moving packets between `from_device`/`to_device` and peers.
     pub fn start(
         config: EngineConfig,
-        mut from_device: mpsc::Receiver<Bytes>,
+        mut from_device: mpsc::Receiver<Packet>,
         to_device: mpsc::Sender<Bytes>,
     ) -> Arc<Self> {
         let mut table = RouteTable::default();
@@ -196,7 +196,7 @@ impl Engine {
     }
 
     /// Routes one packet read from the device.
-    fn outbound(self: &Arc<Self>, packet: Bytes) {
+    fn outbound(self: &Arc<Self>, packet: Packet) {
         let Some(addrs) = packet::addrs(&packet) else {
             return;
         };
@@ -216,12 +216,12 @@ impl Engine {
             .filter(|c| c.close_reason().is_none())
             .cloned();
         match conn {
-            Some(conn) => self.send(&conn, &packet),
+            Some(conn) => self.send(&conn, packet),
             None => self.queue_and_dial(peer, packet),
         }
     }
 
-    fn send(&self, conn: &Connection, packet: &[u8]) {
+    fn send(&self, conn: &Connection, packet: Packet) {
         let Some(max) = self
             .config
             .max_datagram
@@ -230,30 +230,47 @@ impl Engine {
             bump(&self.counters.dropped_send);
             return;
         };
-        let datagrams = self
-            .fragmenter
-            .lock()
-            .expect("fragmenter lock")
-            .split(packet, max);
-        if datagrams.is_empty() {
+        let sent = match packet.into_whole(max) {
+            Ok(datagram) => self.send_datagrams(conn, [datagram]),
+            Err(packet) => {
+                let fragments = self
+                    .fragmenter
+                    .lock()
+                    .expect("fragmenter lock")
+                    .split(&packet, max);
+                if fragments.is_empty() {
+                    false
+                } else {
+                    bump(&self.counters.tx_fragmented);
+                    self.send_datagrams(conn, fragments)
+                }
+            }
+        };
+        if sent {
+            bump(&self.counters.tx_packets);
+        } else {
             bump(&self.counters.dropped_send);
-            return;
         }
-        if datagrams.len() > 1 {
-            bump(&self.counters.tx_fragmented);
-        }
+    }
+
+    /// Sends `datagrams` in order, stopping at the first that can't be sent. True if all
+    /// were sent.
+    fn send_datagrams(
+        &self,
+        conn: &Connection,
+        datagrams: impl IntoIterator<Item = Bytes>,
+    ) -> bool {
         for datagram in datagrams {
             if let Err(e) = conn.send_datagram(datagram) {
                 tracing::debug!("datagram not sent: {e}");
-                bump(&self.counters.dropped_send);
-                return;
+                return false;
             }
             bump(&self.counters.tx_datagrams);
         }
-        bump(&self.counters.tx_packets);
+        true
     }
 
-    fn queue_and_dial(self: &Arc<Self>, peer: EndpointId, packet: Bytes) {
+    fn queue_and_dial(self: &Arc<Self>, peer: EndpointId, packet: Packet) {
         let first = {
             let mut queued = self.queued.lock().expect("queue lock");
             let queue = queued.entry(peer).or_default();
@@ -274,7 +291,7 @@ impl Engine {
                 Ok(conn) => {
                     engine.register(conn.clone());
                     for packet in queued.into_iter().flatten() {
-                        engine.send(&conn, &packet);
+                        engine.send(&conn, packet);
                     }
                 }
                 Err(e) => tracing::debug!(peer = %peer.fmt_short(), "tun dial failed: {e:#}"),

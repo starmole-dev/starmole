@@ -14,22 +14,58 @@ const WHOLE: u8 = 0;
 const FRAGMENT: u8 = 1;
 const FRAGMENT_HEADER: usize = 1 + 4 + 1 + 1;
 
-/// Splits packets into datagrams of at most a given size.
+/// Spare bytes in front of a [`Packet`], for the tag of a whole datagram.
+pub const HEADROOM: usize = 1;
+
+/// An IP packet with [`HEADROOM`] spare bytes in front of it, so it can become a whole
+/// datagram without a copy. Derefs to the packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Packet(BytesMut);
+
+impl Packet {
+    /// Copies `packet` into a new buffer with headroom.
+    pub fn copy_from(packet: &[u8]) -> Self {
+        let mut buf = BytesMut::with_capacity(HEADROOM + packet.len());
+        buf.put_bytes(0, HEADROOM);
+        buf.put_slice(packet);
+        Self(buf)
+    }
+
+    /// Wraps `buf`, whose first [`HEADROOM`] bytes are spare and the rest is the packet.
+    pub fn from_headroom(buf: BytesMut) -> Self {
+        assert!(buf.len() >= HEADROOM, "packet buffer without headroom");
+        Self(buf)
+    }
+
+    /// The packet as one whole datagram, if that fits in `max` bytes; otherwise the
+    /// packet back, for [`Fragmenter::split`].
+    pub fn into_whole(mut self, max: usize) -> Result<Bytes, Packet> {
+        if self.0.len() > max {
+            return Err(self);
+        }
+        self.0[0] = WHOLE;
+        Ok(self.0.freeze())
+    }
+}
+
+impl std::ops::Deref for Packet {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0[HEADROOM..]
+    }
+}
+
+/// Splits packets too large for one datagram into fragments.
 #[derive(Debug, Default)]
 pub struct Fragmenter {
     next_id: u32,
 }
 
 impl Fragmenter {
-    /// Datagrams carrying `packet`, each at most `max` bytes. Empty if it can't be done
+    /// Fragments carrying `packet`, each at most `max` bytes. Empty if it can't be done
     /// within 255 fragments.
     pub fn split(&mut self, packet: &[u8], max: usize) -> Vec<Bytes> {
-        if packet.len() < max {
-            let mut d = BytesMut::with_capacity(1 + packet.len());
-            d.put_u8(WHOLE);
-            d.put_slice(packet);
-            return vec![d.freeze()];
-        }
         let Some(chunk) = max.checked_sub(FRAGMENT_HEADER).filter(|&c| c > 0) else {
             return Vec::new();
         };
@@ -228,18 +264,38 @@ mod tests {
 
     #[test]
     fn small_packet_is_one_whole_datagram() {
-        let mut f = Fragmenter::default();
-        let ds = f.split(&packet(100), 1200);
-        assert_eq!(ds.len(), 1);
-        assert_eq!(ds[0].len(), 101);
+        let d = Packet::copy_from(&packet(100)).into_whole(1200).unwrap();
+        assert_eq!(d.len(), 101);
         let mut r = Reassembler::default();
-        assert_eq!(reassemble(&mut r, ds, Instant::now()).unwrap(), packet(100));
+        assert_eq!(
+            reassemble(&mut r, vec![d], Instant::now()).unwrap(),
+            packet(100)
+        );
     }
 
     #[test]
     fn exact_fit_is_not_fragmented() {
-        let ds = Fragmenter::default().split(&packet(1199), 1200);
-        assert_eq!(ds.len(), 1);
+        assert!(Packet::copy_from(&packet(1199)).into_whole(1200).is_ok());
+        let too_big = Packet::copy_from(&packet(1200))
+            .into_whole(1200)
+            .unwrap_err();
+        assert_eq!(&*too_big, packet(1200).as_slice());
+    }
+
+    #[test]
+    fn whole_datagram_reuses_the_read_buffer() {
+        let mut buf = BytesMut::from(&[0xff, 1, 2, 3][..]);
+        buf.reserve(64);
+        let start = buf.as_ptr();
+        let d = Packet::from_headroom(buf).into_whole(1200).unwrap();
+        assert_eq!(d.as_ptr(), start);
+        assert_eq!(&d[..], [WHOLE, 1, 2, 3]);
+    }
+
+    #[test]
+    fn packet_derefs_to_its_bytes_without_headroom() {
+        let p = Packet::copy_from(&[9, 8, 7]);
+        assert_eq!(&*p, [9, 8, 7]);
     }
 
     #[test]

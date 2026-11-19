@@ -13,6 +13,7 @@ use tailormesh_core::network::NetworkId;
 use tailormesh_core::policy::AllowlistPolicy;
 use tailormesh_core::testing::{bind_with, loopback_addr};
 use tailormesh_proto_tun::engine::{Dialer, Engine, EngineConfig, RouteEvent, RouteHook};
+use tailormesh_proto_tun::frag::Packet;
 use tailormesh_proto_tun::{ALPN, TunServer};
 use tokio::sync::mpsc;
 
@@ -47,6 +48,15 @@ fn packet(src: IpAddr, dst: IpAddr, payload: &[u8]) -> Bytes {
     p.into()
 }
 
+/// The sending half of an in-memory device.
+struct FakeDevice(mpsc::Sender<Packet>);
+
+impl FakeDevice {
+    async fn send(&self, packet: Bytes) -> Result<(), mpsc::error::SendError<Packet>> {
+        self.0.send(Packet::copy_from(&packet)).await
+    }
+}
+
 struct Node {
     engine: Arc<Engine>,
     router: Router,
@@ -55,7 +65,7 @@ struct Node {
     /// Packets the engine writes to the "device".
     received: mpsc::Receiver<Bytes>,
     /// Packets the "device" hands to the engine.
-    send: mpsc::Sender<Bytes>,
+    send: FakeDevice,
     routes: Arc<Mutex<Vec<RouteEvent>>>,
 }
 
@@ -134,7 +144,7 @@ fn start_node(ep: Endpoint, config: EngineConfig, routes: Arc<Mutex<Vec<RouteEve
         overlay,
         ipv4,
         received,
-        send,
+        send: FakeDevice(send),
         routes,
     }
 }

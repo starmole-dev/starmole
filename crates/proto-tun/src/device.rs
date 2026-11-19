@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use ipnet::IpNet;
 use rtnetlink::RouteMessageBuilder;
 use rtnetlink::packet_route::route::RouteMessage;
@@ -13,12 +13,17 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::engine::{RouteEvent, RouteHook};
+use crate::frag::{HEADROOM, Packet};
 
 /// IPv6's minimum MTU, so the inner packet fits a datagram on nearly every path.
 pub const MTU: u16 = 1280;
 /// The overlay network's prefix length; the kernel routes the whole network to the
 /// device once the address is assigned.
 const OVERLAY_PREFIX: u8 = 48;
+/// Read size: the MTU plus slack.
+const MAX_READ: usize = MTU as usize + 64;
+/// Size of the buffers packets are read into, many packets each.
+const ARENA: usize = 256 * 1024;
 
 pub struct DeviceConfig {
     pub name: String,
@@ -43,7 +48,9 @@ impl Drop for Device {
 
 /// Opens the device and returns it with the packets read from it and a sender for
 /// packets to write to it.
-pub fn open(config: &DeviceConfig) -> Result<(Device, mpsc::Receiver<Bytes>, mpsc::Sender<Bytes>)> {
+pub fn open(
+    config: &DeviceConfig,
+) -> Result<(Device, mpsc::Receiver<Packet>, mpsc::Sender<Bytes>)> {
     let mut builder = tun_rs::DeviceBuilder::new()
         .name(&config.name)
         .mtu(MTU)
@@ -64,13 +71,18 @@ pub fn open(config: &DeviceConfig) -> Result<(Device, mpsc::Receiver<Bytes>, mps
     let reader = {
         let device = device.clone();
         tokio::spawn(async move {
-            let mut buf = vec![0u8; usize::from(MTU) + 64];
-            while let Ok(n) = device.recv(&mut buf).await {
-                if from_device_tx
-                    .send(Bytes::copy_from_slice(&buf[..n]))
-                    .await
-                    .is_err()
-                {
+            // Packets are read straight into a shared buffer, after HEADROOM spare bytes,
+            // and split off it; a new buffer is allocated when this one runs out.
+            let mut arena = BytesMut::new();
+            loop {
+                if arena.len() < HEADROOM + MAX_READ {
+                    arena = BytesMut::zeroed(ARENA);
+                }
+                let Ok(n) = device.recv(&mut arena[HEADROOM..HEADROOM + MAX_READ]).await else {
+                    break;
+                };
+                let packet = Packet::from_headroom(arena.split_to(HEADROOM + n));
+                if from_device_tx.send(packet).await.is_err() {
                     break;
                 }
             }
