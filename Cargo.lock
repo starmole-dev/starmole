@@ -3056,6 +3056,7 @@ dependencies = [
  "portable-pty",
  "tailormesh-core",
  "tailormesh-daemon",
+ "tailormesh-proto-fwd",
  "tailormesh-proto-shell",
  "tempfile",
  "tokio",

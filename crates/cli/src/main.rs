@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -6,10 +7,13 @@ use clap::{Parser, Subcommand};
 use iroh::protocol::Router;
 use tailormesh_core::config::{Config, ConfigDir};
 use tailormesh_core::echo::{self, Echo};
+use tailormesh_core::forward::{LocalForward, SocksListen};
 use tailormesh_core::network::NetworkId;
 use tailormesh_core::{EndpointId, addr, endpoint, keyfile};
 use tailormesh_daemon::ipc::{self, Request, Response};
+use tailormesh_proto_fwd::{forward_connection, socks};
 use tailormesh_proto_shell::channels::ClientForwards;
+use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Parser)]
 #[command(
@@ -70,6 +74,25 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Forward a local port to a destination behind a peer, until interrupted. For
+    /// always-on forwards, use `forward = [...]` on the peer in config.toml.
+    Forward {
+        /// Peer alias or node id
+        peer: String,
+        /// `[BIND:]LPORT:HOST:RPORT`, as in ssh -L. HOST is resolved by the peer.
+        spec: LocalForward,
+    },
+    /// Run a SOCKS5 proxy through a peer, until interrupted. For an always-on proxy,
+    /// use `socks = "1080"` on the peer in config.toml.
+    Socks {
+        /// Peer alias or node id
+        peer: String,
+        /// Port or address to listen on
+        #[arg(long, default_value = "1080")]
+        listen: SocksListen,
+    },
+    /// Make the daemon re-read config.toml (peers, caps, expose rules, forwards)
+    Reload,
     /// Show peers and connection paths
     Status,
     /// Measure round-trip time to a peer and show the path in use
@@ -167,6 +190,13 @@ async fn main() -> Result<()> {
         } => {
             let code = exec(&socket, peer, command, forward_agent).await?;
             std::process::exit(code);
+        }
+        Command::Forward { peer, spec } => forward(&socket, peer, spec).await,
+        Command::Socks { peer, listen } => socks(&socket, peer, listen).await,
+        Command::Reload => {
+            ipc::request(&socket, &Request::Reload).await?;
+            eprintln!("reloaded");
+            Ok(())
         }
         Command::Status => status(&socket).await,
         Command::Ping {
@@ -283,6 +313,60 @@ async fn peer_add(
     Ok(())
 }
 
+/// Accepts on `listener` until Ctrl-C, running `handle` for each connection.
+async fn accept_until_interrupted<F, Fut>(listener: TcpListener, handle: F) -> Result<()>
+where
+    F: Fn(TcpStream) -> Fut,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let connection = handle(accepted?.0);
+                tokio::spawn(async move {
+                    if let Err(e) = connection.await {
+                        eprintln!("connection failed: {e:#}");
+                    }
+                });
+            }
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+        }
+    }
+}
+
+async fn forward(socket: &Path, peer: String, spec: LocalForward) -> Result<()> {
+    let listener = TcpListener::bind(spec.listen)
+        .await
+        .with_context(|| format!("listening on {}", spec.listen))?;
+    eprintln!("forwarding {spec} via {peer} (Ctrl-C to stop)");
+    accept_until_interrupted(listener, |tcp| {
+        let (socket, peer, host) = (socket.to_path_buf(), peer.clone(), spec.host.clone());
+        let port = spec.port;
+        async move {
+            let stream = open_stream(&socket, peer, tailormesh_proto_fwd::ALPN).await?;
+            forward_connection(tcp, stream, &host, port).await
+        }
+    })
+    .await
+}
+
+async fn socks(socket: &Path, peer: String, listen: SocksListen) -> Result<()> {
+    let listener = TcpListener::bind(listen.0)
+        .await
+        .with_context(|| format!("listening on {}", listen.0))?;
+    eprintln!("socks5 proxy on {} via {peer} (Ctrl-C to stop)", listen.0);
+    accept_until_interrupted(listener, |tcp| {
+        let (socket, peer) = (socket.to_path_buf(), peer.clone());
+        async move {
+            socks::serve_client(tcp, || {
+                open_stream(&socket, peer, tailormesh_proto_fwd::ALPN)
+            })
+            .await
+        }
+    })
+    .await
+}
+
 /// Asks the daemon for a stream to `peer` on `alpn`.
 async fn open_stream(socket: &Path, peer: String, alpn: &[u8]) -> Result<tokio::net::UnixStream> {
     let request = Request::OpenStream {
@@ -369,6 +453,16 @@ async fn status(socket: &Path) -> Result<()> {
             (None, _) => "not connected".into(),
         };
         println!("{name:<width$}  {}  {state}", peer.node.fmt_short());
+    }
+    if !status.forwards.is_empty() {
+        println!("forwards");
+    }
+    for fwd in &status.forwards {
+        let line = format!("  {} -> {} {}", fwd.listen, fwd.peer, fwd.target);
+        match &fwd.error {
+            Some(e) => println!("{line}  (not listening: {e})"),
+            None => println!("{line}"),
+        }
     }
     Ok(())
 }
