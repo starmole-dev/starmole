@@ -6,14 +6,20 @@
 use std::sync::Arc;
 
 use iroh::Endpoint;
-use iroh::endpoint::{Incoming, QuicTransportConfig};
+use iroh::endpoint::{Connection, Incoming, QuicTransportConfig};
 use iroh::protocol::DynProtocolHandler;
 use tokio::task::{JoinHandle, JoinSet};
 
 pub(crate) type Handlers = Vec<(&'static [u8], Box<dyn DynProtocolHandler>)>;
 
-/// The transport config for connections on an ALPN; `None` for the endpoint's default.
-pub(crate) type TransportFor = Arc<dyn Fn(&[u8]) -> Option<QuicTransportConfig> + Send + Sync>;
+/// What the owner decides and learns about accepted connections.
+pub(crate) trait Hooks: Send + Sync + 'static {
+    /// The transport config for connections on `alpn`; `None` for the endpoint's default.
+    fn transport_for(&self, alpn: &[u8]) -> Option<QuicTransportConfig>;
+
+    /// Called with each connection a handler accepted, before the handler runs.
+    fn accepted(&self, conn: &Connection);
+}
 
 pub(crate) struct Acceptor {
     endpoint: Endpoint,
@@ -23,18 +29,10 @@ pub(crate) struct Acceptor {
 
 impl Acceptor {
     /// Serves `handlers` on `endpoint`, preferring ALPNs in the order given.
-    pub(crate) fn spawn(
-        endpoint: Endpoint,
-        handlers: Handlers,
-        transport_for: TransportFor,
-    ) -> Self {
+    pub(crate) fn spawn(endpoint: Endpoint, handlers: Handlers, hooks: Arc<dyn Hooks>) -> Self {
         endpoint.set_alpns(alpns(&handlers));
         let handlers = Arc::new(handlers);
-        let task = tokio::spawn(accept_loop(
-            endpoint.clone(),
-            handlers.clone(),
-            transport_for,
-        ));
+        let task = tokio::spawn(accept_loop(endpoint.clone(), handlers.clone(), hooks));
         Self {
             endpoint,
             handlers,
@@ -52,7 +50,7 @@ impl Acceptor {
     }
 }
 
-async fn accept_loop(endpoint: Endpoint, handlers: Arc<Handlers>, transport_for: TransportFor) {
+async fn accept_loop(endpoint: Endpoint, handlers: Arc<Handlers>, hooks: Arc<dyn Hooks>) {
     // Dropped with the task on shutdown, which aborts the connections' handlers.
     let mut connections = JoinSet::new();
     while let Some(incoming) = endpoint.accept().await {
@@ -60,7 +58,7 @@ async fn accept_loop(endpoint: Endpoint, handlers: Arc<Handlers>, transport_for:
             endpoint.clone(),
             incoming,
             handlers.clone(),
-            transport_for.clone(),
+            hooks.clone(),
         ));
         while connections.try_join_next().is_some() {}
     }
@@ -70,9 +68,9 @@ async fn handle(
     endpoint: Endpoint,
     incoming: Incoming,
     handlers: Arc<Handlers>,
-    transport_for: TransportFor,
+    hooks: Arc<dyn Hooks>,
 ) {
-    let transport = offered_alpn(&incoming, &handlers).and_then(|alpn| transport_for(&alpn));
+    let transport = offered_alpn(&incoming, &handlers).and_then(|alpn| hooks.transport_for(&alpn));
     let accepted = match transport {
         Some(transport) => {
             let config = endpoint
@@ -108,6 +106,7 @@ async fn handle(
             return;
         }
     };
+    hooks.accepted(&conn);
     if let Err(e) = handler.accept(conn).await {
         tracing::debug!("handler failed: {e:#}");
     }
@@ -141,14 +140,26 @@ mod tests {
     const FIXED: &[u8] = b"test/fixed";
     const DEFAULT: &[u8] = b"test/default";
 
-    /// Hands accepted connections to the test.
-    #[derive(Debug, Clone)]
-    struct Capture(mpsc::UnboundedSender<Connection>);
+    /// Accepts and does nothing; [`TestHooks`] keeps the connections.
+    #[derive(Debug)]
+    struct Idle;
 
-    impl ProtocolHandler for Capture {
-        async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-            let _ = self.0.send(conn);
+    impl ProtocolHandler for Idle {
+        async fn accept(&self, _conn: Connection) -> Result<(), AcceptError> {
             Ok(())
+        }
+    }
+
+    /// The fixed window for [`FIXED`]; hands accepted connections to the test.
+    struct TestHooks(mpsc::UnboundedSender<Connection>);
+
+    impl Hooks for TestHooks {
+        fn transport_for(&self, alpn: &[u8]) -> Option<QuicTransportConfig> {
+            (alpn == FIXED).then(|| Congestion::Fixed.transport_config())
+        }
+
+        fn accepted(&self, conn: &Connection) {
+            let _ = self.0.send(conn.clone());
         }
     }
 
@@ -161,21 +172,15 @@ mod tests {
     async fn accepted_connections_use_the_transport_for_their_alpn() {
         let server = bind().await;
         let (tx, mut accepted) = mpsc::unbounded_channel();
-        let handlers: Handlers = vec![
-            (FIXED, Box::new(Capture(tx.clone()))),
-            (DEFAULT, Box::new(Capture(tx))),
-        ];
-        let acceptor = Acceptor::spawn(
-            server.clone(),
-            handlers,
-            Arc::new(|alpn| (alpn == FIXED).then(|| Congestion::Fixed.transport_config())),
-        );
+        let handlers: Handlers = vec![(FIXED, Box::new(Idle)), (DEFAULT, Box::new(Idle))];
+        let acceptor = Acceptor::spawn(server.clone(), handlers, Arc::new(TestHooks(tx)));
 
         let client = bind().await;
         let addr = loopback_addr(&server);
         let _fixed = client.connect(addr.clone(), FIXED).await.unwrap();
         let conn = accepted.recv().await.unwrap();
         assert_eq!(conn.alpn(), FIXED);
+        assert_eq!(conn.remote_id(), client.id());
         assert_eq!(cwnd(&conn), FIXED_WINDOW);
 
         let _default = client.connect(addr, DEFAULT).await.unwrap();

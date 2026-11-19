@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use iroh::address_lookup::MemoryLookup;
-use iroh::endpoint::{ConnectOptions, Connection, QuicTransportConfig, RecvStream, SendStream};
+use iroh::endpoint::{
+    ConnectOptions, Connection, QuicTransportConfig, RecvStream, SendStream, WeakConnectionHandle,
+};
 use iroh::{Endpoint, EndpointId};
 use tailormesh_core::config::{Config, ConfigDir};
 use tailormesh_core::echo::{self, Echo};
@@ -29,7 +31,7 @@ use tailormesh_proto_shell::server::ShellServer;
 use tokio::io::{AsyncWriteExt, Join};
 use tokio::net::{UnixListener, UnixStream};
 
-use crate::accept::Acceptor;
+use crate::accept::{Acceptor, Hooks};
 use crate::forwards::Forwards;
 use crate::ipc::{PeerStatus, Request, Response, Status};
 use crate::tun::Tun;
@@ -74,6 +76,8 @@ struct Inner {
     policy: Arc<SharedPolicy>,
     /// Outbound connections, one per peer and ALPN.
     conns: Mutex<HashMap<(EndpointId, Vec<u8>), Connection>>,
+    /// Inbound connections, for status. Weak, so they close when their handler is done.
+    accepted: Mutex<Vec<WeakConnectionHandle>>,
     forwards: Forwards,
     tun: Tun,
     /// Peer `addrs` from config.
@@ -130,6 +134,7 @@ impl Daemon {
             config: RwLock::new(config),
             policy,
             conns: Mutex::default(),
+            accepted: Mutex::default(),
             forwards: Forwards::default(),
             tun,
             static_addrs,
@@ -139,11 +144,11 @@ impl Daemon {
         if tun_enabled && let Err(e) = inner.tun_up() {
             tracing::error!("tun not started: {e:#}");
         }
-        let weak = inner.this.clone();
+
         let acceptor = Acceptor::spawn(
             inner.endpoint.clone(),
             handlers,
-            Arc::new(move |alpn| weak.upgrade()?.transport_for(alpn)),
+            Arc::new(InnerHooks(inner.this.clone())),
         );
         let _portmap = portmap::start(inner.endpoint.clone());
         Self {
@@ -181,6 +186,23 @@ impl Daemon {
         self.inner.tun.down();
         self.acceptor.shutdown().await;
         Ok(())
+    }
+}
+
+/// The daemon's side of the acceptor. Weak, so the accept loop doesn't keep it alive.
+struct InnerHooks(Weak<Inner>);
+
+impl Hooks for InnerHooks {
+    fn transport_for(&self, alpn: &[u8]) -> Option<QuicTransportConfig> {
+        self.0.upgrade()?.transport_for(alpn)
+    }
+
+    fn accepted(&self, conn: &Connection) {
+        if let Some(inner) = self.0.upgrade() {
+            let mut accepted = inner.accepted.lock().expect("accepted lock poisoned");
+            accepted.retain(|weak| weak.upgrade().is_some());
+            accepted.push(conn.weak_handle());
+        }
     }
 }
 
@@ -331,21 +353,34 @@ impl Inner {
         Ok(conn)
     }
 
-    fn status(&self) -> Status {
-        let config = self.config.read().expect("config lock poisoned");
+    /// Open connections to peers, dialed or accepted. Prunes closed ones.
+    fn live_connections(&self) -> Vec<Connection> {
         let mut conns = self.conns.lock().expect("conns lock poisoned");
         conns.retain(|_, conn| conn.close_reason().is_none());
+        let mut accepted = self.accepted.lock().expect("accepted lock poisoned");
+        let live_accepted: Vec<Connection> = accepted
+            .iter()
+            .filter_map(WeakConnectionHandle::upgrade)
+            .filter(|conn| conn.close_reason().is_none())
+            .collect();
+        *accepted = live_accepted.iter().map(Connection::weak_handle).collect();
+        conns.values().cloned().chain(live_accepted).collect()
+    }
+
+    fn status(&self) -> Status {
+        let config = self.config.read().expect("config lock poisoned");
+        let live = self.live_connections();
 
         let peer_status = |name: Option<String>, node: EndpointId| {
-            let selected = conns
+            let selected = live
                 .iter()
-                .find(|((n, _), _)| *n == node)
-                .and_then(|(_, conn)| {
+                .filter(|conn| conn.remote_id() == node)
+                .find_map(|conn| {
                     let paths = conn.paths();
-                    let path = paths.iter().find(|p| p.is_selected())?;
+                    let rtt = echo::current_path(&paths)?.rtt();
                     Some((
                         echo::selected_path(conn).to_string(),
-                        path.rtt().as_micros() as u64,
+                        rtt.as_micros() as u64,
                     ))
                 });
             let (path, rtt_micros) = selected.unzip();
@@ -361,9 +396,9 @@ impl Inner {
             .peers
             .iter()
             .map(|p| peer_status(Some(p.name.clone()), p.node));
-        let unnamed: BTreeSet<EndpointId> = conns
-            .keys()
-            .map(|(node, _)| *node)
+        let unnamed: BTreeSet<EndpointId> = live
+            .iter()
+            .map(|conn| conn.remote_id())
             .filter(|node| !config.peers.iter().any(|p| p.node == *node))
             .collect();
         let peers = named

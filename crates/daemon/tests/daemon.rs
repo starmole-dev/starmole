@@ -116,6 +116,19 @@ async fn status_lists_peers_and_connections() {
 }
 
 #[tokio::test]
+async fn status_shows_peers_that_connected_to_us() {
+    let (a, b) = pair("[]").await;
+    ipc::request(&a.socket, &ping("b", 1)).await.unwrap();
+
+    let status = status(&b.socket).await;
+    assert_eq!(status.peers.len(), 1);
+    assert_eq!(status.peers[0].name.as_deref(), Some("a"));
+    let path = status.peers[0].path.as_deref().unwrap_or_default();
+    assert!(path.starts_with("direct"), "{path:?}");
+    assert!(status.peers[0].rtt_micros.is_some());
+}
+
+#[tokio::test]
 async fn shell_session_through_socket() {
     let (a, _b) = pair(r#"["shell"]"#).await;
     let (response, stream) = open_shell_stream(&a.socket).await;
