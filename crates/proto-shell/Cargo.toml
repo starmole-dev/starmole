@@ -1,0 +1,15 @@
+[package]
+name = "tailormesh-proto-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+iroh.workspace = true
+portable-pty.workspace = true
+postcard.workspace = true
+serde.workspace = true
+tailormesh-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true

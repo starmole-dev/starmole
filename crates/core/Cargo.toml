@@ -1,0 +1,16 @@
+[package]
+name = "tailormesh-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+iroh.workspace = true
+ipnet.workspace = true
+postcard.workspace = true
+serde.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
