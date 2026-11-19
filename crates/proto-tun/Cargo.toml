@@ -14,6 +14,7 @@ tailormesh-core.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tun-rs.workspace = true
 
 [dev-dependencies]
 tailormesh-core = { workspace = true, features = ["test-support"] }

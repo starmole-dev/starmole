@@ -4,10 +4,11 @@
 //! daemon replies [`Response::StreamOpened`], the socket becomes a raw byte pipe to a
 //! QUIC bi-stream on the peer.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use ipnet::IpNet;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tailormesh_core::framing::{read_frame, write_frame};
@@ -28,14 +29,18 @@ pub enum Request {
     Status,
     /// Re-read `config.toml` (peers and their capabilities).
     Reload,
+    /// Bring the tun device up, or restart it.
+    TunUp,
+    TunDown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
     StreamOpened,
     Pong { rtt_micros: u64, path: String },
-    Status(Status),
+    Status(Box<Status>),
     Reloaded,
+    Done,
     Error(String),
 }
 
@@ -45,6 +50,7 @@ pub struct Status {
     pub network: Option<NetworkId>,
     pub peers: Vec<PeerStatus>,
     pub forwards: Vec<ForwardStatus>,
+    pub tun: Option<TunStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +71,25 @@ pub struct ForwardStatus {
     pub target: String,
     /// Why it isn't listening, if it isn't.
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunStatus {
+    pub device: String,
+    pub overlay: Ipv6Addr,
+    pub ipv4: Option<Ipv4Addr>,
+    pub routes: Vec<TunRoute>,
+    /// Peers with a live tun connection.
+    pub connected: Vec<String>,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub dropped: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunRoute {
+    pub net: IpNet,
+    pub peer: String,
 }
 
 /// `$XDG_RUNTIME_DIR/x/daemon.sock`.

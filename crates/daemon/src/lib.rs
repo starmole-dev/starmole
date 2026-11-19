@@ -3,6 +3,7 @@
 
 mod forwards;
 pub mod ipc;
+mod tun;
 
 use std::collections::{BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
@@ -28,6 +29,7 @@ use tokio::net::{UnixListener, UnixStream};
 
 use crate::forwards::Forwards;
 use crate::ipc::{PeerStatus, Request, Response, Status};
+use crate::tun::Tun;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -68,6 +70,7 @@ struct Inner {
     /// Outbound connections, one per peer and ALPN.
     conns: Mutex<HashMap<(EndpointId, Vec<u8>), Connection>>,
     forwards: Forwards,
+    tun: Tun,
     /// For handing to tasks that must not keep the daemon alive.
     this: Weak<Inner>,
 }
@@ -79,6 +82,7 @@ impl Daemon {
         policy.set(AllowlistPolicy::from_config(&config));
         let shared: Arc<dyn Policy> = policy.clone();
 
+        let tun = Tun::default();
         let router = Router::builder(endpoint.clone())
             .accept(echo::ALPN, Guarded::new(Echo, shared.clone()))
             .accept(
@@ -91,11 +95,16 @@ impl Daemon {
             )
             .accept(
                 tailormesh_proto_fwd::ALPN,
-                Guarded::new(ForwardServer::new(shared.clone()), shared),
+                Guarded::new(ForwardServer::new(shared.clone()), shared.clone()),
+            )
+            .accept(
+                tailormesh_proto_tun::ALPN,
+                Guarded::new(tun.server.clone(), shared),
             )
             .spawn();
 
         let wanted = Forwards::wanted(&config);
+        let tun_enabled = config.tun.enable;
         let inner = Arc::new_cyclic(|this| Inner {
             endpoint,
             dir,
@@ -103,9 +112,13 @@ impl Daemon {
             policy,
             conns: Mutex::default(),
             forwards: Forwards::default(),
+            tun,
             this: this.clone(),
         });
         inner.forwards.apply(wanted, &inner.this);
+        if tun_enabled && let Err(e) = inner.tun_up() {
+            tracing::error!("tun not started: {e:#}");
+        }
         Self { inner, router }
     }
 
@@ -134,6 +147,7 @@ impl Daemon {
 
     pub async fn shutdown(self) -> Result<()> {
         self.inner.forwards.stop_all();
+        self.inner.tun.down();
         self.router.shutdown().await?;
         Ok(())
     }
@@ -178,16 +192,37 @@ impl Inner {
                     path: echo::selected_path(&conn).to_string(),
                 })
             }
-            Request::Status => Ok(Response::Status(self.status())),
+            Request::Status => Ok(Response::Status(Box::new(self.status()))),
+            Request::TunUp => {
+                self.tun_up()?;
+                Ok(Response::Done)
+            }
+            Request::TunDown => {
+                self.tun.down();
+                Ok(Response::Done)
+            }
             Request::Reload => {
                 let config = self.dir.load_config()?;
                 self.policy.set(AllowlistPolicy::from_config(&config));
                 self.forwards.apply(Forwards::wanted(&config), &self.this);
                 *self.config.write().expect("config lock poisoned") = config;
+                if want_tun {
+                    self.tun_up()?;
+                }
                 tracing::info!("reloaded config");
                 Ok(Response::Reloaded)
             }
         }
+    }
+
+    fn tun_up(&self) -> Result<()> {
+        let config = self.config.read().expect("config lock poisoned");
+        self.tun.up(
+            &config,
+            self.endpoint.id(),
+            self.policy.clone(),
+            self.this.clone(),
+        )
     }
 
     fn resolve(&self, peer: &str) -> Result<EndpointId> {
@@ -276,6 +311,13 @@ impl Inner {
             network: config.network.id,
             peers,
             forwards: self.forwards.status(),
+            tun: self.tun.status(|node| {
+                config
+                    .peers
+                    .iter()
+                    .find(|p| p.node == node)
+                    .map_or_else(|| node.fmt_short().to_string(), |p| p.name.clone())
+            }),
         }
     }
 }

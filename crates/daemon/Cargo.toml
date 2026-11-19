@@ -6,10 +6,12 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+ipnet.workspace = true
 iroh.workspace = true
 serde.workspace = true
 tailormesh-core.workspace = true
 tailormesh-proto-fwd.workspace = true
+tailormesh-proto-tun.workspace = true
 tailormesh-proto-shell.workspace = true
 tokio.workspace = true
 tracing.workspace = true

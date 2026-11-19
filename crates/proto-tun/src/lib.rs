@@ -1,5 +1,6 @@
 //! `x/tun/1`: IP packets between peers' tun devices, as QUIC datagrams.
 
+pub mod device;
 pub mod engine;
 pub mod frag;
 pub mod packet;

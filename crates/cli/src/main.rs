@@ -91,6 +91,10 @@ enum Command {
         #[arg(long, default_value = "1080")]
         listen: SocksListen,
     },
+    /// Bring up the tun device (x0) with this node's overlay address
+    Up,
+    /// Take the tun device down
+    Down,
     /// Make the daemon re-read config.toml (peers, caps, expose rules, forwards)
     Reload,
     /// Show peers and connection paths
@@ -193,6 +197,16 @@ async fn main() -> Result<()> {
         }
         Command::Forward { peer, spec } => forward(&socket, peer, spec).await,
         Command::Socks { peer, listen } => socks(&socket, peer, listen).await,
+        Command::Up => {
+            ipc::request(&socket, &Request::TunUp).await?;
+            eprintln!("tun up");
+            Ok(())
+        }
+        Command::Down => {
+            ipc::request(&socket, &Request::TunDown).await?;
+            eprintln!("tun down");
+            Ok(())
+        }
         Command::Reload => {
             ipc::request(&socket, &Request::Reload).await?;
             eprintln!("reloaded");
@@ -462,6 +476,20 @@ async fn status(socket: &Path) -> Result<()> {
         match &fwd.error {
             Some(e) => println!("{line}  (not listening: {e})"),
             None => println!("{line}"),
+        }
+    }
+    if let Some(tun) = &status.tun {
+        let ipv4 = tun.ipv4.map(|ip| format!(" {ip}")).unwrap_or_default();
+        println!("tun {}  {}{ipv4}", tun.device, tun.overlay);
+        println!(
+            "  packets tx {} rx {} dropped {}",
+            tun.tx_packets, tun.rx_packets, tun.dropped
+        );
+        if !tun.connected.is_empty() {
+            println!("  connected {}", tun.connected.join(", "));
+        }
+        for route in &tun.routes {
+            println!("  {} -> {}", route.net, route.peer);
         }
     }
     Ok(())

@@ -89,7 +89,7 @@ async fn status(socket: &Path) -> ipc::Status {
     let Response::Status(status) = ipc::request(socket, &Request::Status).await.unwrap() else {
         panic!()
     };
-    status
+    *status
 }
 
 #[tokio::test]

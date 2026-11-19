@@ -24,7 +24,7 @@ impl Fragmenter {
     /// Datagrams carrying `packet`, each at most `max` bytes. Empty if it can't be done
     /// within 255 fragments.
     pub fn split(&mut self, packet: &[u8], max: usize) -> Vec<Bytes> {
-        if 1 + packet.len() <= max {
+        if packet.len() < max {
             let mut d = BytesMut::with_capacity(1 + packet.len());
             d.put_u8(WHOLE);
             d.put_slice(packet);
