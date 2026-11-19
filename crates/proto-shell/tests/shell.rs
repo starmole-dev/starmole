@@ -8,6 +8,7 @@ use tailormesh_core::config::Config;
 use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::policy::AllowlistPolicy;
 use tailormesh_core::testing::{bind, bind_with, loopback_addr};
+use tailormesh_proto_shell::channels::ClientForwards;
 use tailormesh_proto_shell::client::session;
 use tailormesh_proto_shell::server::ShellServer;
 use tailormesh_proto_shell::{ALPN, ServerFrame, ShellReply, ShellRequest};
@@ -60,9 +61,19 @@ impl Harness {
                 ("EVIL".into(), "1".into()),
             ],
             command: Some(vec![command.into()]),
+            forwards: vec![],
         };
         let mut output = Vec::new();
-        let code = session(recv, send, &request, input, &mut output, resizes).await?;
+        let code = session(
+            recv,
+            send,
+            &request,
+            &ClientForwards::none(),
+            input,
+            &mut output,
+            resizes,
+        )
+        .await?;
         Ok((code, String::from_utf8_lossy(&output).into_owned()))
     }
 
@@ -181,6 +192,7 @@ async fn assert_hangup_kills_shell(
         rows: 24,
         env: vec![],
         command: Some(vec!["echo pid=$$; exec sleep 60".into()]),
+        forwards: vec![],
     };
     write_frame(&mut send, &request).await.unwrap();
     let reply: ShellReply = read_frame(&mut recv).await.unwrap().unwrap();
@@ -191,6 +203,7 @@ async fn assert_hangup_kills_shell(
         match read_frame(&mut recv).await.unwrap().unwrap() {
             ServerFrame::Data(data) => out.push_str(&String::from_utf8_lossy(&data)),
             ServerFrame::Exit(code) => panic!("exited early with {code}: {out:?}"),
+            ServerFrame::Channel(msg) => panic!("unexpected channel message {msg:?}"),
         }
         if let Some(pid) = out
             .split("pid=")
@@ -232,4 +245,38 @@ async fn losing_the_connection_kills_the_shell() {
         h.conn.close(0u32.into(), b"gone");
     })
     .await;
+}
+
+mod support;
+
+#[tokio::test]
+async fn agent_is_forwarded_into_shell_sessions() {
+    let agent = support::TestAgent::start();
+    let h = Harness::new(r#"["shell"]"#).await;
+    let (send, recv) = h.conn.open_bi().await.unwrap();
+    let forwards = ClientForwards::agent(agent.socket().to_path_buf());
+    let request = ShellRequest {
+        term: "dumb".into(),
+        cols: 80,
+        rows: 24,
+        env: vec![],
+        command: Some(vec!["ssh-add -l".into()]),
+        forwards: forwards.forwards().to_vec(),
+    };
+    let mut out = Vec::new();
+    let code = session(
+        recv,
+        send,
+        &request,
+        &forwards,
+        &b""[..],
+        &mut out,
+        no_resizes(),
+    )
+    .await
+    .unwrap();
+    let out = String::from_utf8_lossy(&out);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains(support::KEY_COMMENT), "{out}");
+    h.shutdown().await;
 }

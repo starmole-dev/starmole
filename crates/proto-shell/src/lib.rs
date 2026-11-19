@@ -5,11 +5,14 @@
 //! [`ShellReply`]. After `Ok`, the client sends [`ClientFrame`]s and the server sends
 //! [`ServerFrame`]s, ending with [`ServerFrame::Exit`].
 
+pub mod channels;
 pub mod client;
 pub mod exec;
 pub mod server;
 
 use serde::{Deserialize, Serialize};
+
+use crate::channels::{ChannelMsg, Forward};
 
 pub const ALPN: &[u8] = b"x/shell/1";
 
@@ -68,6 +71,8 @@ pub struct ShellRequest {
     /// Run this through the login shell's `-c` instead of an interactive shell. Arguments
     /// are joined with spaces, as ssh does.
     pub command: Option<Vec<String>>,
+    /// Local things to make reachable from the session, like the ssh agent.
+    pub forwards: Vec<Forward>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,10 +91,12 @@ pub enum ClientFrame {
     },
     /// Client input ended. Delivered to the PTY as `^D`.
     Eof,
+    Channel(ChannelMsg),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerFrame {
     Data(#[serde(with = "serde_bytes")] Vec<u8>),
+    Channel(ChannelMsg),
     Exit(i32),
 }

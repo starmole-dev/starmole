@@ -9,6 +9,7 @@ use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::policy::AllowlistPolicy;
 use tailormesh_core::testing::{bind, bind_with, loopback_addr};
 use tailormesh_proto_shell::ShellReply;
+use tailormesh_proto_shell::channels::ClientForwards;
 use tailormesh_proto_shell::exec::{
     ALPN, ExecClientFrame, ExecRequest, ExecServer, ExecServerFrame, run,
 };
@@ -50,6 +51,16 @@ impl Harness {
     }
 
     async fn exec(&self, command: &[&str], stdin: Vec<u8>) -> Result<Output> {
+        self.exec_with(command, stdin, &ClientForwards::none())
+            .await
+    }
+
+    async fn exec_with(
+        &self,
+        command: &[&str],
+        stdin: Vec<u8>,
+        forwards: &ClientForwards,
+    ) -> Result<Output> {
         let (send, recv) = self.conn.open_bi().await?;
         let request = ExecRequest {
             command: command.iter().map(|s| s.to_string()).collect(),
@@ -57,12 +68,14 @@ impl Harness {
                 ("LANG".into(), "C.UTF-8".into()),
                 ("EVIL".into(), "1".into()),
             ],
+            forwards: forwards.forwards().to_vec(),
         };
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let code = run(
             recv,
             send,
             &request,
+            forwards,
             std::io::Cursor::new(stdin),
             &mut stdout,
             &mut stderr,
@@ -177,6 +190,7 @@ async fn hangup_kills_the_command() {
     let request = ExecRequest {
         command: vec!["echo $$; exec sleep 60".into()],
         env: vec![],
+        forwards: vec![],
     };
     write_frame(&mut send, &request).await.unwrap();
     let reply: ShellReply = read_frame(&mut recv).await.unwrap().unwrap();
@@ -209,6 +223,7 @@ async fn connection_loss_kills_command_blocked_on_stdin() {
     let request = ExecRequest {
         command: vec!["echo $$; exec sleep 60".into()],
         env: vec![],
+        forwards: vec![],
     };
     write_frame(&mut send, &request).await.unwrap();
     let reply: ShellReply = read_frame(&mut recv).await.unwrap().unwrap();
@@ -240,5 +255,81 @@ async fn connection_loss_kills_command_blocked_on_stdin() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     flood.abort();
+    h.shutdown().await;
+}
+
+mod support;
+
+#[tokio::test]
+async fn agent_is_forwarded() {
+    let agent = support::TestAgent::start();
+    let h = Harness::new(r#"["shell"]"#).await;
+    let forwards = ClientForwards::agent(agent.socket().to_path_buf());
+    let out = h
+        .exec_with(&["ssh-add -l"], vec![], &forwards)
+        .await
+        .unwrap();
+    assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let listing = String::from_utf8(out.stdout).unwrap();
+    assert!(listing.contains(support::KEY_COMMENT), "{listing}");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_handles_concurrent_connections() {
+    let agent = support::TestAgent::start();
+    let h = Harness::new(r#"["shell"]"#).await;
+    let forwards = ClientForwards::agent(agent.socket().to_path_buf());
+    let script = "for i in 1 2 3 4 5 6 7 8; do ssh-add -l > /dev/null & done; \
+                  fails=0; for job in $(jobs -p); do wait $job || fails=$((fails+1)); done; \
+                  echo fails=$fails";
+    let out = h.exec_with(&[script], vec![], &forwards).await.unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "fails=0");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_socket_is_removed_after_the_command() {
+    let agent = support::TestAgent::start();
+    let h = Harness::new(r#"["shell"]"#).await;
+    let forwards = ClientForwards::agent(agent.socket().to_path_buf());
+    let out = h
+        .exec_with(&["echo $SSH_AUTH_SOCK"], vec![], &forwards)
+        .await
+        .unwrap();
+    let remote_socket = std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+    assert!(remote_socket.ends_with("agent.sock"), "{remote_socket:?}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while remote_socket.exists() {
+        assert!(tokio::time::Instant::now() < deadline, "socket left behind");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn unreachable_local_agent_fails_remotely_without_ending_the_session() {
+    let h = Harness::new(r#"["shell"]"#).await;
+    let forwards = ClientForwards::agent("/nonexistent/agent.sock".into());
+    let out = h
+        .exec_with(&["ssh-add -l; echo still-here"], vec![], &forwards)
+        .await
+        .unwrap();
+    assert_eq!(out.code, 0);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("still-here"));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn no_agent_socket_without_forwarding() {
+    let h = Harness::new(r#"["shell"]"#).await;
+    let out = h
+        .exec(
+            &["case \"$SSH_AUTH_SOCK\" in */x-agent-*) echo forwarded;; *) echo none;; esac"],
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.stdout, b"none\n");
     h.shutdown().await;
 }

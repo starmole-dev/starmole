@@ -5,15 +5,18 @@ use tailormesh_core::framing::{read_frame, write_frame};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
+use crate::channels::{ChannelMsg, Channels, ClientForwards, Forward};
 use crate::{ClientFrame, ServerFrame, ShellReply, ShellRequest, forwarded_env};
 
 /// Runs a session against the server on `recv`/`send`, copying `input` to the remote
-/// PTY and remote output to `output`. `resizes` delivers terminal size changes.
+/// PTY and remote output to `output`. `resizes` delivers terminal size changes, and
+/// `forwards` connects the channels the server opens (`request.forwards` must match).
 /// Returns the remote exit code.
 pub async fn session<R, W, I, O>(
     mut recv: R,
     mut send: W,
     request: &ShellRequest,
+    forwards: &ClientForwards,
     input: I,
     mut output: O,
     resizes: mpsc::Receiver<(u16, u16)>,
@@ -24,6 +27,7 @@ where
     I: AsyncRead + Unpin + Send + 'static,
     O: AsyncWrite + Unpin,
 {
+    debug_assert_eq!(request.forwards, forwards.forwards());
     write_frame(&mut send, request).await?;
     let reply: ShellReply = read_frame(&mut recv)
         .await?
@@ -34,13 +38,19 @@ where
         ShellReply::Error(e) => bail!("server failed to start shell: {e}"),
     }
 
-    let writer = tokio::spawn(forward_input(send, input, resizes));
+    let (channels, channel_out) = Channels::new();
+    let writer = tokio::spawn(forward_input(send, input, resizes, channel_out));
 
     let result = loop {
         match read_frame(&mut recv).await? {
             Some(ServerFrame::Data(data)) => {
                 output.write_all(&data).await?;
                 output.flush().await?;
+            }
+            Some(ServerFrame::Channel(msg)) => {
+                if let Some((id, forward)) = channels.handle(msg) {
+                    forwards.open(&channels, id, forward);
+                }
             }
             Some(ServerFrame::Exit(code)) => break Ok(code),
             None => break Err(anyhow::anyhow!("connection closed without exit status")),
@@ -54,6 +64,7 @@ async fn forward_input<W, I>(
     mut send: W,
     mut input: I,
     mut resizes: mpsc::Receiver<(u16, u16)>,
+    mut channel_out: mpsc::Receiver<ChannelMsg>,
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -71,6 +82,7 @@ where
                 n => ClientFrame::Data(buf[..n].to_vec()),
             },
             Some((cols, rows)) = resizes.recv() => ClientFrame::Resize { cols, rows },
+            Some(msg) = channel_out.recv() => ClientFrame::Channel(msg),
             // Keep `send` open: the server treats a closed stream as a hangup. The task
             // is aborted once the exit status arrives.
             else => std::future::pending().await,
@@ -80,7 +92,7 @@ where
 }
 
 /// Builds a request for the current terminal: `$TERM`, size, and locale variables.
-pub fn request_for_terminal(command: Option<Vec<String>>) -> ShellRequest {
+pub fn request_for_terminal(command: Option<Vec<String>>, forwards: &[Forward]) -> ShellRequest {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     ShellRequest {
         term: std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into()),
@@ -88,17 +100,23 @@ pub fn request_for_terminal(command: Option<Vec<String>>) -> ShellRequest {
         rows,
         env: forwarded_env(),
         command,
+        forwards: forwards.to_vec(),
     }
 }
 
 /// Runs a session on the local terminal: raw mode while connected, stdin/stdout
 /// forwarded, window size changes sent along. Returns the remote exit code.
-pub async fn run_terminal<R, W>(recv: R, send: W, command: Option<Vec<String>>) -> Result<i32>
+pub async fn run_terminal<R, W>(
+    recv: R,
+    send: W,
+    command: Option<Vec<String>>,
+    forwards: &ClientForwards,
+) -> Result<i32>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let request = request_for_terminal(command);
+    let request = request_for_terminal(command, forwards.forwards());
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
     let (resize_tx, resize_rx) = mpsc::channel(4);
@@ -126,6 +144,7 @@ where
         recv,
         send,
         &request,
+        forwards,
         tokio::io::stdin(),
         tokio::io::stdout(),
         resize_rx,

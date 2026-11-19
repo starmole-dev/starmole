@@ -3119,6 +3119,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "tailormesh-core",
+ "tempfile",
  "tokio",
  "tracing",
 ]

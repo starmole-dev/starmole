@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::channels::{ChannelMsg, Channels, ClientForwards, Forward, ServerForwards};
 use crate::{ShellReply, forwarded_env, is_forwarded_env, login_shell, spawn_frame_reader};
 
 pub const ALPN: &[u8] = b"x/exec/1";
@@ -39,14 +40,17 @@ pub struct ExecRequest {
     /// Client environment to pass on. The server only accepts `LANG`, `LC_*` and
     /// `COLORTERM`.
     pub env: Vec<(String, String)>,
+    /// Local things to make reachable from the command, like the ssh agent.
+    pub forwards: Vec<Forward>,
 }
 
 impl ExecRequest {
     /// A request for `command` with the locale variables of this process.
-    pub fn new(command: Vec<String>) -> Self {
+    pub fn new(command: Vec<String>, forwards: &[Forward]) -> Self {
         Self {
             command,
             env: forwarded_env(),
+            forwards: forwards.to_vec(),
         }
     }
 }
@@ -56,12 +60,14 @@ pub enum ExecClientFrame {
     Stdin(#[serde(with = "serde_bytes")] Vec<u8>),
     /// Closes the command's stdin.
     StdinEof,
+    Channel(ChannelMsg),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExecServerFrame {
     Stdout(#[serde(with = "serde_bytes")] Vec<u8>),
     Stderr(#[serde(with = "serde_bytes")] Vec<u8>),
+    Channel(ChannelMsg),
     /// Exit code, or 128 + signal number if the command was killed.
     Exit(i32),
 }
@@ -116,6 +122,15 @@ where
         return Ok(());
     }
 
+    let (channels, mut channel_out) = Channels::new();
+    let forwards = match ServerForwards::start(&request.forwards, &channels) {
+        Ok(forwards) => forwards,
+        Err(e) => {
+            write_frame(&mut send, &ShellReply::Error(format!("{e:#}"))).await?;
+            return Err(e);
+        }
+    };
+
     let mut cmd = Command::new(login_shell());
     cmd.arg("-c")
         .arg(request.command.join(" "))
@@ -126,6 +141,7 @@ where
                 .filter(|(k, _)| is_forwarded_env(k))
                 .cloned(),
         )
+        .envs(forwards.env.iter().cloned())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -147,7 +163,7 @@ where
     let stdout = child.stdout.take().expect("stdout is piped");
     let stderr = child.stderr.take().expect("stderr is piped");
 
-    let mut hangup = spawn_stdin_writer(recv, stdin);
+    let mut hangup = spawn_stdin_writer(recv, stdin, channels);
     let (out_tx, mut output) = mpsc::channel(32);
     spawn_pipe_reader(stdout, out_tx.clone(), ExecServerFrame::Stdout);
     spawn_pipe_reader(stderr, out_tx, ExecServerFrame::Stderr);
@@ -161,6 +177,9 @@ where
         tokio::select! {
             _ = &mut hangup => bail!("client disconnected"),
             _ = send.stopped() => bail!("client stopped reading"),
+            Some(msg) = channel_out.recv() => {
+                write_frame(&mut send, &ExecServerFrame::Channel(msg)).await?;
+            }
             frame = output.recv(), if !output_done => match frame {
                 Some(frame) => write_frame(&mut send, &frame).await?,
                 None => output_done = true,
@@ -182,8 +201,9 @@ where
 
 /// Feeds client frames into the command's stdin. Writing here, rather than in the main
 /// loop, means a command that doesn't read stdin only stalls the client's input, not
-/// the output. The returned receiver resolves when the client stream ends.
-fn spawn_stdin_writer<R>(recv: R, stdin: ChildStdin) -> oneshot::Receiver<()>
+/// the output. Channel messages go to `channels`; they wait behind a blocked stdin.
+/// The returned receiver resolves when the client stream ends.
+fn spawn_stdin_writer<R>(recv: R, stdin: ChildStdin, channels: Channels) -> oneshot::Receiver<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
@@ -201,6 +221,9 @@ where
                     }
                 }
                 ExecClientFrame::StdinEof => stdin = None,
+                ExecClientFrame::Channel(msg) => {
+                    channels.handle(msg);
+                }
             }
         }
         let _ = gone_tx.send(());
@@ -226,11 +249,13 @@ fn spawn_pipe_reader<P>(
 }
 
 /// Runs `request` against the server on `recv`/`send`, copying `stdin` to the command
-/// and its output to `stdout`/`stderr`. Returns the remote exit code.
+/// and its output to `stdout`/`stderr`. `forwards` connects the channels the server
+/// opens (`request.forwards` must match). Returns the remote exit code.
 pub async fn run<R, W, I, O, E>(
     mut recv: R,
     mut send: W,
     request: &ExecRequest,
+    forwards: &ClientForwards,
     stdin: I,
     mut stdout: O,
     mut stderr: E,
@@ -242,6 +267,7 @@ where
     O: AsyncWrite + Unpin,
     E: AsyncWrite + Unpin,
 {
+    debug_assert_eq!(request.forwards, forwards.forwards());
     write_frame(&mut send, request).await?;
     let reply: ShellReply = read_frame(&mut recv)
         .await?
@@ -252,7 +278,8 @@ where
         ShellReply::Error(e) => bail!("server failed to run command: {e}"),
     }
 
-    let writer = tokio::spawn(forward_stdin(send, stdin));
+    let (channels, channel_out) = Channels::new();
+    let writer = tokio::spawn(forward_stdin(send, stdin, channel_out));
     let result = loop {
         match read_frame(&mut recv).await? {
             Some(ExecServerFrame::Stdout(data)) => {
@@ -263,6 +290,11 @@ where
                 stderr.write_all(&data).await?;
                 stderr.flush().await?;
             }
+            Some(ExecServerFrame::Channel(msg)) => {
+                if let Some((id, forward)) = channels.handle(msg) {
+                    forwards.open(&channels, id, forward);
+                }
+            }
             Some(ExecServerFrame::Exit(code)) => break Ok(code),
             None => break Err(anyhow!("connection closed without exit status")),
         }
@@ -271,20 +303,31 @@ where
     result
 }
 
-async fn forward_stdin<W, I>(mut send: W, mut stdin: I) -> Result<()>
+async fn forward_stdin<W, I>(
+    mut send: W,
+    mut stdin: I,
+    mut channel_out: mpsc::Receiver<ChannelMsg>,
+) -> Result<()>
 where
     W: AsyncWrite + Unpin,
     I: AsyncRead + Unpin,
 {
     let mut buf = vec![0u8; CHUNK];
+    let mut stdin_open = true;
     loop {
-        match stdin.read(&mut buf).await? {
-            0 => break,
-            n => write_frame(&mut send, &ExecClientFrame::Stdin(buf[..n].to_vec())).await?,
-        }
+        let frame = tokio::select! {
+            n = stdin.read(&mut buf), if stdin_open => match n? {
+                0 => {
+                    stdin_open = false;
+                    ExecClientFrame::StdinEof
+                }
+                n => ExecClientFrame::Stdin(buf[..n].to_vec()),
+            },
+            Some(msg) = channel_out.recv() => ExecClientFrame::Channel(msg),
+            // Keep `send` open: the server treats a closed stream as a hangup. The task
+            // is aborted once the exit status arrives.
+            else => std::future::pending().await,
+        };
+        write_frame(&mut send, &frame).await?;
     }
-    write_frame(&mut send, &ExecClientFrame::StdinEof).await?;
-    // Keep `send` open: the server treats a closed stream as a hangup. The task is
-    // aborted once the exit status arrives.
-    std::future::pending().await
 }

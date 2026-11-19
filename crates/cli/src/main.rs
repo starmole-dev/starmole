@@ -9,6 +9,7 @@ use tailormesh_core::echo::{self, Echo};
 use tailormesh_core::network::NetworkId;
 use tailormesh_core::{EndpointId, addr, endpoint, keyfile};
 use tailormesh_daemon::ipc::{self, Request, Response};
+use tailormesh_proto_shell::channels::ClientForwards;
 
 #[derive(Parser)]
 #[command(
@@ -48,6 +49,9 @@ enum Command {
     Daemon,
     /// Open a shell on a peer, or run a command there
     Shell {
+        /// Forward your ssh agent (SSH_AUTH_SOCK) to the session
+        #[arg(short = 'A', long)]
+        forward_agent: bool,
         /// Peer alias or node id
         peer: String,
         /// Command to run instead of an interactive shell
@@ -57,6 +61,9 @@ enum Command {
     /// Run a command on a peer without a PTY, like `ssh host cmd`. Works as
     /// `rsync -e "x exec"` or `GIT_SSH_COMMAND="x exec"`.
     Exec {
+        /// Forward your ssh agent (SSH_AUTH_SOCK) to the command
+        #[arg(short = 'A', long)]
+        forward_agent: bool,
         /// Peer alias or node id
         peer: String,
         /// Command and arguments, joined with spaces and run by the remote shell
@@ -144,13 +151,21 @@ async fn main() -> Result<()> {
             command: PeerCommand::Add { name, node, caps },
         } => peer_add(&dir, &socket, &name, node, &caps).await,
         Command::Daemon => tailormesh_daemon::run(dir, socket).await,
-        Command::Shell { peer, command } => {
-            let code = shell(&socket, peer, command).await?;
+        Command::Shell {
+            forward_agent,
+            peer,
+            command,
+        } => {
+            let code = shell(&socket, peer, command, forward_agent).await?;
             // Exit right away: tokio's stdin reader may still be blocked on a read.
             std::process::exit(code);
         }
-        Command::Exec { peer, command } => {
-            let code = exec(&socket, peer, command).await?;
+        Command::Exec {
+            forward_agent,
+            peer,
+            command,
+        } => {
+            let code = exec(&socket, peer, command, forward_agent).await?;
             std::process::exit(code);
         }
         Command::Status => status(&socket).await,
@@ -281,21 +296,43 @@ async fn open_stream(socket: &Path, peer: String, alpn: &[u8]) -> Result<tokio::
     }
 }
 
-async fn shell(socket: &Path, peer: String, command: Vec<String>) -> Result<i32> {
+/// The client side of `-A`.
+fn client_forwards(forward_agent: bool) -> Result<ClientForwards> {
+    if forward_agent {
+        ClientForwards::agent_from_env()
+    } else {
+        Ok(ClientForwards::none())
+    }
+}
+
+async fn shell(
+    socket: &Path,
+    peer: String,
+    command: Vec<String>,
+    forward_agent: bool,
+) -> Result<i32> {
+    let forwards = client_forwards(forward_agent)?;
     let (recv, send) = open_stream(socket, peer, tailormesh_proto_shell::ALPN)
         .await?
         .into_split();
     let command = (!command.is_empty()).then_some(command);
-    tailormesh_proto_shell::client::run_terminal(recv, send, command).await
+    tailormesh_proto_shell::client::run_terminal(recv, send, command, &forwards).await
 }
 
-async fn exec(socket: &Path, peer: String, command: Vec<String>) -> Result<i32> {
+async fn exec(
+    socket: &Path,
+    peer: String,
+    command: Vec<String>,
+    forward_agent: bool,
+) -> Result<i32> {
     use tailormesh_proto_shell::exec;
+    let forwards = client_forwards(forward_agent)?;
     let (recv, send) = open_stream(socket, peer, exec::ALPN).await?.into_split();
     exec::run(
         recv,
         send,
-        &exec::ExecRequest::new(command),
+        &exec::ExecRequest::new(command, forwards.forwards()),
+        &forwards,
         tokio::io::stdin(),
         tokio::io::stdout(),
         tokio::io::stderr(),

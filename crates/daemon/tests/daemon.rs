@@ -7,6 +7,7 @@ use tailormesh_core::testing::{bind_with, loopback_addr};
 use tailormesh_daemon::ipc::{self, Request, Response};
 use tailormesh_daemon::{Daemon, bind_socket};
 use tailormesh_proto_shell::ShellRequest;
+use tailormesh_proto_shell::channels::ClientForwards;
 use tailormesh_proto_shell::client::session;
 use tempfile::TempDir;
 use tokio::net::UnixStream;
@@ -80,6 +81,7 @@ fn shell_request(command: &str) -> ShellRequest {
         rows: 24,
         env: vec![],
         command: Some(vec![command.into()]),
+        forwards: vec![],
     }
 }
 
@@ -122,9 +124,17 @@ async fn shell_session_through_socket() {
     let (recv, send) = stream.into_split();
     let request = shell_request("echo via-daemon; exit 5");
     let mut out = Vec::new();
-    let code = session(recv, send, &request, &b""[..], &mut out, mpsc::channel(1).1)
-        .await
-        .unwrap();
+    let code = session(
+        recv,
+        send,
+        &request,
+        &ClientForwards::none(),
+        &b""[..],
+        &mut out,
+        mpsc::channel(1).1,
+    )
+    .await
+    .unwrap();
     assert_eq!(code, 5);
     assert!(String::from_utf8_lossy(&out).contains("via-daemon"));
 }
@@ -139,6 +149,7 @@ async fn shell_denied_without_cap() {
         recv,
         send,
         &request,
+        &ClientForwards::none(),
         &b""[..],
         Vec::new(),
         mpsc::channel(1).1,
@@ -222,11 +233,20 @@ async fn exec_through_socket() {
     let request = ExecRequest {
         command: vec!["tr a-z A-Z; exit 2".into()],
         env: vec![],
+        forwards: vec![],
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = exec::run(recv, send, &request, &b"piped\n"[..], &mut out, &mut err)
-        .await
-        .unwrap();
+    let code = exec::run(
+        recv,
+        send,
+        &request,
+        &ClientForwards::none(),
+        &b"piped\n"[..],
+        &mut out,
+        &mut err,
+    )
+    .await
+    .unwrap();
     assert_eq!(code, 2);
     assert_eq!(out, b"PIPED\n");
 }

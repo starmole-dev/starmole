@@ -12,6 +12,7 @@ use tailormesh_core::policy::{Capability, Policy};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
+use crate::channels::{ChannelMsg, Channels, ServerForwards};
 use crate::{
     ClientFrame, ServerFrame, ShellReply, ShellRequest, is_forwarded_env, login_shell,
     spawn_frame_reader,
@@ -71,8 +72,11 @@ where
         return Ok(());
     }
 
-    let pty = match Pty::spawn(&request) {
-        Ok(pty) => pty,
+    let (channels, channel_out) = Channels::new();
+    let started = ServerForwards::start(&request.forwards, &channels)
+        .and_then(|forwards| Ok((Pty::spawn(&request, &forwards.env)?, forwards)));
+    let (pty, _forwards) = match started {
+        Ok(started) => started,
         Err(e) => {
             write_frame(&mut send, &ShellReply::Error(format!("{e:#}"))).await?;
             return Err(e);
@@ -81,7 +85,7 @@ where
     write_frame(&mut send, &ShellReply::Ok).await?;
     tracing::info!(peer = %peer.fmt_short(), command = ?request.command, "shell session started");
 
-    let code = pty.run(recv, &mut send).await?;
+    let code = pty.run(recv, &mut send, &channels, channel_out).await?;
     tracing::info!(peer = %peer.fmt_short(), code, "shell session ended");
     Ok(())
 }
@@ -92,7 +96,7 @@ struct Pty {
 }
 
 impl Pty {
-    fn spawn(request: &ShellRequest) -> Result<Self> {
+    fn spawn(request: &ShellRequest, extra_env: &[(String, String)]) -> Result<Self> {
         let pair = native_pty_system()
             .openpty(size(request.cols, request.rows))
             .map_err(|e| anyhow!("opening pty: {e:#}"))?;
@@ -109,6 +113,9 @@ impl Pty {
         for (key, value) in request.env.iter().filter(|(k, _)| is_forwarded_env(k)) {
             cmd.env(key, value);
         }
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
 
         let child = pair
             .slave
@@ -123,7 +130,13 @@ impl Pty {
     }
 
     /// Pumps data until the child exits and returns its exit code.
-    async fn run<R, W>(self, recv: R, send: &mut W) -> Result<i32>
+    async fn run<R, W>(
+        self,
+        recv: R,
+        send: &mut W,
+        channels: &Channels,
+        mut channel_out: mpsc::Receiver<ChannelMsg>,
+    ) -> Result<i32>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin,
@@ -155,12 +168,16 @@ impl Pty {
                     Some(ClientFrame::Eof) => {
                         let _ = input.send(vec![EOF_CHAR]);
                     }
+                    Some(ClientFrame::Channel(msg)) => {
+                        channels.handle(msg);
+                    }
                     None => {
                         // Client went away: hang up on the shell.
                         let _ = killer.kill();
                         return Err(anyhow!("client disconnected"));
                     }
                 },
+                Some(msg) = channel_out.recv() => write_frame(send, &ServerFrame::Channel(msg)).await?,
                 chunk = output.recv(), if !output_done => match chunk {
                     Some(data) => write_frame(send, &ServerFrame::Data(data)).await?,
                     None => output_done = true,
