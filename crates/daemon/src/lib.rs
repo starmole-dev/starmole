@@ -21,6 +21,7 @@ use tailormesh_core::echo::{self, Echo};
 use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::guard::Guarded;
 use tailormesh_core::policy::{AllowlistPolicy, Capability, Policy};
+use tailormesh_core::portmap::{self, PortMap};
 use tailormesh_core::{endpoint, keyfile};
 use tailormesh_proto_fwd::ForwardServer;
 use tailormesh_proto_shell::exec::ExecServer;
@@ -62,6 +63,8 @@ impl Policy for SharedPolicy {
 pub struct Daemon {
     inner: Arc<Inner>,
     acceptor: Acceptor,
+    /// Works around iroh not mapping ports over PCP/NAT-PMP.
+    _portmap: Option<PortMap>,
 }
 
 struct Inner {
@@ -142,7 +145,12 @@ impl Daemon {
             handlers,
             Arc::new(move |alpn| weak.upgrade()?.transport_for(alpn)),
         );
-        Self { inner, acceptor }
+        let _portmap = portmap::start(inner.endpoint.clone());
+        Self {
+            inner,
+            acceptor,
+            _portmap,
+        }
     }
 
     pub fn endpoint(&self) -> &Endpoint {

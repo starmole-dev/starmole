@@ -11,7 +11,8 @@ pub mod guard;
 pub mod keyfile;
 pub mod network;
 pub mod policy;
-#[cfg(feature = "test-support")]
+pub mod portmap;
+#[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 
 pub use iroh::{EndpointId, SecretKey};

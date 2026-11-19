@@ -9,6 +9,7 @@ anyhow.workspace = true
 blake3.workspace = true
 iroh.workspace = true
 noq-proto.workspace = true
+portmapper.workspace = true
 ipnet.workspace = true
 postcard.workspace = true
 serde.workspace = true

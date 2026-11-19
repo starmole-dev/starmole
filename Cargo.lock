@@ -3356,6 +3356,7 @@ dependencies = [
  "ipnet",
  "iroh",
  "noq-proto",
+ "portmapper",
  "postcard",
  "serde",
  "tailormesh-core",
