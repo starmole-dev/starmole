@@ -2,10 +2,12 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
+use ipnet::IpNet;
 use iroh::RelayUrl;
 use serde::{Deserialize, Deserializer};
 
@@ -70,6 +72,8 @@ pub struct Config {
     pub peers: Vec<PeerConfig>,
     #[serde(default)]
     pub expose: ExposeConfig,
+    #[serde(default)]
+    pub tun: TunConfig,
 }
 
 impl Config {
@@ -119,6 +123,17 @@ impl Config {
         for (peer, addr) in all_listens {
             if !listens.insert(addr) {
                 bail!("peer {peer:?}: {addr} is used by more than one forward");
+            }
+        }
+        if self.tun.enable && self.network.id.is_none() {
+            bail!("[tun] enable needs [network] id, which overlay addresses are derived from");
+        }
+        let mut ipv4s: HashSet<Ipv4Addr> = self.tun.ipv4.into_iter().collect();
+        for peer in &self.peers {
+            if let Some(ip) = peer.ipv4
+                && !ipv4s.insert(ip)
+            {
+                bail!("peer {:?}: ipv4 {ip} is used twice", peer.name);
             }
         }
         Ok(())
@@ -215,6 +230,8 @@ pub struct PeerConfig {
     pub forward: Vec<LocalForward>,
     /// Run a SOCKS5 proxy that connects through this peer.
     pub socks: Option<SocksListen>,
+    /// The peer's IPv4 address on the tun device, if it has one (its `[tun] ipv4`).
+    pub ipv4: Option<Ipv4Addr>,
 }
 
 /// What this node lets peers with the `forward` cap reach.
@@ -223,6 +240,25 @@ pub struct PeerConfig {
 pub struct ExposeConfig {
     #[serde(default)]
     pub forward: Vec<ExposeRule>,
+    /// Subnets behind this node that peers with the `tun` cap may reach over the tun
+    /// device. The node must forward (and usually masquerade) for them.
+    #[serde(default)]
+    pub routes: Vec<IpNet>,
+}
+
+/// The tun device (`x up`).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunConfig {
+    /// Bring the device up when the daemon starts.
+    #[serde(default)]
+    pub enable: bool,
+    /// Route to subnets that peers expose.
+    #[serde(default)]
+    pub accept_routes: bool,
+    /// An IPv4 address for this node on the device, for IPv4 subnet routes. Peers list it
+    /// as `ipv4` on their entry for this node.
+    pub ipv4: Option<Ipv4Addr>,
 }
 
 /// Capabilities a peer can be granted in `config.toml`.
@@ -231,6 +267,7 @@ pub struct ExposeConfig {
 pub enum CapName {
     Shell,
     Forward,
+    Tun,
 }
 
 #[cfg(test)]
@@ -392,7 +429,7 @@ mod tests {
         assert!(Config::parse(&format!("{peer}forward = [\"nope\"]")).is_err());
         assert!(Config::parse(&format!("{peer}socks = \"x\"")).is_err());
         assert!(Config::parse("[expose]\nforward = [\"localhost:22\"]").is_err());
-        assert!(Config::parse("[expose]\nroutes = []").is_err());
+        assert!(Config::parse("[expose]\nnope = []").is_err());
     }
 
     #[test]
@@ -405,6 +442,63 @@ mod tests {
         );
         let err = Config::parse(&toml).unwrap_err().to_string();
         assert!(err.contains("more than one forward"), "{err}");
+    }
+
+    #[test]
+    fn tun_section_and_peer_ipv4() {
+        let (net, peer) = (node(), node());
+        let c = Config::parse(&format!(
+            r#"
+            [network]
+            id = "{net}"
+
+            [tun]
+            enable = true
+            accept_routes = true
+            ipv4 = "100.64.7.2"
+
+            [expose]
+            routes = ["192.168.1.0/24"]
+
+            [[peer]]
+            name = "work"
+            node = "{peer}"
+            caps = ["tun"]
+            ipv4 = "100.64.7.1"
+            "#
+        ))
+        .unwrap();
+        assert!(c.tun.enable && c.tun.accept_routes);
+        assert_eq!(c.tun.ipv4, Some("100.64.7.2".parse().unwrap()));
+        assert_eq!(
+            c.expose.routes,
+            vec!["192.168.1.0/24".parse::<IpNet>().unwrap()]
+        );
+        assert_eq!(c.peers[0].ipv4, Some("100.64.7.1".parse().unwrap()));
+        assert_eq!(c.peers[0].caps, vec![CapName::Tun]);
+    }
+
+    #[test]
+    fn tun_needs_a_network_id() {
+        let err = Config::parse("[tun]\nenable = true")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[network] id"), "{err}");
+        assert!(Config::parse("[tun]\nenable = false").is_ok());
+    }
+
+    #[test]
+    fn rejects_duplicate_tun_ipv4() {
+        let toml = format!(
+            "[tun]\nipv4 = \"100.64.0.1\"\n[[peer]]\nname = \"a\"\nnode = \"{}\"\nipv4 = \"100.64.0.1\"",
+            node()
+        );
+        assert!(
+            Config::parse(&toml)
+                .unwrap_err()
+                .to_string()
+                .contains("used twice")
+        );
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub trait Policy: Send + Sync + Debug + 'static {
 pub struct AllowlistPolicy {
     peers: HashMap<EndpointId, HashSet<CapName>>,
     expose: Vec<ExposeRule>,
+    routes: Vec<IpNet>,
 }
 
 impl AllowlistPolicy {
@@ -42,6 +43,7 @@ impl AllowlistPolicy {
                 .map(|p| (p.node, p.caps.iter().copied().collect()))
                 .collect(),
             expose: config.expose.forward.clone(),
+            routes: config.expose.routes.clone(),
         }
     }
 }
@@ -60,7 +62,10 @@ impl Policy for AllowlistPolicy {
             Capability::Forward(addr) => {
                 caps.contains(&CapName::Forward) && self.expose.iter().any(|rule| rule.allows(addr))
             }
-            Capability::Tun | Capability::Route(_) => false,
+            Capability::Tun => caps.contains(&CapName::Tun),
+            Capability::Route(net) => {
+                caps.contains(&CapName::Tun) && self.routes.iter().any(|r| r.contains(net))
+            }
         }
     }
 }
@@ -130,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn tun_and_routes_are_never_granted_yet() {
+    fn tun_and_routes_need_the_tun_cap() {
         let n = node();
         let p = policy(&[(n, r#"["shell", "forward"]"#)]);
         assert!(!p.authorize(&n, &Capability::Tun));
@@ -165,5 +170,25 @@ mod tests {
         let n = node();
         let p = policy_exposing(&[(n, r#"["forward"]"#)], "[]");
         assert!(!p.authorize(&n, &Capability::Forward("127.0.0.1:22".parse().unwrap())));
+    }
+
+    #[test]
+    fn routes_need_tun_cap_and_an_exposed_route() {
+        let (tun, shell) = (node(), node());
+        let config = Config::parse(&format!(
+            "[[peer]]\nname = \"t\"\nnode = \"{tun}\"\ncaps = [\"tun\"]\n\
+             [[peer]]\nname = \"s\"\nnode = \"{shell}\"\ncaps = [\"shell\"]\n\
+             [expose]\nroutes = [\"192.168.1.0/24\"]"
+        ))
+        .unwrap();
+        let p = AllowlistPolicy::from_config(&config);
+        let route = |s: &str| Capability::Route(s.parse().unwrap());
+        assert!(p.authorize(&tun, &Capability::Tun));
+        assert!(p.authorize(&tun, &route("192.168.1.10/32")));
+        assert!(p.authorize(&tun, &route("192.168.1.0/25")));
+        assert!(!p.authorize(&tun, &route("192.168.0.0/16")));
+        assert!(!p.authorize(&tun, &route("10.0.0.1/32")));
+        assert!(!p.authorize(&shell, &Capability::Tun));
+        assert!(!p.authorize(&shell, &route("192.168.1.10/32")));
     }
 }
