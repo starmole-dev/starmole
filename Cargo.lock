@@ -3053,6 +3053,7 @@ dependencies = [
  "anyhow",
  "clap",
  "iroh",
+ "portable-pty",
  "tailormesh-core",
  "tailormesh-daemon",
  "tailormesh-proto-shell",

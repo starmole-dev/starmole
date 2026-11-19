@@ -1,14 +1,16 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use iroh::SecretKey;
 use iroh::protocol::Router;
 use tailormesh_core::config::Config;
+use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::policy::AllowlistPolicy;
 use tailormesh_core::testing::{bind, bind_with, loopback_addr};
 use tailormesh_proto_shell::client::session;
 use tailormesh_proto_shell::server::ShellServer;
-use tailormesh_proto_shell::{ALPN, ShellRequest};
+use tailormesh_proto_shell::{ALPN, ServerFrame, ShellReply, ShellRequest};
 use tokio::sync::mpsc;
 
 struct Harness {
@@ -164,4 +166,70 @@ async fn several_sessions_on_one_connection() {
     assert_eq!(a.unwrap().0, 1);
     assert_eq!(b.unwrap().0, 2);
     h.shutdown().await;
+}
+
+/// Starts `exec sleep 60` remotely, waits until it runs, then hangs up with `hang_up`
+/// and checks the remote process is gone.
+async fn assert_hangup_kills_shell(
+    hang_up: impl FnOnce(&Harness, iroh::endpoint::SendStream, iroh::endpoint::RecvStream),
+) {
+    let h = Harness::new(r#"["shell"]"#).await;
+    let (mut send, mut recv) = h.conn.open_bi().await.unwrap();
+    let request = ShellRequest {
+        term: "dumb".into(),
+        cols: 80,
+        rows: 24,
+        env: vec![],
+        command: Some(vec!["echo pid=$$; exec sleep 60".into()]),
+    };
+    write_frame(&mut send, &request).await.unwrap();
+    let reply: ShellReply = read_frame(&mut recv).await.unwrap().unwrap();
+    assert_eq!(reply, ShellReply::Ok);
+
+    let mut out = String::new();
+    let pid: u32 = loop {
+        match read_frame(&mut recv).await.unwrap().unwrap() {
+            ServerFrame::Data(data) => out.push_str(&String::from_utf8_lossy(&data)),
+            ServerFrame::Exit(code) => panic!("exited early with {code}: {out:?}"),
+        }
+        if let Some(pid) = out
+            .split("pid=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|pid| pid.parse().ok())
+        {
+            break pid;
+        }
+    };
+    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+    assert!(proc.exists());
+
+    hang_up(&h, send, recv);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while proc.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pid {pid} still running"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn closing_the_stream_kills_the_shell() {
+    assert_hangup_kills_shell(|_, mut send, recv| {
+        send.finish().unwrap();
+        drop(recv);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn losing_the_connection_kills_the_shell() {
+    assert_hangup_kills_shell(|h, _send, _recv| {
+        h.conn.close(0u32.into(), b"gone");
+    })
+    .await;
 }

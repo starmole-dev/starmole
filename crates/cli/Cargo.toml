@@ -15,6 +15,8 @@ tokio.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+portable-pty.workspace = true
+tailormesh-core = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [[bin]]
