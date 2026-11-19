@@ -545,7 +545,8 @@ async fn ping_embedded(dir: &ConfigDir, peer: &str, count: u64, interval: f64) -
     let key = load_identity(dir)?;
     let config = dir.load_config()?;
     let target = config.resolve_peer(peer)?;
-    let ep = endpoint::builder(key, &config.network).bind().await?;
+    let ep = endpoint::builder(key, &config.network)?.bind().await?;
+    endpoint::add_static_addrs(&ep, &config)?;
 
     let start = Instant::now();
     let conn = match ep.connect(target, echo::ALPN).await {
@@ -577,7 +578,8 @@ async fn ping_embedded(dir: &ConfigDir, peer: &str, count: u64, interval: f64) -
 async fn listen(dir: &ConfigDir) -> Result<()> {
     let key = load_identity(dir)?;
     let config = dir.load_config()?;
-    let ep = endpoint::builder(key, &config.network).bind().await?;
+    let ep = endpoint::builder(key, &config.network)?.bind().await?;
+    endpoint::add_static_addrs(&ep, &config)?;
     let router = Router::builder(ep.clone()).accept(echo::ALPN, Echo).spawn();
 
     println!("listening as {}", ep.id());

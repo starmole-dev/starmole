@@ -250,3 +250,28 @@ async fn exec_through_socket() {
     assert_eq!(code, 2);
     assert_eq!(out, b"PIPED\n");
 }
+
+#[tokio::test]
+async fn peers_are_found_by_static_addrs() {
+    let (a_key, b_key) = (SecretKey::generate(), SecretKey::generate());
+    let b = start(b_key.clone(), &peer_toml("a", &a_key, "[]")).await;
+    let b_addr = loopback_addr(b.daemon.endpoint())
+        .addrs
+        .into_iter()
+        .next()
+        .unwrap();
+    let iroh::TransportAddr::Ip(b_addr) = b_addr else {
+        panic!("ip address expected")
+    };
+
+    // No addrs yet: A can't find B (no lookup in tests).
+    let a = start(a_key, &peer_toml("b", &b_key, "[]")).await;
+    assert!(ipc::request(&a.socket, &ping("b", 1)).await.is_err());
+
+    // Added on reload.
+    let config = format!("{}addrs = [\"{b_addr}\"]\n", peer_toml("b", &b_key, "[]"));
+    std::fs::write(a.dir.path().join("config.toml"), config).unwrap();
+    ipc::request(&a.socket, &Request::Reload).await.unwrap();
+    let response = ipc::request(&a.socket, &ping("b", 2)).await.unwrap();
+    assert!(matches!(response, Response::Pong { .. }), "{response:?}");
+}

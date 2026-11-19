@@ -1,9 +1,13 @@
 //! Building an iroh [`Endpoint`] from our identity and config.
 
-use iroh::endpoint::{Builder, presets};
-use iroh::{Endpoint, RelayMap, RelayMode, SecretKey};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use crate::config::{NetworkConfig, Relay};
+use anyhow::Result;
+use iroh::address_lookup::MemoryLookup;
+use iroh::endpoint::{Builder, presets};
+use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, SecretKey, TransportAddr};
+
+use crate::config::{Config, NetworkConfig, Relay};
 
 /// Maps configured relays to an iroh [`RelayMode`]. `"default"` expands to n0's
 /// production relays.
@@ -24,17 +28,54 @@ pub fn relay_mode(relays: &[Relay]) -> RelayMode {
     }
 }
 
-/// An endpoint builder with our identity, relays and address lookup applied.
-/// Callers add ALPNs (or use a `Router`) and bind.
-pub fn builder(secret: SecretKey, network: &NetworkConfig) -> Builder {
-    let builder = if network.address_lookup {
+/// An endpoint builder with our identity, relays, address lookup and listen port
+/// applied. Callers add ALPNs (or use a `Router`) and bind.
+pub fn builder(secret: SecretKey, network: &NetworkConfig) -> Result<Builder> {
+    let mut builder = if network.address_lookup {
         Endpoint::builder(presets::N0)
     } else {
         Endpoint::builder(presets::Minimal)
     };
-    builder
+    if let Some(port) = network.port {
+        builder = builder
+            .clear_ip_transports()
+            .bind_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?
+            .bind_addr(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))?;
+    }
+    Ok(builder
         .secret_key(secret)
-        .relay_mode(relay_mode(&network.relays))
+        .relay_mode(relay_mode(&network.relays)))
+}
+
+/// Adds a lookup service to `ep` holding the `addrs` of peers in `config`. Keep the
+/// returned handle to update it with [`update_static_addrs`].
+pub fn add_static_addrs(ep: &Endpoint, config: &Config) -> Result<MemoryLookup> {
+    let lookup = MemoryLookup::new();
+    for addr in static_addrs(config) {
+        lookup.add_endpoint_info(addr);
+    }
+    ep.address_lookup()?.add(lookup.clone());
+    Ok(lookup)
+}
+
+/// Replaces the static addresses from `old` with those from `new`.
+pub fn update_static_addrs(lookup: &MemoryLookup, old: &Config, new: &Config) {
+    for peer in &old.peers {
+        lookup.remove_endpoint_info(peer.node);
+    }
+    for addr in static_addrs(new) {
+        lookup.add_endpoint_info(addr);
+    }
+}
+
+/// Addresses of peers with `addrs` in config, for dialing them without lookup.
+pub fn static_addrs(config: &Config) -> Vec<EndpointAddr> {
+    config
+        .peers
+        .iter()
+        .filter(|p| !p.addrs.is_empty())
+        .map(|p| EndpointAddr::from_parts(p.node, p.addrs.iter().map(|a| TransportAddr::Ip(*a))))
+        .collect()
 }
 
 #[cfg(test)]

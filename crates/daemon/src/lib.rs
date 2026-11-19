@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointId};
@@ -71,6 +72,8 @@ struct Inner {
     conns: Mutex<HashMap<(EndpointId, Vec<u8>), Connection>>,
     forwards: Forwards,
     tun: Tun,
+    /// Peer `addrs` from config.
+    static_addrs: Option<MemoryLookup>,
     /// For handing to tasks that must not keep the daemon alive.
     this: Weak<Inner>,
 }
@@ -82,6 +85,9 @@ impl Daemon {
         policy.set(AllowlistPolicy::from_config(&config));
         let shared: Arc<dyn Policy> = policy.clone();
 
+        let static_addrs = endpoint::add_static_addrs(&endpoint, &config)
+            .inspect_err(|e| tracing::warn!("static peer addresses unavailable: {e:#}"))
+            .ok();
         let tun = Tun::default();
         let router = Router::builder(endpoint.clone())
             .accept(echo::ALPN, Guarded::new(Echo, shared.clone()))
@@ -113,6 +119,7 @@ impl Daemon {
             conns: Mutex::default(),
             forwards: Forwards::default(),
             tun,
+            static_addrs,
             this: this.clone(),
         });
         inner.forwards.apply(wanted, &inner.this);
@@ -203,6 +210,10 @@ impl Inner {
             }
             Request::Reload => {
                 let config = self.dir.load_config()?;
+                if let Some(lookup) = &self.static_addrs {
+                    let old = self.config.read().expect("config lock poisoned");
+                    endpoint::update_static_addrs(lookup, &old, &config);
+                }
                 self.policy.set(AllowlistPolicy::from_config(&config));
                 self.forwards.apply(Forwards::wanted(&config), &self.this);
                 *self.config.write().expect("config lock poisoned") = config;
@@ -370,7 +381,7 @@ pub async fn run(dir: ConfigDir, socket: PathBuf) -> Result<()> {
     let key = keyfile::read(&key_path)?;
     let config = dir.load_config()?;
     let listener = bind_socket(&socket).await?;
-    let ep = endpoint::builder(key, &config.network).bind().await?;
+    let ep = endpoint::builder(key, &config.network)?.bind().await?;
     tracing::info!(node = %ep.id(), socket = %socket.display(), "daemon started");
 
     let daemon = Daemon::new(ep, dir, config);

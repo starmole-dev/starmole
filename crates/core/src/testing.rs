@@ -14,6 +14,7 @@ pub fn local_only() -> NetworkConfig {
         id: None,
         relays: vec![],
         address_lookup: false,
+        port: None,
     }
 }
 
@@ -25,6 +26,7 @@ pub async fn bind() -> Endpoint {
 /// Binds an endpoint on 127.0.0.1 with the given key.
 pub async fn bind_with(key: SecretKey) -> Endpoint {
     endpoint::builder(key, &local_only())
+        .expect("valid network config")
         .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .expect("valid bind address")
         .bind()

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -161,6 +161,8 @@ pub struct NetworkConfig {
     /// only be reached by explicit address.
     #[serde(default = "default_true")]
     pub address_lookup: bool,
+    /// UDP port to listen on, for peers that dial this node by address. Random if unset.
+    pub port: Option<u16>,
 }
 
 impl Default for NetworkConfig {
@@ -169,6 +171,7 @@ impl Default for NetworkConfig {
             id: None,
             relays: default_relays(),
             address_lookup: true,
+            port: None,
         }
     }
 }
@@ -232,6 +235,9 @@ pub struct PeerConfig {
     pub socks: Option<SocksListen>,
     /// The peer's IPv4 address on the tun device, if it has one (its `[tun] ipv4`).
     pub ipv4: Option<Ipv4Addr>,
+    /// Addresses to dial this peer at directly, e.g. on a LAN without address lookup.
+    #[serde(default)]
+    pub addrs: Vec<SocketAddr>,
 }
 
 /// What this node lets peers with the `forward` cap reach.
@@ -499,6 +505,23 @@ mod tests {
                 .to_string()
                 .contains("used twice")
         );
+    }
+
+    #[test]
+    fn port_and_peer_addrs() {
+        let c = Config::parse(&format!(
+            "[network]\nport = 4433\n[[peer]]\nname = \"lan\"\nnode = \"{}\"\naddrs = [\"10.0.0.2:4433\", \"[fd00::2]:4433\"]",
+            node()
+        ))
+        .unwrap();
+        assert_eq!(c.network.port, Some(4433));
+        assert_eq!(c.peers[0].addrs.len(), 2);
+        assert!(Config::parse("[network]\nport = 70000").is_err());
+        let bad = format!(
+            "[[peer]]\nname = \"a\"\nnode = \"{}\"\naddrs = [\"host:1\"]",
+            node()
+        );
+        assert!(Config::parse(&bad).is_err());
     }
 
     #[test]
