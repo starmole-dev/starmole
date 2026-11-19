@@ -1,0 +1,19 @@
+[package]
+name = "tailormesh-proto-tun"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+ipnet.workspace = true
+iroh.workspace = true
+serde.workspace = true
+tailormesh-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tailormesh-core = { workspace = true, features = ["test-support"] }

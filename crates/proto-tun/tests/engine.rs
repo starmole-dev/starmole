@@ -1,0 +1,376 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use ipnet::IpNet;
+use iroh::protocol::Router;
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
+use tailormesh_core::addr::overlay_addr;
+use tailormesh_core::config::Config;
+use tailormesh_core::network::NetworkId;
+use tailormesh_core::policy::AllowlistPolicy;
+use tailormesh_core::testing::{bind_with, loopback_addr};
+use tailormesh_proto_tun::engine::{Dialer, Engine, EngineConfig, RouteEvent, RouteHook};
+use tailormesh_proto_tun::{ALPN, TunServer};
+use tokio::sync::mpsc;
+
+const SUBNET: &str = "192.168.50.0/24";
+
+fn v4(s: &str) -> Ipv4Addr {
+    s.parse().unwrap()
+}
+
+/// A minimal IP packet with the given addresses and payload.
+fn packet(src: IpAddr, dst: IpAddr, payload: &[u8]) -> Bytes {
+    let mut p = match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            let mut h = vec![0u8; 20];
+            h[0] = 0x45;
+            h[12..16].copy_from_slice(&s.octets());
+            h[16..20].copy_from_slice(&d.octets());
+            h
+        }
+        (IpAddr::V6(s), IpAddr::V6(d)) => {
+            let mut h = vec![0u8; 40];
+            h[0] = 0x60;
+            h[8..24].copy_from_slice(&s.octets());
+            h[24..40].copy_from_slice(&d.octets());
+            h
+        }
+        _ => panic!("mixed families"),
+    };
+    p.extend_from_slice(payload);
+    p.into()
+}
+
+struct Node {
+    engine: Arc<Engine>,
+    router: Router,
+    overlay: Ipv6Addr,
+    ipv4: Ipv4Addr,
+    /// Packets the engine writes to the "device".
+    received: mpsc::Receiver<Bytes>,
+    /// Packets the "device" hands to the engine.
+    send: mpsc::Sender<Bytes>,
+    routes: Arc<Mutex<Vec<RouteEvent>>>,
+}
+
+impl Node {
+    async fn expect(&mut self, expected: &Bytes) {
+        let got = tokio::time::timeout(Duration::from_secs(5), self.received.recv())
+            .await
+            .expect("packet in time")
+            .expect("device open");
+        assert_eq!(&got, expected);
+    }
+
+    async fn expect_nothing(&mut self) {
+        let got = tokio::time::timeout(Duration::from_millis(300), self.received.recv()).await;
+        assert!(got.is_err(), "unexpected packet {got:?}");
+    }
+}
+
+struct Setup {
+    a_caps: &'static str,
+    b_caps: &'static str,
+    a_accepts_routes: bool,
+    a_max_datagram: Option<usize>,
+    /// Extra IPv4 address A routes to B, which B doesn't own.
+    a_extra_route_to_b: Option<Ipv4Addr>,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            a_caps: r#"["tun"]"#,
+            b_caps: r#"["tun"]"#,
+            a_accepts_routes: true,
+            a_max_datagram: None,
+            a_extra_route_to_b: None,
+        }
+    }
+}
+
+/// Dials peers at `addr`, or fails if there is none.
+fn dialer(ep: &Endpoint, addr: Option<EndpointAddr>) -> Dialer {
+    let ep = ep.clone();
+    Arc::new(move |_peer| {
+        let ep = ep.clone();
+        let addr = addr.clone();
+        Box::pin(async move {
+            let addr = addr.ok_or_else(|| anyhow::anyhow!("no address"))?;
+            Ok(ep.connect(addr, ALPN).await?)
+        })
+    })
+}
+
+/// A route hook that records every event.
+fn recorder() -> (Arc<Mutex<Vec<RouteEvent>>>, RouteHook) {
+    let routes = Arc::new(Mutex::new(Vec::new()));
+    let hook_routes = routes.clone();
+    (
+        routes,
+        Arc::new(move |e| hook_routes.lock().unwrap().push(e)),
+    )
+}
+
+/// Starts an engine on `ep` and accepts `x/tun/1` connections for it.
+fn start_node(ep: Endpoint, config: EngineConfig, routes: Arc<Mutex<Vec<RouteEvent>>>) -> Node {
+    let (send, from_device) = mpsc::channel(64);
+    let (to_device, received) = mpsc::channel(64);
+    let overlay = config.overlay;
+    let ipv4 = config.ipv4.expect("test nodes have an ipv4 address");
+    let engine = Engine::start(config, from_device, to_device);
+    let server = TunServer::default();
+    server.set(Some(engine.clone()));
+    let router = Router::builder(ep).accept(ALPN, server).spawn();
+    Node {
+        engine,
+        router,
+        overlay,
+        ipv4,
+        received,
+        send,
+        routes,
+    }
+}
+
+/// Node A and node B; B exposes [`SUBNET`]. A dials B on demand.
+async fn pair(setup: Setup) -> (Node, Node) {
+    let net = NetworkId::new(SecretKey::generate().public());
+    let (a_key, b_key) = (SecretKey::generate(), SecretKey::generate());
+    let (a_id, b_id) = (a_key.public(), b_key.public());
+    let (a_v4, b_v4) = (v4("100.64.0.1"), v4("100.64.0.2"));
+    let (a_ep, b_ep) = (bind_with(a_key).await, bind_with(b_key).await);
+
+    let peer_toml = |name: &str, id: EndpointId, caps: &str| {
+        format!("[[peer]]\nname = \"{name}\"\nnode = \"{id}\"\ncaps = {caps}\n")
+    };
+    let a_policy =
+        AllowlistPolicy::from_config(&Config::parse(&peer_toml("b", b_id, setup.b_caps)).unwrap());
+    let b_policy = AllowlistPolicy::from_config(
+        &Config::parse(&format!(
+            "{}[expose]\nroutes = [\"{SUBNET}\"]\n",
+            peer_toml("a", a_id, setup.a_caps)
+        ))
+        .unwrap(),
+    );
+
+    let (b_routes, b_hook) = recorder();
+    let b = start_node(
+        b_ep.clone(),
+        EngineConfig {
+            overlay: overlay_addr(&net, &b_id),
+            ipv4: Some(b_v4),
+            peers: vec![(a_id, overlay_addr(&net, &a_id), Some(a_v4))],
+            exposed: vec![SUBNET.parse().unwrap()],
+            accept_routes: false,
+            policy: Arc::new(b_policy),
+            dialer: dialer(&b_ep, None),
+            on_route: b_hook,
+            max_datagram: None,
+        },
+        b_routes,
+    );
+
+    let mut a_peers = vec![(b_id, overlay_addr(&net, &b_id), Some(b_v4))];
+    if let Some(extra) = setup.a_extra_route_to_b {
+        a_peers.push((b_id, overlay_addr(&net, &b_id), Some(extra)));
+    }
+    let (a_routes, a_hook) = recorder();
+    let a = start_node(
+        a_ep.clone(),
+        EngineConfig {
+            overlay: overlay_addr(&net, &a_id),
+            ipv4: Some(a_v4),
+            peers: a_peers,
+            exposed: vec![],
+            accept_routes: setup.a_accepts_routes,
+            policy: Arc::new(a_policy),
+            dialer: dialer(&a_ep, Some(loopback_addr(&b_ep))),
+            on_route: a_hook,
+            max_datagram: setup.a_max_datagram,
+        },
+        a_routes,
+    );
+    (a, b)
+}
+
+async fn wait_for(mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !cond() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "condition not met in time"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn subnet_host() -> IpAddr {
+    "192.168.50.7".parse().unwrap()
+}
+
+#[tokio::test]
+async fn overlay_packets_both_ways_and_first_packet_survives_the_dial() {
+    let (mut a, mut b) = pair(Setup::default()).await;
+    let ping = packet(a.overlay.into(), b.overlay.into(), b"ping");
+    a.send.send(ping.clone()).await.unwrap();
+    b.expect(&ping).await;
+
+    // B answers on the connection A dialed.
+    let pong = packet(b.overlay.into(), a.overlay.into(), b"pong");
+    b.send.send(pong.clone()).await.unwrap();
+    a.expect(&pong).await;
+
+    let v4_ping = packet(a.ipv4.into(), b.ipv4.into(), b"v4");
+    a.send.send(v4_ping.clone()).await.unwrap();
+    b.expect(&v4_ping).await;
+    a.router.shutdown().await.unwrap();
+    b.router.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_packets_are_fragmented() {
+    let (a, mut b) = pair(Setup {
+        a_max_datagram: Some(300),
+        ..Setup::default()
+    })
+    .await;
+    let big = packet(a.overlay.into(), b.overlay.into(), &vec![0xab; 1240]);
+    a.send.send(big.clone()).await.unwrap();
+    b.expect(&big).await;
+}
+
+#[tokio::test]
+async fn spoofed_source_is_dropped() {
+    let (a, mut b) = pair(Setup::default()).await;
+    let real = packet(a.overlay.into(), b.overlay.into(), b"ok");
+    a.send.send(real.clone()).await.unwrap();
+    b.expect(&real).await;
+
+    let spoofed = packet("fd99::1".parse().unwrap(), b.overlay.into(), b"spoof");
+    a.send.send(spoofed).await.unwrap();
+    b.expect_nothing().await;
+    assert_eq!(b.engine.counters.dropped_source.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn destination_not_owned_or_exposed_is_dropped() {
+    let extra = v4("10.99.0.1");
+    let (a, mut b) = pair(Setup {
+        a_extra_route_to_b: Some(extra),
+        ..Setup::default()
+    })
+    .await;
+    let warmup = packet(a.overlay.into(), b.overlay.into(), b"warm");
+    a.send.send(warmup.clone()).await.unwrap();
+    b.expect(&warmup).await;
+
+    a.send
+        .send(packet(a.ipv4.into(), extra.into(), b"x"))
+        .await
+        .unwrap();
+    b.expect_nothing().await;
+    assert_eq!(
+        b.engine
+            .counters
+            .dropped_destination
+            .load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[tokio::test]
+async fn unrouted_destination_is_dropped_locally() {
+    let (a, _b) = pair(Setup::default()).await;
+    a.send
+        .send(packet(a.ipv4.into(), v4("8.8.8.8").into(), b"x"))
+        .await
+        .unwrap();
+    wait_for(|| a.engine.counters.dropped_no_route.load(Ordering::Relaxed) == 1).await;
+}
+
+#[tokio::test]
+async fn exposed_subnet_is_routed_and_removed_with_the_connection() {
+    let (mut a, mut b) = pair(Setup::default()).await;
+    let warmup = packet(a.overlay.into(), b.overlay.into(), b"warm");
+    a.send.send(warmup.clone()).await.unwrap();
+    b.expect(&warmup).await;
+
+    let subnet: IpNet = SUBNET.parse().unwrap();
+    wait_for(|| a.engine.routes().iter().any(|(n, _)| *n == subnet)).await;
+    assert_eq!(
+        *a.routes.lock().unwrap(),
+        vec![
+            RouteEvent::Added("100.64.0.2/32".parse().unwrap()),
+            RouteEvent::Added(subnet)
+        ]
+    );
+
+    let to_lan = packet(a.ipv4.into(), subnet_host(), b"lan");
+    a.send.send(to_lan.clone()).await.unwrap();
+    b.expect(&to_lan).await;
+
+    // An answer from the LAN host comes back with the LAN source.
+    let from_lan = packet(subnet_host(), a.ipv4.into(), b"back");
+    b.send.send(from_lan.clone()).await.unwrap();
+    a.expect(&from_lan).await;
+
+    b.engine.shutdown();
+    wait_for(|| !a.engine.routes().iter().any(|(n, _)| *n == subnet)).await;
+    assert_eq!(
+        a.routes.lock().unwrap().last(),
+        Some(&RouteEvent::Removed(subnet))
+    );
+}
+
+#[tokio::test]
+async fn routes_are_ignored_without_accept_routes() {
+    let (a, mut b) = pair(Setup {
+        a_accepts_routes: false,
+        ..Setup::default()
+    })
+    .await;
+    let warmup = packet(a.overlay.into(), b.overlay.into(), b"warm");
+    a.send.send(warmup.clone()).await.unwrap();
+    b.expect(&warmup).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let subnet: IpNet = SUBNET.parse().unwrap();
+    assert!(!a.engine.routes().iter().any(|(n, _)| *n == subnet));
+    assert!(
+        !a.routes
+            .lock()
+            .unwrap()
+            .contains(&RouteEvent::Added(subnet))
+    );
+}
+
+#[tokio::test]
+async fn peer_without_tun_cap_is_refused() {
+    // B doesn't give A the tun cap.
+    let (a, mut b) = pair(Setup {
+        a_caps: r#"["shell"]"#,
+        ..Setup::default()
+    })
+    .await;
+    a.send
+        .send(packet(a.overlay.into(), b.overlay.into(), b"x"))
+        .await
+        .unwrap();
+    b.expect_nothing().await;
+    assert!(b.engine.connected().is_empty());
+}
+
+#[tokio::test]
+async fn no_route_to_peer_without_tun_cap() {
+    // A doesn't give B the tun cap, so A has no route to B at all.
+    let (a, _b) = pair(Setup {
+        b_caps: r#"["shell"]"#,
+        ..Setup::default()
+    })
+    .await;
+    assert!(a.engine.routes().is_empty());
+}

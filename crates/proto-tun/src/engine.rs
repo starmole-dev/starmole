@@ -1,0 +1,381 @@
+//! Moves packets between the local tun device and peers.
+//!
+//! Outbound: a packet read from the device is routed by destination to a peer and sent
+//! as datagrams on that peer's `x/tun/1` connection, dialing it on demand. Inbound: a
+//! packet from a peer is written to the device only if the peer has the `tun` cap, its
+//! source routes back to that peer, and its destination is this node or a subnet this
+//! node exposes to it.
+//!
+//! When a connection comes up, each side sends the subnets it exposes on a
+//! unidirectional stream. A side with `accept_routes` routes those subnets to the peer
+//! for as long as the connection lives.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use anyhow::Result;
+use bytes::Bytes;
+use ipnet::IpNet;
+use iroh::EndpointId;
+use iroh::endpoint::Connection;
+use serde::{Deserialize, Serialize};
+use tailormesh_core::framing::{read_frame, write_frame};
+use tailormesh_core::policy::{Capability, Policy};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::frag::{Fragmenter, Reassembler};
+use crate::packet;
+use crate::routes::RouteTable;
+
+/// QUIC close code for peers without the `tun` cap.
+pub const CLOSE_NOT_ALLOWED: u32 = 0x403;
+/// Packets held per peer while its connection is being dialed.
+const MAX_QUEUED: usize = 32;
+
+pub type DialFuture = Pin<Box<dyn Future<Output = Result<Connection>> + Send>>;
+pub type Dialer = Arc<dyn Fn(EndpointId) -> DialFuture + Send + Sync>;
+
+/// A subnet a peer started or stopped routing for us, for installing kernel routes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteEvent {
+    Added(IpNet),
+    Removed(IpNet),
+}
+
+pub type RouteHook = Arc<dyn Fn(RouteEvent) + Send + Sync>;
+
+/// Sent on a unidirectional stream when a connection comes up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Advert {
+    routes: Vec<IpNet>,
+}
+
+pub struct EngineConfig {
+    /// This node's overlay address.
+    pub overlay: Ipv6Addr,
+    pub ipv4: Option<Ipv4Addr>,
+    /// Peers to route to: their overlay address and optional IPv4 address.
+    pub peers: Vec<(EndpointId, Ipv6Addr, Option<Ipv4Addr>)>,
+    /// Subnets this node advertises.
+    pub exposed: Vec<IpNet>,
+    pub accept_routes: bool,
+    pub policy: Arc<dyn Policy>,
+    pub dialer: Dialer,
+    pub on_route: RouteHook,
+    /// Use this instead of the connection's datagram size limit (tests).
+    pub max_datagram: Option<usize>,
+}
+
+#[derive(Debug, Default)]
+pub struct Counters {
+    pub tx_packets: AtomicU64,
+    pub rx_packets: AtomicU64,
+    pub dropped_no_route: AtomicU64,
+    pub dropped_source: AtomicU64,
+    pub dropped_destination: AtomicU64,
+    pub dropped_send: AtomicU64,
+}
+
+pub struct Engine {
+    config: EngineConfig,
+    table: RwLock<RouteTable>,
+    conns: Mutex<HashMap<EndpointId, Connection>>,
+    queued: Mutex<HashMap<EndpointId, Vec<Bytes>>>,
+    fragmenter: Mutex<Fragmenter>,
+    to_device: mpsc::Sender<Bytes>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    pub counters: Counters,
+}
+
+fn bump(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+impl Engine {
+    /// Starts moving packets between `from_device`/`to_device` and peers.
+    pub fn start(
+        config: EngineConfig,
+        mut from_device: mpsc::Receiver<Bytes>,
+        to_device: mpsc::Sender<Bytes>,
+    ) -> Arc<Self> {
+        let mut table = RouteTable::default();
+        for (peer, overlay, ipv4) in &config.peers {
+            if config.policy.authorize(peer, &Capability::Tun) {
+                table.insert(IpNet::from(IpAddr::V6(*overlay)), *peer);
+                if let Some(ip) = ipv4 {
+                    let host = IpNet::from(IpAddr::V4(*ip));
+                    table.insert(host, *peer);
+                    // The overlay /48 is routed to the device already; IPv4 hosts aren't.
+                    (config.on_route)(RouteEvent::Added(host));
+                }
+            }
+        }
+        let engine = Arc::new(Self {
+            config,
+            table: RwLock::new(table),
+            conns: Mutex::default(),
+            queued: Mutex::default(),
+            fragmenter: Mutex::default(),
+            to_device,
+            tasks: Mutex::default(),
+            counters: Counters::default(),
+        });
+        let weak = Arc::downgrade(&engine);
+        let outbound = tokio::spawn(async move {
+            while let Some(packet) = from_device.recv().await {
+                let Some(engine) = weak.upgrade() else { return };
+                engine.outbound(packet);
+            }
+        });
+        engine.lock_tasks().push(outbound);
+        engine
+    }
+
+    /// Routes one packet read from the device.
+    fn outbound(self: &Arc<Self>, packet: Bytes) {
+        let Some(addrs) = packet::addrs(&packet) else {
+            return;
+        };
+        let Some(peer) = self.table.read().expect("table lock").lookup(addrs.dst) else {
+            bump(&self.counters.dropped_no_route);
+            return;
+        };
+        let conn = self
+            .lock_conns()
+            .get(&peer)
+            .filter(|c| c.close_reason().is_none())
+            .cloned();
+        match conn {
+            Some(conn) => self.send(&conn, &packet),
+            None => self.queue_and_dial(peer, packet),
+        }
+    }
+
+    fn send(&self, conn: &Connection, packet: &[u8]) {
+        let Some(max) = self
+            .config
+            .max_datagram
+            .or_else(|| conn.max_datagram_size())
+        else {
+            bump(&self.counters.dropped_send);
+            return;
+        };
+        let datagrams = self
+            .fragmenter
+            .lock()
+            .expect("fragmenter lock")
+            .split(packet, max);
+        if datagrams.is_empty() {
+            bump(&self.counters.dropped_send);
+            return;
+        }
+        for datagram in datagrams {
+            if let Err(e) = conn.send_datagram(datagram) {
+                tracing::debug!("datagram not sent: {e}");
+                bump(&self.counters.dropped_send);
+                return;
+            }
+        }
+        bump(&self.counters.tx_packets);
+    }
+
+    fn queue_and_dial(self: &Arc<Self>, peer: EndpointId, packet: Bytes) {
+        let first = {
+            let mut queued = self.queued.lock().expect("queue lock");
+            let queue = queued.entry(peer).or_default();
+            if queue.len() < MAX_QUEUED {
+                queue.push(packet);
+            }
+            queue.len() == 1
+        };
+        if !first {
+            return;
+        }
+        let engine = self.clone();
+        let dial = (self.config.dialer)(peer);
+        tokio::spawn(async move {
+            let result = dial.await;
+            let queued = engine.queued.lock().expect("queue lock").remove(&peer);
+            match result {
+                Ok(conn) => {
+                    engine.register(conn.clone());
+                    for packet in queued.into_iter().flatten() {
+                        engine.send(&conn, &packet);
+                    }
+                }
+                Err(e) => tracing::debug!(peer = %peer.fmt_short(), "tun dial failed: {e:#}"),
+            }
+        });
+    }
+
+    /// Starts using a connection to a peer, dialed or accepted: reads its datagrams and
+    /// exchanges route adverts. Closes it if the peer lacks the `tun` cap.
+    pub fn register(self: &Arc<Self>, conn: Connection) {
+        let peer = conn.remote_id();
+        if !self.config.policy.authorize(&peer, &Capability::Tun) {
+            tracing::warn!(peer = %peer.fmt_short(), "tun denied");
+            conn.close(CLOSE_NOT_ALLOWED.into(), b"tun not allowed");
+            return;
+        }
+        self.lock_conns().insert(peer, conn.clone());
+
+        let engine = self.clone();
+        let task = tokio::spawn(async move {
+            let (_, routes) =
+                tokio::join!(engine.read_datagrams(&conn), engine.exchange_adverts(&conn));
+            let mut table = engine.table.write().expect("table lock");
+            for net in routes {
+                table.remove(net, peer);
+                (engine.config.on_route)(RouteEvent::Removed(net));
+            }
+            drop(table);
+            let mut conns = engine.lock_conns();
+            if conns
+                .get(&peer)
+                .is_some_and(|c| c.stable_id() == conn.stable_id())
+            {
+                conns.remove(&peer);
+            }
+        });
+        self.lock_tasks().push(task);
+    }
+
+    async fn read_datagrams(&self, conn: &Connection) {
+        let peer = conn.remote_id();
+        let mut reassembler = Reassembler::default();
+        while let Ok(datagram) = conn.read_datagram().await {
+            match reassembler.push(datagram, Instant::now()) {
+                Ok(Some(packet)) => self.inbound(peer, packet).await,
+                Ok(None) => {}
+                Err(e) => tracing::debug!(peer = %peer.fmt_short(), "bad datagram: {e}"),
+            }
+        }
+    }
+
+    /// Sends our advert and applies the peer's. Returns the routes added for the peer,
+    /// once the connection has closed.
+    async fn exchange_adverts(&self, conn: &Connection) -> Vec<IpNet> {
+        let peer = conn.remote_id();
+        let send = async {
+            let mut stream = conn.open_uni().await?;
+            write_frame(
+                &mut stream,
+                &Advert {
+                    routes: self.config.exposed.clone(),
+                },
+            )
+            .await?;
+            stream.finish()?;
+            stream.stopped().await?;
+            anyhow::Ok(())
+        };
+        let receive = async {
+            let mut stream = conn.accept_uni().await?;
+            let advert: Option<Advert> = read_frame(&mut stream).await?;
+            anyhow::Ok(advert.map(|a| a.routes).unwrap_or_default())
+        };
+        let (_, received) = tokio::join!(send, receive);
+        let mut added = Vec::new();
+        if self.config.accept_routes {
+            let mut table = self.table.write().expect("table lock");
+            for net in received.unwrap_or_default() {
+                let net = net.trunc();
+                // A later advert for the same subnet takes it over.
+                table.insert(net, peer);
+                (self.config.on_route)(RouteEvent::Added(net));
+                tracing::info!(peer = %peer.fmt_short(), %net, "route added");
+                added.push(net);
+            }
+        }
+        conn.closed().await;
+        added
+    }
+
+    async fn inbound(&self, peer: EndpointId, packet: Bytes) {
+        let Some(addrs) = packet::addrs(&packet) else {
+            return;
+        };
+        if !self
+            .table
+            .read()
+            .expect("table lock")
+            .source_ok(peer, addrs.src)
+        {
+            tracing::debug!(peer = %peer.fmt_short(), src = %addrs.src, "dropped: source");
+            bump(&self.counters.dropped_source);
+            return;
+        }
+        if !self.destination_ok(peer, addrs.dst) {
+            tracing::debug!(peer = %peer.fmt_short(), dst = %addrs.dst, "dropped: destination");
+            bump(&self.counters.dropped_destination);
+            return;
+        }
+        bump(&self.counters.rx_packets);
+        let _ = self.to_device.send(packet).await;
+    }
+
+    fn destination_ok(&self, peer: EndpointId, dst: IpAddr) -> bool {
+        let is_me = match dst {
+            IpAddr::V6(v6) => v6 == self.config.overlay,
+            IpAddr::V4(v4) => Some(v4) == self.config.ipv4,
+        };
+        is_me
+            || self
+                .config
+                .policy
+                .authorize(&peer, &Capability::Route(IpNet::from(dst)))
+    }
+
+    /// Routes currently in the table.
+    pub fn routes(&self) -> Vec<(IpNet, EndpointId)> {
+        self.table.read().expect("table lock").entries().to_vec()
+    }
+
+    /// Peers with a live connection.
+    pub fn connected(&self) -> Vec<EndpointId> {
+        self.lock_conns()
+            .iter()
+            .filter(|(_, c)| c.close_reason().is_none())
+            .map(|(peer, _)| *peer)
+            .collect()
+    }
+
+    /// Closes all connections and stops all tasks. Every route reported as added is
+    /// reported as removed.
+    pub fn shutdown(&self) {
+        for conn in self.lock_conns().drain().map(|(_, c)| c) {
+            conn.close(0u32.into(), b"tun down");
+        }
+        for task in self.lock_tasks().drain(..) {
+            task.abort();
+        }
+        let overlays: Vec<IpNet> = self
+            .config
+            .peers
+            .iter()
+            .map(|(_, v6, _)| IpNet::from(IpAddr::V6(*v6)))
+            .collect();
+        let table = self.table.read().expect("table lock");
+        for (net, _) in table
+            .entries()
+            .iter()
+            .filter(|(n, _)| !overlays.contains(n))
+        {
+            (self.config.on_route)(RouteEvent::Removed(*net));
+        }
+    }
+
+    fn lock_conns(&self) -> std::sync::MutexGuard<'_, HashMap<EndpointId, Connection>> {
+        self.conns.lock().expect("conns lock")
+    }
+
+    fn lock_tasks(&self) -> std::sync::MutexGuard<'_, Vec<JoinHandle<()>>> {
+        self.tasks.lock().expect("tasks lock")
+    }
+}
