@@ -186,7 +186,7 @@ pub struct PeerConfig {
 }
 
 /// Capabilities a peer can be granted in `config.toml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CapName {
     Shell,

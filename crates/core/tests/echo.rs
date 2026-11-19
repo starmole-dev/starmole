@@ -1,46 +1,6 @@
-use std::net::{Ipv4Addr, SocketAddr};
-
 use iroh::protocol::Router;
-use iroh::{EndpointAddr, SecretKey, TransportAddr};
-use tailormesh_core::config::NetworkConfig;
 use tailormesh_core::echo::{self, Echo, PathKind};
-use tailormesh_core::endpoint;
-
-fn local_only() -> NetworkConfig {
-    NetworkConfig {
-        id: None,
-        relays: vec![],
-        address_lookup: false,
-    }
-}
-
-async fn bind() -> iroh::Endpoint {
-    endpoint::builder(SecretKey::generate(), &local_only())
-        .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .unwrap()
-        .bind()
-        .await
-        .unwrap()
-}
-
-fn loopback_addr(ep: &iroh::Endpoint) -> EndpointAddr {
-    let port = ep
-        .addr()
-        .addrs
-        .iter()
-        .find_map(|a| match a {
-            TransportAddr::Ip(addr) => Some(addr.port()),
-            _ => None,
-        })
-        .expect("endpoint has an ip address");
-    EndpointAddr::from_parts(
-        ep.id(),
-        [TransportAddr::Ip(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            port,
-        )))],
-    )
-}
+use tailormesh_core::testing::{bind, loopback_addr};
 
 #[tokio::test]
 async fn ping_over_direct_path() {

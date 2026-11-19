@@ -4,7 +4,11 @@ pub mod addr;
 pub mod config;
 pub mod echo;
 pub mod endpoint;
+pub mod guard;
 pub mod keyfile;
 pub mod network;
+pub mod policy;
+#[cfg(feature = "test-support")]
+pub mod testing;
 
 pub use iroh::{EndpointId, SecretKey};
