@@ -3083,12 +3083,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "iroh",
+ "serde",
  "tailormesh-core",
- "tailormesh-proto-fwd",
  "tailormesh-proto-shell",
+ "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

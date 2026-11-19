@@ -1,0 +1,318 @@
+//! The per-machine daemon: owns the iroh endpoint, serves protocols to peers, and opens
+//! streams for the local CLI over a Unix socket.
+
+pub mod ipc;
+
+use std::collections::{BTreeSet, HashMap};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use iroh::endpoint::Connection;
+use iroh::protocol::Router;
+use iroh::{Endpoint, EndpointId};
+use tailormesh_core::config::{Config, ConfigDir};
+use tailormesh_core::echo::{self, Echo};
+use tailormesh_core::framing::{read_frame, write_frame};
+use tailormesh_core::guard::Guarded;
+use tailormesh_core::policy::{AllowlistPolicy, Capability, Policy};
+use tailormesh_core::{endpoint, keyfile};
+use tailormesh_proto_shell::server::ShellServer;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{UnixListener, UnixStream};
+
+use crate::ipc::{PeerStatus, Request, Response, Status};
+
+const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// An [`AllowlistPolicy`] that can be swapped on reload.
+#[derive(Debug, Default)]
+pub struct SharedPolicy(RwLock<AllowlistPolicy>);
+
+impl SharedPolicy {
+    fn set(&self, policy: AllowlistPolicy) {
+        *self.0.write().expect("policy lock poisoned") = policy;
+    }
+}
+
+impl Policy for SharedPolicy {
+    fn is_member(&self, peer: &EndpointId) -> bool {
+        self.0.read().expect("policy lock poisoned").is_member(peer)
+    }
+
+    fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
+        self.0
+            .read()
+            .expect("policy lock poisoned")
+            .authorize(peer, cap)
+    }
+}
+
+pub struct Daemon {
+    inner: Arc<Inner>,
+    router: Router,
+}
+
+struct Inner {
+    endpoint: Endpoint,
+    dir: ConfigDir,
+    config: RwLock<Config>,
+    policy: Arc<SharedPolicy>,
+    /// Outbound connections, one per peer and ALPN.
+    conns: Mutex<HashMap<(EndpointId, Vec<u8>), Connection>>,
+}
+
+impl Daemon {
+    /// Starts serving protocols on an already bound endpoint.
+    pub fn new(endpoint: Endpoint, dir: ConfigDir, config: Config) -> Self {
+        let policy = Arc::new(SharedPolicy::default());
+        policy.set(AllowlistPolicy::from_config(&config));
+        let shared: Arc<dyn Policy> = policy.clone();
+
+        let router = Router::builder(endpoint.clone())
+            .accept(echo::ALPN, Guarded::new(Echo, shared.clone()))
+            .accept(
+                tailormesh_proto_shell::ALPN,
+                Guarded::new(ShellServer::new(shared.clone()), shared),
+            )
+            .spawn();
+
+        Self {
+            inner: Arc::new(Inner {
+                endpoint,
+                dir,
+                config: RwLock::new(config),
+                policy,
+                conns: Mutex::default(),
+            }),
+            router,
+        }
+    }
+
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.inner.endpoint
+    }
+
+    /// Accepts CLI connections until the listener fails.
+    pub fn serve(
+        &self,
+        listener: UnixListener,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        let inner = self.inner.clone();
+        async move {
+            loop {
+                let (stream, _) = listener.accept().await?;
+                let inner = inner.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = inner.handle(stream).await {
+                        tracing::debug!("ipc connection failed: {e:#}");
+                    }
+                });
+            }
+        }
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        self.router.shutdown().await?;
+        Ok(())
+    }
+}
+
+impl Inner {
+    async fn handle(&self, mut stream: UnixStream) -> Result<()> {
+        let request: Request = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut stream))
+            .await
+            .context("timed out waiting for request")??
+            .context("no request")?;
+
+        if let Request::OpenStream { peer, alpn } = request {
+            let opened = self.open_stream(&peer, &alpn).await;
+            let (send, recv) = match opened {
+                Ok(pair) => pair,
+                Err(e) => {
+                    write_frame(&mut stream, &Response::Error(format!("{e:#}"))).await?;
+                    return Ok(());
+                }
+            };
+            write_frame(&mut stream, &Response::StreamOpened).await?;
+            return splice(stream, send, recv).await;
+        }
+
+        let response = match self.respond(request).await {
+            Ok(response) => response,
+            Err(e) => Response::Error(format!("{e:#}")),
+        };
+        write_frame(&mut stream, &response).await?;
+        Ok(())
+    }
+
+    async fn respond(&self, request: Request) -> Result<Response> {
+        match request {
+            Request::OpenStream { .. } => unreachable!("handled by the caller"),
+            Request::Ping { peer, seq } => {
+                let conn = self.connection(self.resolve(&peer)?, echo::ALPN).await?;
+                let rtt = echo::ping(&conn, seq).await?;
+                Ok(Response::Pong {
+                    rtt_micros: rtt.as_micros() as u64,
+                    path: echo::selected_path(&conn).to_string(),
+                })
+            }
+            Request::Status => Ok(Response::Status(self.status())),
+            Request::Reload => {
+                let config = self.dir.load_config()?;
+                self.policy.set(AllowlistPolicy::from_config(&config));
+                *self.config.write().expect("config lock poisoned") = config;
+                tracing::info!("reloaded config");
+                Ok(Response::Reloaded)
+            }
+        }
+    }
+
+    fn resolve(&self, peer: &str) -> Result<EndpointId> {
+        self.config
+            .read()
+            .expect("config lock poisoned")
+            .resolve_peer(peer)
+    }
+
+    async fn open_stream(
+        &self,
+        peer: &str,
+        alpn: &[u8],
+    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+        let conn = self.connection(self.resolve(peer)?, alpn).await?;
+        Ok(conn.open_bi().await?)
+    }
+
+    /// Returns the open connection to `peer` on `alpn`, dialing if there is none.
+    async fn connection(&self, peer: EndpointId, alpn: &[u8]) -> Result<Connection> {
+        let key = (peer, alpn.to_vec());
+        if let Some(conn) = self.conns.lock().expect("conns lock poisoned").get(&key)
+            && conn.close_reason().is_none()
+        {
+            return Ok(conn.clone());
+        }
+        let conn = tokio::time::timeout(DIAL_TIMEOUT, self.endpoint.connect(peer, alpn))
+            .await
+            .map_err(|_| anyhow!("timed out connecting to {}", peer.fmt_short()))?
+            .with_context(|| format!("connecting to {}", peer.fmt_short()))?;
+        self.conns
+            .lock()
+            .expect("conns lock poisoned")
+            .insert(key, conn.clone());
+        Ok(conn)
+    }
+
+    fn status(&self) -> Status {
+        let config = self.config.read().expect("config lock poisoned");
+        let mut conns = self.conns.lock().expect("conns lock poisoned");
+        conns.retain(|_, conn| conn.close_reason().is_none());
+
+        let peer_status = |name: Option<String>, node: EndpointId| {
+            let selected = conns
+                .iter()
+                .find(|((n, _), _)| *n == node)
+                .and_then(|(_, conn)| {
+                    let paths = conn.paths();
+                    let path = paths.iter().find(|p| p.is_selected())?;
+                    Some((
+                        echo::selected_path(conn).to_string(),
+                        path.rtt().as_micros() as u64,
+                    ))
+                });
+            let (path, rtt_micros) = selected.unzip();
+            PeerStatus {
+                name,
+                node,
+                path,
+                rtt_micros,
+            }
+        };
+
+        let named = config
+            .peers
+            .iter()
+            .map(|p| peer_status(Some(p.name.clone()), p.node));
+        let unnamed: BTreeSet<EndpointId> = conns
+            .keys()
+            .map(|(node, _)| *node)
+            .filter(|node| !config.peers.iter().any(|p| p.node == *node))
+            .collect();
+        let peers = named
+            .chain(unnamed.into_iter().map(|node| peer_status(None, node)))
+            .collect();
+
+        Status {
+            node: self.endpoint.id(),
+            network: config.network.id,
+            peers,
+        }
+    }
+}
+
+/// Copies bytes between the Unix socket and the QUIC stream until both directions end.
+async fn splice(
+    stream: UnixStream,
+    mut send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+) -> Result<()> {
+    let (mut unix_read, mut unix_write) = stream.into_split();
+    let outbound = async {
+        tokio::io::copy(&mut unix_read, &mut send).await?;
+        send.finish()?;
+        anyhow::Ok(())
+    };
+    let inbound = async {
+        tokio::io::copy(&mut recv, &mut unix_write).await?;
+        unix_write.shutdown().await?;
+        anyhow::Ok(())
+    };
+    let (out, inb) = tokio::join!(outbound, inbound);
+    out.and(inb)
+}
+
+/// Binds the CLI socket with mode 0600, replacing a stale socket from a previous run.
+pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    if path.exists() {
+        if UnixStream::connect(path).await.is_ok() {
+            anyhow::bail!("another daemon is already listening on {}", path.display());
+        }
+        std::fs::remove_file(path)?;
+    }
+    let listener =
+        UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Runs the daemon until SIGINT or SIGTERM.
+pub async fn run(dir: ConfigDir, socket: PathBuf) -> Result<()> {
+    let key_path = dir.identity_key();
+    if !key_path.exists() {
+        anyhow::bail!("no identity at {}, run `x init` first", key_path.display());
+    }
+    let key = keyfile::read(&key_path)?;
+    let config = dir.load_config()?;
+    let listener = bind_socket(&socket).await?;
+    let ep = endpoint::builder(key, &config.network).bind().await?;
+    tracing::info!(node = %ep.id(), socket = %socket.display(), "daemon started");
+
+    let daemon = Daemon::new(ep, dir, config);
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let result = tokio::select! {
+        r = daemon.serve(listener) => r,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = sigterm.recv() => Ok(()),
+    };
+    tracing::info!("shutting down");
+    let _ = std::fs::remove_file(&socket);
+    daemon.shutdown().await?;
+    result
+}

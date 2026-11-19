@@ -1,0 +1,207 @@
+use std::path::{Path, PathBuf};
+
+use iroh::SecretKey;
+use iroh::address_lookup::MemoryLookup;
+use tailormesh_core::config::{Config, ConfigDir};
+use tailormesh_core::testing::{bind_with, loopback_addr};
+use tailormesh_daemon::ipc::{self, Request, Response};
+use tailormesh_daemon::{Daemon, bind_socket};
+use tailormesh_proto_shell::ShellRequest;
+use tailormesh_proto_shell::client::session;
+use tempfile::TempDir;
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+
+struct Node {
+    daemon: Daemon,
+    dir: TempDir,
+    socket: PathBuf,
+}
+
+async fn start(key: SecretKey, config_toml: &str) -> Node {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), config_toml).unwrap();
+    let config_dir = ConfigDir::new(dir.path());
+    let config = Config::parse(config_toml).unwrap();
+    let socket = dir.path().join("daemon.sock");
+    let listener = bind_socket(&socket).await.unwrap();
+
+    let daemon = Daemon::new(bind_with(key).await, config_dir, config);
+    tokio::spawn(daemon.serve(listener));
+    Node {
+        daemon,
+        dir,
+        socket,
+    }
+}
+
+fn peer_toml(name: &str, key: &SecretKey, caps: &str) -> String {
+    format!(
+        "[[peer]]\nname = \"{name}\"\nnode = \"{}\"\ncaps = {caps}\n",
+        key.public()
+    )
+}
+
+/// Lets `a` dial `b` over loopback without address lookup.
+fn introduce(a: &Node, b: &Node) {
+    let lookup = MemoryLookup::new();
+    lookup.add_endpoint_info(loopback_addr(b.daemon.endpoint()));
+    a.daemon.endpoint().address_lookup().unwrap().add(lookup);
+}
+
+/// A (client side) knows B as "b"; B allows A with `b_grants_a`.
+async fn pair(b_grants_a: &str) -> (Node, Node) {
+    let (a_key, b_key) = (SecretKey::generate(), SecretKey::generate());
+    let b = start(b_key.clone(), &peer_toml("a", &a_key, b_grants_a)).await;
+    let a = start(a_key, &peer_toml("b", &b_key, "[]")).await;
+    introduce(&a, &b);
+    (a, b)
+}
+
+fn ping(peer: &str, seq: u64) -> Request {
+    Request::Ping {
+        peer: peer.into(),
+        seq,
+    }
+}
+
+async fn open_shell_stream(socket: &Path) -> (Response, UnixStream) {
+    let request = Request::OpenStream {
+        peer: "b".into(),
+        alpn: tailormesh_proto_shell::ALPN.to_vec(),
+    };
+    ipc::call(socket, &request).await.unwrap()
+}
+
+fn shell_request(command: &str) -> ShellRequest {
+    ShellRequest {
+        term: "dumb".into(),
+        cols: 80,
+        rows: 24,
+        env: vec![],
+        command: Some(vec![command.into()]),
+    }
+}
+
+async fn status(socket: &Path) -> ipc::Status {
+    let Response::Status(status) = ipc::request(socket, &Request::Status).await.unwrap() else {
+        panic!()
+    };
+    status
+}
+
+#[tokio::test]
+async fn ping_through_daemon() {
+    let (a, _b) = pair("[]").await;
+    let response = ipc::request(&a.socket, &ping("b", 7)).await.unwrap();
+    let Response::Pong { path, .. } = response else {
+        panic!("{response:?}")
+    };
+    assert!(path.starts_with("direct"), "{path}");
+}
+
+#[tokio::test]
+async fn status_lists_peers_and_connections() {
+    let (a, b) = pair("[]").await;
+    ipc::request(&a.socket, &ping("b", 1)).await.unwrap();
+
+    let status = status(&a.socket).await;
+    assert_eq!(status.node, a.daemon.endpoint().id());
+    assert_eq!(status.peers.len(), 1);
+    assert_eq!(status.peers[0].name.as_deref(), Some("b"));
+    assert_eq!(status.peers[0].node, b.daemon.endpoint().id());
+    assert!(status.peers[0].path.is_some());
+}
+
+#[tokio::test]
+async fn shell_session_through_socket() {
+    let (a, _b) = pair(r#"["shell"]"#).await;
+    let (response, stream) = open_shell_stream(&a.socket).await;
+    assert_eq!(response, Response::StreamOpened);
+
+    let (recv, send) = stream.into_split();
+    let request = shell_request("echo via-daemon; exit 5");
+    let mut out = Vec::new();
+    let code = session(recv, send, &request, &b""[..], &mut out, mpsc::channel(1).1)
+        .await
+        .unwrap();
+    assert_eq!(code, 5);
+    assert!(String::from_utf8_lossy(&out).contains("via-daemon"));
+}
+
+#[tokio::test]
+async fn shell_denied_without_cap() {
+    let (a, _b) = pair("[]").await;
+    let (_, stream) = open_shell_stream(&a.socket).await;
+    let (recv, send) = stream.into_split();
+    let request = shell_request("true");
+    let err = session(
+        recv,
+        send,
+        &request,
+        &b""[..],
+        Vec::new(),
+        mpsc::channel(1).1,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("denied"), "{err}");
+}
+
+#[tokio::test]
+async fn unknown_peer_is_an_error() {
+    let (a, _b) = pair("[]").await;
+    let err = ipc::request(&a.socket, &ping("nope", 1)).await.unwrap_err();
+    assert!(err.to_string().contains("neither a known peer"), "{err}");
+}
+
+#[tokio::test]
+async fn stranger_is_rejected_by_peer() {
+    // B doesn't list A at all.
+    let (a_key, b_key) = (SecretKey::generate(), SecretKey::generate());
+    let b = start(b_key.clone(), "").await;
+    let a = start(a_key, &peer_toml("b", &b_key, "[]")).await;
+    introduce(&a, &b);
+
+    assert!(ipc::request(&a.socket, &ping("b", 1)).await.is_err());
+}
+
+#[tokio::test]
+async fn reload_picks_up_new_peers() {
+    let (a, _b) = pair("[]").await;
+    let extra = SecretKey::generate();
+    let config = std::fs::read_to_string(a.dir.path().join("config.toml")).unwrap()
+        + &peer_toml("c", &extra, "[]");
+    std::fs::write(a.dir.path().join("config.toml"), config).unwrap();
+
+    assert_eq!(
+        ipc::request(&a.socket, &Request::Reload).await.unwrap(),
+        Response::Reloaded
+    );
+    let status = status(&a.socket).await;
+    assert!(status.peers.iter().any(|p| p.name.as_deref() == Some("c")));
+}
+
+#[tokio::test]
+async fn reload_with_broken_config_keeps_old_one() {
+    let (a, _b) = pair("[]").await;
+    std::fs::write(a.dir.path().join("config.toml"), "[nope]").unwrap();
+    assert!(ipc::request(&a.socket, &Request::Reload).await.is_err());
+    assert_eq!(status(&a.socket).await.peers.len(), 1);
+}
+
+#[tokio::test]
+async fn second_daemon_on_same_socket_is_refused() {
+    let (a, _b) = pair("[]").await;
+    let err = bind_socket(&a.socket).await.unwrap_err();
+    assert!(err.to_string().contains("already listening"), "{err}");
+}
+
+#[tokio::test]
+async fn stale_socket_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.sock");
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    assert!(path.exists());
+    bind_socket(&path).await.unwrap();
+}

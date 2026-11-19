@@ -7,13 +7,12 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 iroh.workspace = true
+serde.workspace = true
 tailormesh-core.workspace = true
-tailormesh-proto-fwd.workspace = true
 tailormesh-proto-shell.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
-[[bin]]
-name = "xd"
-path = "src/main.rs"
+[dev-dependencies]
+tailormesh-core = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

@@ -11,6 +11,7 @@ rust-version = "1.91"
 tailormesh-core = { path = "crates/core" }
 tailormesh-proto-shell = { path = "crates/proto-shell" }
 tailormesh-proto-fwd = { path = "crates/proto-fwd" }
+tailormesh-daemon = { path = "crates/daemon" }
 
 anyhow = "1.0.104"
 blake3 = "1.8.7"

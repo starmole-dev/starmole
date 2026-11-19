@@ -1,0 +1,86 @@
+//! Messages between the CLI and the daemon over the Unix socket.
+//!
+//! Each socket connection carries one [`Request`]. For [`Request::OpenStream`], once the
+//! daemon replies [`Response::StreamOpened`], the socket becomes a raw byte pipe to a
+//! QUIC bi-stream on the peer.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use iroh::EndpointId;
+use serde::{Deserialize, Serialize};
+use tailormesh_core::framing::{read_frame, write_frame};
+use tailormesh_core::network::NetworkId;
+use tokio::net::UnixStream;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    /// Open a bi-stream to `peer` (alias or node id) on `alpn`.
+    OpenStream {
+        peer: String,
+        alpn: Vec<u8>,
+    },
+    Ping {
+        peer: String,
+        seq: u64,
+    },
+    Status,
+    /// Re-read `config.toml` (peers and their capabilities).
+    Reload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Response {
+    StreamOpened,
+    Pong { rtt_micros: u64, path: String },
+    Status(Status),
+    Reloaded,
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub node: EndpointId,
+    pub network: Option<NetworkId>,
+    pub peers: Vec<PeerStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerStatus {
+    /// `None` for peers we're connected to that aren't in the config.
+    pub name: Option<String>,
+    pub node: EndpointId,
+    /// Selected path of an open connection, if any.
+    pub path: Option<String>,
+    pub rtt_micros: Option<u64>,
+}
+
+/// `$XDG_RUNTIME_DIR/x/daemon.sock`.
+pub fn default_socket_path() -> Result<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+    Ok(PathBuf::from(dir).join("x").join("daemon.sock"))
+}
+
+/// Sends `request` and returns the daemon's response along with the socket, which is
+/// a raw pipe after [`Response::StreamOpened`].
+pub async fn call(socket: &Path, request: &Request) -> Result<(Response, UnixStream)> {
+    let mut stream = UnixStream::connect(socket).await.with_context(|| {
+        format!(
+            "connecting to daemon at {} (is `x daemon` running?)",
+            socket.display()
+        )
+    })?;
+    write_frame(&mut stream, request).await?;
+    let response = read_frame(&mut stream)
+        .await?
+        .context("daemon closed the connection without replying")?;
+    Ok((response, stream))
+}
+
+/// Like [`call`], but turns [`Response::Error`] into an error and drops the socket.
+pub async fn request(socket: &Path, request: &Request) -> Result<Response> {
+    match call(socket, request).await?.0 {
+        Response::Error(e) => bail!("{e}"),
+        response => Ok(response),
+    }
+}
