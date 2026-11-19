@@ -1,0 +1,331 @@
+//! On-disk configuration: `config.toml` plus key files in one directory.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use anyhow::{Context, Result, bail};
+use iroh::RelayUrl;
+use serde::{Deserialize, Deserializer};
+
+use crate::{EndpointId, network::NetworkId};
+
+/// Directory holding `config.toml`, `identity.key` and optionally `network.key`.
+#[derive(Debug, Clone)]
+pub struct ConfigDir(PathBuf);
+
+impl ConfigDir {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self(path.into())
+    }
+
+    /// `$XDG_CONFIG_HOME/x`, falling back to `~/.config/x`.
+    pub fn default_location() -> Result<Self> {
+        let base = match std::env::var_os("XDG_CONFIG_HOME") {
+            Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+            _ => {
+                let home =
+                    std::env::var_os("HOME").context("neither XDG_CONFIG_HOME nor HOME set")?;
+                PathBuf::from(home).join(".config")
+            }
+        };
+        Ok(Self(base.join("x")))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.0.join("config.toml")
+    }
+
+    pub fn identity_key(&self) -> PathBuf {
+        self.0.join("identity.key")
+    }
+
+    pub fn network_key(&self) -> PathBuf {
+        self.0.join("network.key")
+    }
+
+    /// Loads `config.toml`, or the defaults if it doesn't exist.
+    pub fn load_config(&self) -> Result<Config> {
+        let path = self.config_file();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Config::parse(&text).with_context(|| format!("loading {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub network: NetworkConfig,
+    #[serde(default, rename = "peer")]
+    pub peers: Vec<PeerConfig>,
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Self> {
+        let config: Config = toml::from_str(text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let mut names = HashSet::new();
+        let mut nodes = HashSet::new();
+        for peer in &self.peers {
+            if !names.insert(peer.name.as_str()) {
+                bail!("duplicate peer name {:?}", peer.name);
+            }
+            if !nodes.insert(peer.node) {
+                bail!(
+                    "peer {:?}: node {} is listed twice",
+                    peer.name,
+                    peer.node.fmt_short()
+                );
+            }
+            if peer.name.parse::<EndpointId>().is_ok() {
+                bail!("peer name {:?} looks like a node id", peer.name);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves a peer alias or a literal node id.
+    pub fn resolve_peer(&self, name_or_id: &str) -> Result<EndpointId> {
+        if let Some(peer) = self.peers.iter().find(|p| p.name == name_or_id) {
+            return Ok(peer.node);
+        }
+        name_or_id
+            .parse()
+            .with_context(|| format!("{name_or_id:?} is neither a known peer nor a node id"))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    pub id: Option<NetworkId>,
+    /// Relays to use, in order. Empty disables relaying.
+    #[serde(default = "default_relays")]
+    pub relays: Vec<Relay>,
+    /// Publish and resolve addresses via n0's DNS/pkarr service. Without it, peers can
+    /// only be reached by explicit address.
+    #[serde(default = "default_true")]
+    pub address_lookup: bool,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            id: None,
+            relays: default_relays(),
+            address_lookup: true,
+        }
+    }
+}
+
+fn default_relays() -> Vec<Relay> {
+    vec![Relay::Default]
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A relay entry: `"default"` for n0's public relays, or a relay URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Relay {
+    Default,
+    Url(RelayUrl),
+}
+
+impl FromStr for Relay {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if s == "default" {
+            return Ok(Relay::Default);
+        }
+        s.parse()
+            .map(Relay::Url)
+            .with_context(|| format!("invalid relay {s:?}, expected \"default\" or a URL"))
+    }
+}
+
+impl fmt::Display for Relay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Relay::Default => f.write_str("default"),
+            Relay::Url(url) => url.fmt(f),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Relay {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(|e: anyhow::Error| serde::de::Error::custom(format!("{e:#}")))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerConfig {
+    pub name: String,
+    pub node: EndpointId,
+    #[serde(default)]
+    pub caps: Vec<CapName>,
+}
+
+/// Capabilities a peer can be granted in `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CapName {
+    Shell,
+    Forward,
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::SecretKey;
+
+    use super::*;
+
+    fn node() -> EndpointId {
+        SecretKey::generate().public()
+    }
+
+    #[test]
+    fn empty_config_uses_defaults() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.network.relays, vec![Relay::Default]);
+        assert!(c.network.address_lookup);
+        assert!(c.network.id.is_none());
+        assert!(c.peers.is_empty());
+    }
+
+    #[test]
+    fn full_config() {
+        let (net, laptop) = (node(), node());
+        let c = Config::parse(&format!(
+            r#"
+            [network]
+            id = "{net}"
+            relays = ["https://relay.example.com", "default"]
+            address_lookup = false
+
+            [[peer]]
+            name = "laptop"
+            node = "{laptop}"
+            caps = ["shell", "forward"]
+            "#
+        ))
+        .unwrap();
+        assert_eq!(c.network.id, Some(NetworkId::new(net)));
+        assert_eq!(
+            c.network.relays,
+            vec![
+                Relay::Url("https://relay.example.com".parse().unwrap()),
+                Relay::Default
+            ]
+        );
+        assert!(!c.network.address_lookup);
+        assert_eq!(c.peers[0].node, laptop);
+        assert_eq!(c.peers[0].caps, vec![CapName::Shell, CapName::Forward]);
+    }
+
+    #[test]
+    fn empty_relays_is_allowed() {
+        let c = Config::parse("[network]\nrelays = []").unwrap();
+        assert!(c.network.relays.is_empty());
+    }
+
+    #[test]
+    fn rejects_bad_relay() {
+        assert!(Config::parse("[network]\nrelays = [\"not a url\"]").is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        assert!(Config::parse("[network]\nrelay = []").is_err());
+        assert!(Config::parse("[nope]").is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_cap() {
+        let err = Config::parse(&format!(
+            "[[peer]]\nname = \"a\"\nnode = \"{}\"\ncaps = [\"root\"]",
+            node()
+        ));
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_peer_names() {
+        let toml = format!(
+            "[[peer]]\nname = \"a\"\nnode = \"{}\"\n[[peer]]\nname = \"a\"\nnode = \"{}\"",
+            node(),
+            node()
+        );
+        assert!(
+            Config::parse(&toml)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate")
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_peer_nodes() {
+        let n = node();
+        let toml = format!(
+            "[[peer]]\nname = \"a\"\nnode = \"{n}\"\n[[peer]]\nname = \"b\"\nnode = \"{n}\""
+        );
+        assert!(
+            Config::parse(&toml)
+                .unwrap_err()
+                .to_string()
+                .contains("twice")
+        );
+    }
+
+    #[test]
+    fn rejects_peer_name_that_is_a_node_id() {
+        let toml = format!("[[peer]]\nname = \"{}\"\nnode = \"{}\"", node(), node());
+        assert!(Config::parse(&toml).is_err());
+    }
+
+    #[test]
+    fn resolve_peer_by_alias_and_id() {
+        let (laptop, other) = (node(), node());
+        let c =
+            Config::parse(&format!("[[peer]]\nname = \"laptop\"\nnode = \"{laptop}\"")).unwrap();
+        assert_eq!(c.resolve_peer("laptop").unwrap(), laptop);
+        assert_eq!(c.resolve_peer(&other.to_string()).unwrap(), other);
+        assert!(c.resolve_peer("unknown").is_err());
+    }
+
+    #[test]
+    fn load_missing_config_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ConfigDir::new(dir.path()).load_config().unwrap();
+        assert_eq!(c.network.relays, vec![Relay::Default]);
+    }
+
+    #[test]
+    fn load_invalid_config_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cd = ConfigDir::new(dir.path());
+        std::fs::write(cd.config_file(), "[nope]").unwrap();
+        let err = format!("{:#}", cd.load_config().unwrap_err());
+        assert!(err.contains("config.toml"), "{err}");
+    }
+}
