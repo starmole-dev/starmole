@@ -1,0 +1,259 @@
+//! Config types for TCP forwarding: what a client listens on, and what a server lets
+//! peers reach.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::str::FromStr;
+
+use anyhow::{Context, Result, anyhow, bail};
+use ipnet::IpNet;
+use serde::{Deserialize, Deserializer};
+
+/// `[BIND:]LPORT:HOST:RPORT`, as in ssh's `-L`. Listens on `BIND:LPORT` (default
+/// `127.0.0.1`) and connects each connection to `HOST:RPORT` as resolved by the peer.
+/// IPv6 addresses go in brackets.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LocalForward {
+    pub listen: SocketAddr,
+    pub host: String,
+    pub port: u16,
+}
+
+impl FromStr for LocalForward {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        let parts = split_colons(s);
+        let (bind, lport, host, rport) = match parts.as_slice() {
+            [lport, host, rport] => (None, lport, host, rport),
+            [bind, lport, host, rport] => (Some(bind), lport, host, rport),
+            _ => bail!("invalid forward {s:?}, expected [BIND:]LPORT:HOST:RPORT"),
+        };
+        let bind = match bind {
+            Some(bind) => unbracket(bind)
+                .parse()
+                .with_context(|| format!("invalid bind address in {s:?}"))?,
+            None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let host = unbracket(host);
+        if host.is_empty() {
+            bail!("empty host in {s:?}");
+        }
+        Ok(Self {
+            listen: SocketAddr::new(bind, parse_port(lport, s)?),
+            host: host.to_string(),
+            port: parse_port(rport, s)?,
+        })
+    }
+}
+
+impl fmt::Display for LocalForward {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (listen, host, port) = (self.listen, &self.host, self.port);
+        if host.contains(':') {
+            write!(f, "{listen} -> [{host}]:{port}")
+        } else {
+            write!(f, "{listen} -> {host}:{port}")
+        }
+    }
+}
+
+/// Where to run a SOCKS5 proxy: a port (on `127.0.0.1`) or an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SocksListen(pub SocketAddr);
+
+impl FromStr for SocksListen {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if let Ok(port) = s.parse::<u16>() {
+            return Ok(Self(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)));
+        }
+        s.parse()
+            .map(Self)
+            .with_context(|| format!("invalid socks address {s:?}, expected PORT or ADDR:PORT"))
+    }
+}
+
+/// A destination peers may reach: one `ADDR:PORT`, or a network (`CIDR` or bare
+/// address) on any port. Matched against addresses after the server resolves names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExposeRule {
+    Socket(SocketAddr),
+    Net(IpNet),
+}
+
+impl ExposeRule {
+    pub fn allows(&self, addr: &SocketAddr) -> bool {
+        match self {
+            ExposeRule::Socket(socket) => socket == addr,
+            ExposeRule::Net(net) => net.contains(&addr.ip()),
+        }
+    }
+}
+
+impl FromStr for ExposeRule {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        if let Ok(socket) = s.parse() {
+            return Ok(Self::Socket(socket));
+        }
+        if let Ok(net) = s.parse() {
+            return Ok(Self::Net(net));
+        }
+        if let Ok(ip) = s.parse::<IpAddr>() {
+            return Ok(Self::Net(IpNet::from(ip)));
+        }
+        Err(anyhow!(
+            "invalid expose rule {s:?}: expected ADDR:PORT, CIDR or ADDR (names aren't \
+             allowed; rules match resolved addresses, e.g. 127.0.0.1:8250)"
+        ))
+    }
+}
+
+/// Splits on `:` outside `[...]`.
+fn split_colons(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut depth) = (0, 0u32);
+    for (i, c) in s.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn unbracket(s: &str) -> &str {
+    s.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(s)
+}
+
+fn parse_port(s: &str, whole: &str) -> Result<u16> {
+    match s.parse() {
+        Ok(0) | Err(_) => bail!("invalid port {s:?} in {whole:?}"),
+        Ok(port) => Ok(port),
+    }
+}
+
+macro_rules! deserialize_from_str {
+    ($($ty:ty),*) => {$(
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                String::deserialize(d)?
+                    .parse()
+                    .map_err(|e: anyhow::Error| serde::de::Error::custom(format!("{e:#}")))
+            }
+        }
+    )*};
+}
+
+deserialize_from_str!(LocalForward, SocksListen, ExposeRule);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fwd(s: &str) -> LocalForward {
+        s.parse().unwrap()
+    }
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn forward_without_bind_listens_on_loopback() {
+        let f = fwd("8250:localhost:8250");
+        assert_eq!(f.listen, addr("127.0.0.1:8250"));
+        assert_eq!((f.host.as_str(), f.port), ("localhost", 8250));
+    }
+
+    #[test]
+    fn forward_with_bind() {
+        let f = fwd("0.0.0.0:12222:100.72.0.226:22");
+        assert_eq!(f.listen, addr("0.0.0.0:12222"));
+        assert_eq!((f.host.as_str(), f.port), ("100.72.0.226", 22));
+    }
+
+    #[test]
+    fn forward_with_ipv6() {
+        let f = fwd("[::1]:8080:[fd00::5]:80");
+        assert_eq!(f.listen, addr("[::1]:8080"));
+        assert_eq!((f.host.as_str(), f.port), ("fd00::5", 80));
+        assert_eq!(f.to_string(), "[::1]:8080 -> [fd00::5]:80");
+    }
+
+    #[test]
+    fn forward_rejects_malformed() {
+        for bad in [
+            "",
+            "8080",
+            "8080:host",
+            "a:b:c:d:e",
+            "x:host:80",
+            "8080:host:0",
+            "8080::80",
+            "nope:8080:host:80",
+            "70000:host:80",
+        ] {
+            assert!(bad.parse::<LocalForward>().is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn socks_port_or_address() {
+        assert_eq!(
+            "1080".parse::<SocksListen>().unwrap().0,
+            addr("127.0.0.1:1080")
+        );
+        assert_eq!(
+            "[::1]:1080".parse::<SocksListen>().unwrap().0,
+            addr("[::1]:1080")
+        );
+        assert!("localhost:1080".parse::<SocksListen>().is_err());
+    }
+
+    #[test]
+    fn expose_socket_matches_exactly() {
+        let rule: ExposeRule = "127.0.0.1:8250".parse().unwrap();
+        assert!(rule.allows(&addr("127.0.0.1:8250")));
+        assert!(!rule.allows(&addr("127.0.0.1:8251")));
+        assert!(!rule.allows(&addr("127.0.0.2:8250")));
+    }
+
+    #[test]
+    fn expose_network_matches_any_port() {
+        let rule: ExposeRule = "192.168.1.0/24".parse().unwrap();
+        assert!(rule.allows(&addr("192.168.1.10:80")));
+        assert!(rule.allows(&addr("192.168.1.255:65535")));
+        assert!(!rule.allows(&addr("192.168.2.1:80")));
+    }
+
+    #[test]
+    fn expose_bare_address_is_a_host_network() {
+        let rule: ExposeRule = "10.0.0.5".parse().unwrap();
+        assert!(rule.allows(&addr("10.0.0.5:22")));
+        assert!(!rule.allows(&addr("10.0.0.6:22")));
+        let v6: ExposeRule = "fd00::/8".parse().unwrap();
+        assert!(v6.allows(&addr("[fd12::1]:443")));
+        assert!(!v6.allows(&addr("127.0.0.1:443")));
+    }
+
+    #[test]
+    fn expose_rejects_names() {
+        let err = "localhost:8250"
+            .parse::<ExposeRule>()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("resolved addresses"), "{err}");
+    }
+}

@@ -8,6 +8,7 @@ use ipnet::IpNet;
 
 use crate::EndpointId;
 use crate::config::{CapName, Config};
+use crate::forward::ExposeRule;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Capability {
@@ -25,10 +26,11 @@ pub trait Policy: Send + Sync + Debug + 'static {
     fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool;
 }
 
-/// Phase 1 policy: the `[[peer]]` entries in `config.toml`.
+/// Phase 1 policy: the `[[peer]]` entries in `config.toml`, plus `[expose]` for forwards.
 #[derive(Debug, Default, Clone)]
 pub struct AllowlistPolicy {
     peers: HashMap<EndpointId, HashSet<CapName>>,
+    expose: Vec<ExposeRule>,
 }
 
 impl AllowlistPolicy {
@@ -39,6 +41,7 @@ impl AllowlistPolicy {
                 .iter()
                 .map(|p| (p.node, p.caps.iter().copied().collect()))
                 .collect(),
+            expose: config.expose.forward.clone(),
         }
     }
 }
@@ -54,8 +57,9 @@ impl Policy for AllowlistPolicy {
         };
         match cap {
             Capability::Shell => caps.contains(&CapName::Shell),
-            // The destination is checked against `expose.forward` by the forward service.
-            Capability::Forward(_) => caps.contains(&CapName::Forward),
+            Capability::Forward(addr) => {
+                caps.contains(&CapName::Forward) && self.expose.iter().any(|rule| rule.allows(addr))
+            }
             Capability::Tun | Capability::Route(_) => false,
         }
     }
@@ -72,13 +76,18 @@ mod tests {
     }
 
     fn policy(entries: &[(EndpointId, &str)]) -> AllowlistPolicy {
-        let toml: String = entries
+        policy_exposing(entries, r#"["127.0.0.1:22"]"#)
+    }
+
+    fn policy_exposing(entries: &[(EndpointId, &str)], expose: &str) -> AllowlistPolicy {
+        let mut toml: String = entries
             .iter()
             .enumerate()
             .map(|(i, (node, caps))| {
                 format!("[[peer]]\nname = \"p{i}\"\nnode = \"{node}\"\ncaps = {caps}\n")
             })
             .collect();
+        toml.push_str(&format!("[expose]\nforward = {expose}\n"));
         AllowlistPolicy::from_config(&Config::parse(&toml).unwrap())
     }
 
@@ -134,5 +143,27 @@ mod tests {
         let p = policy(&[(a, r#"["shell"]"#), (b, r#"["forward"]"#)]);
         assert!(p.authorize(&a, &Capability::Shell));
         assert!(!p.authorize(&b, &Capability::Shell));
+    }
+
+    #[test]
+    fn forward_needs_cap_and_matching_expose_rule() {
+        let (fwd_peer, shell_peer) = (node(), node());
+        let p = policy_exposing(
+            &[(fwd_peer, r#"["forward"]"#), (shell_peer, r#"["shell"]"#)],
+            r#"["127.0.0.1:8250", "10.0.0.0/8"]"#,
+        );
+        let to = |s: &str| Capability::Forward(s.parse().unwrap());
+        assert!(p.authorize(&fwd_peer, &to("127.0.0.1:8250")));
+        assert!(p.authorize(&fwd_peer, &to("10.1.2.3:443")));
+        assert!(!p.authorize(&fwd_peer, &to("127.0.0.1:8251")));
+        assert!(!p.authorize(&fwd_peer, &to("192.168.1.1:80")));
+        assert!(!p.authorize(&shell_peer, &to("127.0.0.1:8250")));
+    }
+
+    #[test]
+    fn nothing_is_exposed_by_default() {
+        let n = node();
+        let p = policy_exposing(&[(n, r#"["forward"]"#)], "[]");
+        assert!(!p.authorize(&n, &Capability::Forward("127.0.0.1:22".parse().unwrap())));
     }
 }

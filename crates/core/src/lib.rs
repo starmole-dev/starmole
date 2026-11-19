@@ -4,6 +4,7 @@ pub mod addr;
 pub mod config;
 pub mod echo;
 pub mod endpoint;
+pub mod forward;
 pub mod framing;
 pub mod guard;
 pub mod keyfile;

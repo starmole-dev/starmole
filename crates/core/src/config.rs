@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use iroh::RelayUrl;
 use serde::{Deserialize, Deserializer};
 
+use crate::forward::{ExposeRule, LocalForward, SocksListen};
 use crate::{EndpointId, network::NetworkId};
 
 /// Directory holding `config.toml`, `identity.key` and optionally `network.key`.
@@ -67,6 +68,8 @@ pub struct Config {
     pub network: NetworkConfig,
     #[serde(default, rename = "peer")]
     pub peers: Vec<PeerConfig>,
+    #[serde(default)]
+    pub expose: ExposeConfig,
 }
 
 impl Config {
@@ -103,6 +106,19 @@ impl Config {
             }
             if peer.name.parse::<EndpointId>().is_ok() {
                 bail!("peer name {:?} looks like a node id", peer.name);
+            }
+        }
+        let mut listens = HashSet::new();
+        let all_listens = self.peers.iter().flat_map(|p| {
+            p.forward
+                .iter()
+                .map(|f| f.listen)
+                .chain(p.socks.map(|s| s.0))
+                .map(move |addr| (p.name.as_str(), addr))
+        });
+        for (peer, addr) in all_listens {
+            if !listens.insert(addr) {
+                bail!("peer {peer:?}: {addr} is used by more than one forward");
             }
         }
         Ok(())
@@ -194,6 +210,19 @@ pub struct PeerConfig {
     pub node: EndpointId,
     #[serde(default)]
     pub caps: Vec<CapName>,
+    /// Local ports forwarded to this peer, `[BIND:]LPORT:HOST:RPORT`.
+    #[serde(default)]
+    pub forward: Vec<LocalForward>,
+    /// Run a SOCKS5 proxy that connects through this peer.
+    pub socks: Option<SocksListen>,
+}
+
+/// What this node lets peers with the `forward` cap reach.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposeConfig {
+    #[serde(default)]
+    pub forward: Vec<ExposeRule>,
 }
 
 /// Capabilities a peer can be granted in `config.toml`.
@@ -332,6 +361,50 @@ mod tests {
         assert_eq!(c.resolve_peer("laptop").unwrap(), laptop);
         assert_eq!(c.resolve_peer(&other.to_string()).unwrap(), other);
         assert!(c.resolve_peer("unknown").is_err());
+    }
+
+    #[test]
+    fn forwards_socks_and_expose() {
+        let c = Config::parse(&format!(
+            r#"
+            [[peer]]
+            name = "work"
+            node = "{}"
+            forward = ["8250:localhost:8250", "12222:127.0.0.1:22"]
+            socks = "1080"
+
+            [expose]
+            forward = ["127.0.0.1:22", "10.0.0.0/8"]
+            "#,
+            node()
+        ))
+        .unwrap();
+        let work = &c.peers[0];
+        assert_eq!(work.forward.len(), 2);
+        assert_eq!(work.forward[1].listen, "127.0.0.1:12222".parse().unwrap());
+        assert_eq!(work.socks.unwrap().0, "127.0.0.1:1080".parse().unwrap());
+        assert_eq!(c.expose.forward.len(), 2);
+    }
+
+    #[test]
+    fn rejects_bad_forward_and_expose_entries() {
+        let peer = format!("[[peer]]\nname = \"a\"\nnode = \"{}\"\n", node());
+        assert!(Config::parse(&format!("{peer}forward = [\"nope\"]")).is_err());
+        assert!(Config::parse(&format!("{peer}socks = \"x\"")).is_err());
+        assert!(Config::parse("[expose]\nforward = [\"localhost:22\"]").is_err());
+        assert!(Config::parse("[expose]\nroutes = []").is_err());
+    }
+
+    #[test]
+    fn rejects_listen_address_used_twice() {
+        let toml = format!(
+            "[[peer]]\nname = \"a\"\nnode = \"{}\"\nforward = [\"1080:h:80\"]\n\
+             [[peer]]\nname = \"b\"\nnode = \"{}\"\nsocks = \"1080\"",
+            node(),
+            node()
+        );
+        let err = Config::parse(&toml).unwrap_err().to_string();
+        assert!(err.contains("more than one forward"), "{err}");
     }
 
     #[test]
