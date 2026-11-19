@@ -232,6 +232,20 @@ async fn overlay_packets_both_ways_and_first_packet_survives_the_dial() {
     let v4_ping = packet(a.ipv4.into(), b.ipv4.into(), b"v4");
     a.send.send(v4_ping.clone()).await.unwrap();
     b.expect(&v4_ping).await;
+
+    let counters = &a.engine.counters;
+    assert_eq!(counters.tx_packets.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.tx_datagrams.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.tx_fragmented.load(Ordering::Relaxed), 0);
+
+    let links = a.engine.links();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].peer, b.router.endpoint().id());
+    assert!(links[0].max_datagram.is_some_and(|max| max >= 1000));
+    let path = links[0].path.as_ref().expect("a selected path");
+    assert!(!path.relay);
+    assert!(path.mtu >= 1200);
+    assert_eq!(links[0].quic_datagrams, 2);
     a.router.shutdown().await.unwrap();
     b.router.shutdown().await.unwrap();
 }
@@ -246,6 +260,11 @@ async fn large_packets_are_fragmented() {
     let big = packet(a.overlay.into(), b.overlay.into(), &vec![0xab; 1240]);
     a.send.send(big.clone()).await.unwrap();
     b.expect(&big).await;
+    // 1280 bytes in fragments of at most 300 - 7 header bytes.
+    let counters = &a.engine.counters;
+    assert_eq!(counters.tx_packets.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.tx_fragmented.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.tx_datagrams.load(Ordering::Relaxed), 5);
 }
 
 #[tokio::test]
@@ -365,7 +384,7 @@ async fn peer_without_tun_cap_is_refused() {
         .await
         .unwrap();
     b.expect_nothing().await;
-    assert!(b.engine.connected().is_empty());
+    assert!(b.engine.links().is_empty());
 }
 
 #[tokio::test]

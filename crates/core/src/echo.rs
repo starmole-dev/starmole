@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use iroh::TransportAddr;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, Path, PathList};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::AsyncReadExt;
 
@@ -74,13 +74,17 @@ impl fmt::Display for PathKind {
 /// The path the connection is sending on. iroh doesn't always mark one as selected (for
 /// example between path changes), so this falls back to the open path with the lowest
 /// RTT.
-pub fn selected_path(conn: &Connection) -> PathKind {
-    let paths = conn.paths();
-    let Some(path) = paths
+pub fn current_path<'a>(paths: &'a PathList<'_>) -> Option<Path<'a>> {
+    paths
         .iter()
         .find(|p| p.is_selected())
         .or_else(|| paths.iter().min_by_key(|p| p.rtt()))
-    else {
+}
+
+/// What kind of path [`current_path`] picks.
+pub fn selected_path(conn: &Connection) -> PathKind {
+    let paths = conn.paths();
+    let Some(path) = current_path(&paths) else {
         return PathKind::None;
     };
     match path.remote_addr() {

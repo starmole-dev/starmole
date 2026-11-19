@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bytes::Bytes;
@@ -24,6 +24,7 @@ use ipnet::IpNet;
 use iroh::EndpointId;
 use iroh::endpoint::Connection;
 use serde::{Deserialize, Serialize};
+use tailormesh_core::echo::current_path;
 use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::policy::{Capability, Policy};
 use tokio::sync::mpsc;
@@ -79,12 +80,64 @@ pub struct EngineConfig {
 #[derive(Debug, Default)]
 pub struct Counters {
     pub tx_packets: AtomicU64,
+    /// Datagrams queued on connections; more than `tx_packets` when packets fragment.
+    pub tx_datagrams: AtomicU64,
+    /// Packets larger than the connection's datagram limit, sent as fragments.
+    pub tx_fragmented: AtomicU64,
     pub rx_packets: AtomicU64,
     pub dropped_no_route: AtomicU64,
     pub dropped_source: AtomicU64,
     pub dropped_destination: AtomicU64,
     pub dropped_send: AtomicU64,
     pub dropped_loop: AtomicU64,
+}
+
+/// A peer's live tun connection, for status and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub peer: EndpointId,
+    /// Largest datagram the connection accepts now. Packets bigger than this fragment.
+    pub max_datagram: Option<usize>,
+    /// DATAGRAM frames actually transmitted. Below [`Counters::tx_datagrams`] (summed
+    /// over links) when the send buffer dropped some, or while some are still queued.
+    pub quic_datagrams: u64,
+    pub path: Option<LinkPath>,
+}
+
+/// The path a [`Link`] is sending on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPath {
+    pub relay: bool,
+    pub rtt: Duration,
+    /// Largest UDP payload the path supports, from path MTU discovery.
+    pub mtu: u16,
+    /// Congestion window in bytes.
+    pub cwnd: u64,
+    pub lost_packets: u64,
+    pub congestion_events: u64,
+}
+
+impl Link {
+    fn of(peer: EndpointId, conn: &Connection) -> Self {
+        let paths = conn.paths();
+        let path = current_path(&paths).map(|p| {
+            let stats = p.stats();
+            LinkPath {
+                relay: p.is_relay(),
+                rtt: stats.rtt,
+                mtu: stats.current_mtu,
+                cwnd: stats.cwnd,
+                lost_packets: stats.lost_packets,
+                congestion_events: stats.congestion_events,
+            }
+        });
+        Link {
+            peer,
+            max_datagram: conn.max_datagram_size(),
+            quic_datagrams: conn.stats().frame_tx.datagram,
+            path,
+        }
+    }
 }
 
 pub struct Engine {
@@ -186,12 +239,16 @@ impl Engine {
             bump(&self.counters.dropped_send);
             return;
         }
+        if datagrams.len() > 1 {
+            bump(&self.counters.tx_fragmented);
+        }
         for datagram in datagrams {
             if let Err(e) = conn.send_datagram(datagram) {
                 tracing::debug!("datagram not sent: {e}");
                 bump(&self.counters.dropped_send);
                 return;
             }
+            bump(&self.counters.tx_datagrams);
         }
         bump(&self.counters.tx_packets);
     }
@@ -348,12 +405,12 @@ impl Engine {
         self.table.read().expect("table lock").entries().to_vec()
     }
 
-    /// Peers with a live connection.
-    pub fn connected(&self) -> Vec<EndpointId> {
+    /// Peers with a live connection, with that connection's datagram limit and path.
+    pub fn links(&self) -> Vec<Link> {
         self.lock_conns()
             .iter()
             .filter(|(_, c)| c.close_reason().is_none())
-            .map(|(peer, _)| *peer)
+            .map(|(peer, conn)| Link::of(*peer, conn))
             .collect()
     }
 

@@ -14,7 +14,7 @@ use tailormesh_proto_tun::engine::{Engine, EngineConfig};
 use tailormesh_proto_tun::{ALPN, TunServer};
 
 use crate::Inner;
-use crate::ipc::{TunRoute, TunStatus};
+use crate::ipc::{TunLink, TunRoute, TunStatus};
 
 pub(crate) const DEVICE_NAME: &str = "x0";
 
@@ -129,13 +129,20 @@ impl Tun {
                     peer: name_of(peer),
                 })
                 .collect(),
-            connected: running
+            links: running
                 .engine
-                .connected()
+                .links()
                 .into_iter()
-                .map(&name_of)
+                .map(|link| TunLink {
+                    peer: name_of(link.peer),
+                    max_datagram: link.max_datagram,
+                    quic_datagrams: link.quic_datagrams,
+                    path: link.path,
+                })
                 .collect(),
             tx_packets: counters.tx_packets.load(Ordering::Relaxed),
+            tx_datagrams: counters.tx_datagrams.load(Ordering::Relaxed),
+            tx_fragmented: counters.tx_fragmented.load(Ordering::Relaxed),
             rx_packets: counters.rx_packets.load(Ordering::Relaxed),
             dropped,
         })

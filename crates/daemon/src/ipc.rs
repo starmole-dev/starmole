@@ -13,6 +13,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::network::NetworkId;
+use tailormesh_proto_tun::engine::LinkPath;
 use tokio::net::UnixStream;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,10 +81,23 @@ pub struct TunStatus {
     pub ipv4: Option<Ipv4Addr>,
     pub routes: Vec<TunRoute>,
     /// Peers with a live tun connection.
-    pub connected: Vec<String>,
+    pub links: Vec<TunLink>,
     pub tx_packets: u64,
+    /// Datagrams sent; more than `tx_packets` when packets fragment.
+    pub tx_datagrams: u64,
+    /// Packets too large for one datagram.
+    pub tx_fragmented: u64,
     pub rx_packets: u64,
     pub dropped: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunLink {
+    pub peer: String,
+    pub max_datagram: Option<usize>,
+    /// DATAGRAM frames transmitted on the connection.
+    pub quic_datagrams: u64,
+    pub path: Option<LinkPath>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

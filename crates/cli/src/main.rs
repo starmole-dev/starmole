@@ -488,8 +488,29 @@ async fn status(socket: &Path) -> Result<()> {
             "  packets tx {} rx {} dropped {}",
             tun.tx_packets, tun.rx_packets, tun.dropped
         );
-        if !tun.connected.is_empty() {
-            println!("  connected {}", tun.connected.join(", "));
+        println!(
+            "  datagrams tx {} ({} packets fragmented)",
+            tun.tx_datagrams, tun.tx_fragmented
+        );
+        for link in &tun.links {
+            let max = link
+                .max_datagram
+                .map_or_else(|| "none".to_string(), |m| m.to_string());
+            println!(
+                "  link {}  max datagram {max}  quic datagrams {}",
+                link.peer, link.quic_datagrams
+            );
+            if let Some(p) = &link.path {
+                println!(
+                    "    {} rtt {:.1?} mtu {} cwnd {} KiB lost {} congestion events {}",
+                    if p.relay { "relay" } else { "direct" },
+                    p.rtt,
+                    p.mtu,
+                    p.cwnd / 1024,
+                    p.lost_packets,
+                    p.congestion_events
+                );
+            }
         }
         for route in &tun.routes {
             println!("  {} -> {}", route.net, route.peer);
