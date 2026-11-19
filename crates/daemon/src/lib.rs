@@ -1,16 +1,17 @@
 //! The per-machine daemon: owns the iroh endpoint, serves protocols to peers, and opens
 //! streams for the local CLI over a Unix socket.
 
+mod forwards;
 pub mod ipc;
 
 use std::collections::{BTreeSet, HashMap};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointId};
 use tailormesh_core::config::{Config, ConfigDir};
@@ -19,11 +20,13 @@ use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::guard::Guarded;
 use tailormesh_core::policy::{AllowlistPolicy, Capability, Policy};
 use tailormesh_core::{endpoint, keyfile};
+use tailormesh_proto_fwd::ForwardServer;
 use tailormesh_proto_shell::exec::ExecServer;
 use tailormesh_proto_shell::server::ShellServer;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, Join};
 use tokio::net::{UnixListener, UnixStream};
 
+use crate::forwards::Forwards;
 use crate::ipc::{PeerStatus, Request, Response, Status};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -64,6 +67,9 @@ struct Inner {
     policy: Arc<SharedPolicy>,
     /// Outbound connections, one per peer and ALPN.
     conns: Mutex<HashMap<(EndpointId, Vec<u8>), Connection>>,
+    forwards: Forwards,
+    /// For handing to tasks that must not keep the daemon alive.
+    this: Weak<Inner>,
 }
 
 impl Daemon {
@@ -81,20 +87,26 @@ impl Daemon {
             )
             .accept(
                 tailormesh_proto_shell::exec::ALPN,
-                Guarded::new(ExecServer::new(shared.clone()), shared),
+                Guarded::new(ExecServer::new(shared.clone()), shared.clone()),
+            )
+            .accept(
+                tailormesh_proto_fwd::ALPN,
+                Guarded::new(ForwardServer::new(shared.clone()), shared),
             )
             .spawn();
 
-        Self {
-            inner: Arc::new(Inner {
-                endpoint,
-                dir,
-                config: RwLock::new(config),
-                policy,
-                conns: Mutex::default(),
-            }),
-            router,
-        }
+        let wanted = Forwards::wanted(&config);
+        let inner = Arc::new_cyclic(|this| Inner {
+            endpoint,
+            dir,
+            config: RwLock::new(config),
+            policy,
+            conns: Mutex::default(),
+            forwards: Forwards::default(),
+            this: this.clone(),
+        });
+        inner.forwards.apply(wanted, &inner.this);
+        Self { inner, router }
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -121,6 +133,7 @@ impl Daemon {
     }
 
     pub async fn shutdown(self) -> Result<()> {
+        self.inner.forwards.stop_all();
         self.router.shutdown().await?;
         Ok(())
     }
@@ -169,6 +182,7 @@ impl Inner {
             Request::Reload => {
                 let config = self.dir.load_config()?;
                 self.policy.set(AllowlistPolicy::from_config(&config));
+                self.forwards.apply(Forwards::wanted(&config), &self.this);
                 *self.config.write().expect("config lock poisoned") = config;
                 tracing::info!("reloaded config");
                 Ok(Response::Reloaded)
@@ -190,6 +204,13 @@ impl Inner {
     ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
         let conn = self.connection(self.resolve(peer)?, alpn).await?;
         Ok(conn.open_bi().await?)
+    }
+
+    /// A new `x/fwd/1` stream to `peer`.
+    async fn open_forward_stream(&self, peer: EndpointId) -> Result<Join<RecvStream, SendStream>> {
+        let conn = self.connection(peer, tailormesh_proto_fwd::ALPN).await?;
+        let (send, recv) = conn.open_bi().await?;
+        Ok(tokio::io::join(recv, send))
     }
 
     /// Returns the open connection to `peer` on `alpn`, dialing if there is none.
@@ -254,6 +275,7 @@ impl Inner {
             node: self.endpoint.id(),
             network: config.network.id,
             peers,
+            forwards: self.forwards.status(),
         }
     }
 }

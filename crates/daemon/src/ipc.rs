@@ -4,6 +4,7 @@
 //! daemon replies [`Response::StreamOpened`], the socket becomes a raw byte pipe to a
 //! QUIC bi-stream on the peer.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -43,6 +44,7 @@ pub struct Status {
     pub node: EndpointId,
     pub network: Option<NetworkId>,
     pub peers: Vec<PeerStatus>,
+    pub forwards: Vec<ForwardStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +55,16 @@ pub struct PeerStatus {
     /// Selected path of an open connection, if any.
     pub path: Option<String>,
     pub rtt_micros: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardStatus {
+    pub listen: SocketAddr,
+    pub peer: String,
+    /// `HOST:PORT`, or `socks`.
+    pub target: String,
+    /// Why it isn't listening, if it isn't.
+    pub error: Option<String>,
 }
 
 /// `$XDG_RUNTIME_DIR/x/daemon.sock`.

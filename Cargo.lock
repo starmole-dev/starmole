@@ -3088,6 +3088,7 @@ dependencies = [
  "iroh",
  "serde",
  "tailormesh-core",
+ "tailormesh-proto-fwd",
  "tailormesh-proto-shell",
  "tempfile",
  "tokio",
