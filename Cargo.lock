@@ -3099,11 +3099,10 @@ name = "tailormesh-proto-fwd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ipnet",
  "iroh",
- "postcard",
  "serde",
  "tailormesh-core",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
