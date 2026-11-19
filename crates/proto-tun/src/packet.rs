@@ -32,6 +32,26 @@ pub fn addrs(packet: &[u8]) -> Option<Addrs> {
     }
 }
 
+/// The UDP source port, if this is an unfragmented UDP packet (or the first fragment of
+/// one). IPv6 extension headers are not followed.
+pub fn udp_src_port(packet: &[u8]) -> Option<u16> {
+    let header_len = match packet.first()? >> 4 {
+        4 => {
+            let fragment_offset = u16::from_be_bytes([*packet.get(6)?, *packet.get(7)?]) & 0x1fff;
+            if *packet.get(9)? != UDP || fragment_offset != 0 {
+                return None;
+            }
+            usize::from(packet[0] & 0x0f) * 4
+        }
+        6 if *packet.get(6)? == UDP => 40,
+        _ => return None,
+    };
+    let port = packet.get(header_len..header_len + 2)?;
+    Some(u16::from_be_bytes([port[0], port[1]]))
+}
+
+const UDP: u8 = 17;
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -86,6 +106,35 @@ pub(crate) mod tests {
                 dst: ip("fd00::2")
             })
         );
+    }
+
+    fn udp(src: &str, dst: &str, sport: u16) -> Vec<u8> {
+        let mut payload = sport.to_be_bytes().to_vec();
+        payload.extend_from_slice(&[0x11, 0x5c, 0, 8, 0, 0]);
+        let mut p = packet(ip(src), ip(dst), &payload);
+        match p[0] >> 4 {
+            4 => p[9] = UDP,
+            _ => p[6] = UDP,
+        }
+        p
+    }
+
+    #[test]
+    fn udp_source_port_v4_and_v6() {
+        assert_eq!(udp_src_port(&udp("10.0.0.1", "10.0.0.2", 4433)), Some(4433));
+        assert_eq!(udp_src_port(&udp("fd00::1", "fd00::2", 51000)), Some(51000));
+    }
+
+    #[test]
+    fn udp_source_port_ignores_other_protocols_and_later_fragments() {
+        assert_eq!(
+            udp_src_port(&packet(ip("10.0.0.1"), ip("10.0.0.2"), &[0; 8])),
+            None
+        );
+        let mut later_fragment = udp("10.0.0.1", "10.0.0.2", 4433);
+        later_fragment[7] = 0x10;
+        assert_eq!(udp_src_port(&later_fragment), None);
+        assert_eq!(udp_src_port(&udp("10.0.0.1", "10.0.0.2", 1)[..21]), None);
     }
 
     #[test]

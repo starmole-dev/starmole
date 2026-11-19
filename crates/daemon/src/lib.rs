@@ -229,10 +229,17 @@ impl Inner {
 
     fn tun_up(&self) -> Result<()> {
         let config = self.config.read().expect("config lock poisoned");
+        let own_udp_ports = self
+            .endpoint
+            .bound_sockets()
+            .iter()
+            .map(|a| a.port())
+            .collect();
         self.tun.up(
             &config,
             self.endpoint.id(),
             self.policy.clone(),
+            own_udp_ports,
             self.this.clone(),
         )
     }

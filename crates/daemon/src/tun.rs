@@ -38,6 +38,7 @@ impl Tun {
         config: &Config,
         me: EndpointId,
         policy: Arc<dyn Policy>,
+        own_udp_ports: Vec<u16>,
         inner: Weak<Inner>,
     ) -> Result<()> {
         self.down();
@@ -73,6 +74,7 @@ impl Tun {
                 }),
                 on_route: device::kernel_routes(device.index, ipv4)?,
                 max_datagram: None,
+                own_udp_ports,
             },
             from_device,
             to_device,
@@ -109,6 +111,7 @@ impl Tun {
             &counters.dropped_source,
             &counters.dropped_destination,
             &counters.dropped_send,
+            &counters.dropped_loop,
         ]
         .iter()
         .map(|c| c.load(Ordering::Relaxed))

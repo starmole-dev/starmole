@@ -68,6 +68,10 @@ pub struct EngineConfig {
     pub policy: Arc<dyn Policy>,
     pub dialer: Dialer,
     pub on_route: RouteHook,
+    /// UDP ports of this node's own QUIC sockets. Packets from them that reach the
+    /// device are this node's peer traffic trying to go through its own tunnel (for
+    /// example to a peer's tun address learned as a direct candidate), and are dropped.
+    pub own_udp_ports: Vec<u16>,
     /// Use this instead of the connection's datagram size limit (tests).
     pub max_datagram: Option<usize>,
 }
@@ -80,6 +84,7 @@ pub struct Counters {
     pub dropped_source: AtomicU64,
     pub dropped_destination: AtomicU64,
     pub dropped_send: AtomicU64,
+    pub dropped_loop: AtomicU64,
 }
 
 pub struct Engine {
@@ -142,6 +147,12 @@ impl Engine {
         let Some(addrs) = packet::addrs(&packet) else {
             return;
         };
+        if packet::udp_src_port(&packet)
+            .is_some_and(|port| self.config.own_udp_ports.contains(&port))
+        {
+            bump(&self.counters.dropped_loop);
+            return;
+        }
         let Some(peer) = self.table.read().expect("table lock").lookup(addrs.dst) else {
             bump(&self.counters.dropped_no_route);
             return;

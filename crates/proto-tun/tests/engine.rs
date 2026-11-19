@@ -17,6 +17,8 @@ use tailormesh_proto_tun::{ALPN, TunServer};
 use tokio::sync::mpsc;
 
 const SUBNET: &str = "192.168.50.0/24";
+/// A's own QUIC socket port, as far as its engine knows.
+const OWN_PORT: u16 = 4433;
 
 fn v4(s: &str) -> Ipv4Addr {
     s.parse().unwrap()
@@ -171,6 +173,7 @@ async fn pair(setup: Setup) -> (Node, Node) {
             dialer: dialer(&b_ep, None),
             on_route: b_hook,
             max_datagram: None,
+            own_udp_ports: vec![],
         },
         b_routes,
     );
@@ -192,6 +195,7 @@ async fn pair(setup: Setup) -> (Node, Node) {
             dialer: dialer(&a_ep, Some(loopback_addr(&b_ep))),
             on_route: a_hook,
             max_datagram: setup.a_max_datagram,
+            own_udp_ports: vec![OWN_PORT],
         },
         a_routes,
     );
@@ -373,4 +377,26 @@ async fn no_route_to_peer_without_tun_cap() {
     })
     .await;
     assert!(a.engine.routes().is_empty());
+}
+
+/// An IPv6 UDP packet from `sport`.
+fn udp_packet(src: Ipv6Addr, dst: Ipv6Addr, sport: u16) -> Bytes {
+    let mut payload = sport.to_be_bytes().to_vec();
+    payload.extend_from_slice(&[0x11, 0x5c, 0, 8, 0, 0]);
+    let mut p = packet(src.into(), dst.into(), &payload).to_vec();
+    p[6] = 17;
+    p.into()
+}
+
+#[tokio::test]
+async fn own_quic_traffic_is_not_sent_through_the_tunnel() {
+    let (a, mut b) = pair(Setup::default()).await;
+    a.send
+        .send(udp_packet(a.overlay, b.overlay, OWN_PORT))
+        .await
+        .unwrap();
+    let other = udp_packet(a.overlay, b.overlay, OWN_PORT + 1);
+    a.send.send(other.clone()).await.unwrap();
+    b.expect(&other).await;
+    assert_eq!(a.engine.counters.dropped_loop.load(Ordering::Relaxed), 1);
 }
