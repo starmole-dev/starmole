@@ -12,6 +12,7 @@
       "rust-analyzer"
       "rust-src"
     ];
+    targets = [ "x86_64-unknown-linux-musl" ];
   };
 
   packages = with pkgs; [
@@ -23,6 +24,11 @@
     iproute2
     nftables
   ];
+
+  scripts.build-static.exec = ''
+    cargo build --release --target x86_64-unknown-linux-musl --bins "$@"
+    ls -lh target/x86_64-unknown-linux-musl/release/x
+  '';
 
   git-hooks.hooks = {
     rustfmt.enable = true;
