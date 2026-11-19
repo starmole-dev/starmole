@@ -23,6 +23,8 @@
     # Network-namespace NAT labs.
     iproute2
     nftables
+    # Throughput benchmark over the tun device.
+    iperf3
   ];
 
   scripts.build-static.exec = ''
@@ -32,6 +34,10 @@
 
   scripts.test-tun.exec = ''
     cargo build -p tailormesh-cli && scripts/tun-netns-test.sh target/debug/x
+  '';
+
+  scripts.bench-tun.exec = ''
+    cargo build --release -p tailormesh-cli && TUN_BENCH=1 scripts/tun-netns-test.sh target/release/x
   '';
 
   git-hooks.hooks = {

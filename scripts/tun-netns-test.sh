@@ -137,6 +137,45 @@ else
   echo "skip: tcp transfer (no socat)"
 fi
 
+if [[ "${TUN_BENCH:-}" == 1 ]]; then
+  command -v iperf3 >/dev/null || fail "TUN_BENCH=1 needs iperf3"
+  secs=${TUN_BENCH_SECS:-5}
+  # Total user+system CPU seconds of a process, from /proc/PID/stat.
+  cpu() { awk -v hz="$(getconf CLK_TCK)" '{printf "%.2f", ($14 + $15) / hz}' "/proc/$1/stat"; }
+  mbps() { awk '/receiver/ {print $(NF-2), $(NF-1)}' | tail -1; }
+  # $! is the backgrounding subshell; find the daemons themselves.
+  a_pid=$(pgrep -f -- "$tmp/a.sock daemon")
+  b_pid=$(pgrep -f -- "$tmp/b.sock daemon")
+  # A WAN-like link, e.g. TUN_BENCH_NETEM="delay 5ms loss 0.1%", applied on both ends.
+  if [[ -n "${TUN_BENCH_NETEM:-}" ]]; then
+    # shellcheck disable=SC2086
+    tc qdisc add dev va root netem $TUN_BENCH_NETEM
+    # shellcheck disable=SC2086
+    in_b tc qdisc add dev vb root netem $TUN_BENCH_NETEM
+    echo "bench: netem $TUN_BENCH_NETEM on each veth end"
+  fi
+
+  in_b iperf3 -s -D -1 -B 10.200.0.2 >/dev/null
+  wait_until "iperf3 on the veth" in_b sh -c "ss -ltn | grep -q :5201"
+  echo "bench: veth baseline      $(iperf3 -c 10.200.0.2 -t "$secs" | mbps)"
+
+  run() {
+    local label=$1; shift
+    in_b iperf3 -s -D -1 -B "$b_overlay" >/dev/null
+    wait_until "iperf3 on the overlay" in_b sh -c "ss -ltn | grep -q :5201"
+    local a0 b0 result
+    a0=$(cpu "$a_pid"); b0=$(cpu "$b_pid")
+    result=$(iperf3 -6 -c "$b_overlay" -t "$secs" "$@" | mbps)
+    printf 'bench: %-18s %s  (cpu a %ss b %ss over %ss)\n' "$label" "$result" \
+      "$(awk "BEGIN {print $(cpu "$a_pid") - $a0}")" \
+      "$(awk "BEGIN {print $(cpu "$b_pid") - $b0}")" "$secs"
+  }
+  run "overlay a->b"
+  run "overlay b->a" -R
+  run "overlay a->b x4" -P 4
+  xa status | sed -n '/^tun/,$p'
+fi
+
 xb down 2>/dev/null
 wait_until "route removal" sh -c '! ip route show 192.168.77.0/24 | grep -q x0'
 pass "route removed when b goes down"
