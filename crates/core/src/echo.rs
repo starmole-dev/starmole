@@ -71,10 +71,16 @@ impl fmt::Display for PathKind {
     }
 }
 
-/// The path the connection is currently sending on.
+/// The path the connection is sending on. iroh doesn't always mark one as selected (for
+/// example between path changes), so this falls back to the open path with the lowest
+/// RTT.
 pub fn selected_path(conn: &Connection) -> PathKind {
     let paths = conn.paths();
-    let Some(path) = paths.iter().find(|p| p.is_selected()) else {
+    let Some(path) = paths
+        .iter()
+        .find(|p| p.is_selected())
+        .or_else(|| paths.iter().min_by_key(|p| p.rtt()))
+    else {
         return PathKind::None;
     };
     match path.remote_addr() {
