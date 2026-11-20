@@ -15,6 +15,7 @@ pub fn local_only() -> NetworkConfig {
         relays: vec![],
         address_lookup: false,
         port: None,
+        issuer: None,
     }
 }
 

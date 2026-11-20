@@ -140,6 +140,14 @@ impl CertCache {
         (now <= verified.not_after.saturating_add(MAX_SKEW)).then(|| f(&verified.member))
     }
 
+    /// The node holding a valid chain with member name `name`, if any.
+    pub fn find_name(&self, name: &str, now: u64) -> Option<EndpointId> {
+        self.read()
+            .iter()
+            .find(|(_, v)| v.member.name == name && now <= v.not_after.saturating_add(MAX_SKEW))
+            .map(|(peer, _)| *peer)
+    }
+
     /// `peer`'s chain, for handing on to others.
     pub fn chain(&self, peer: &EndpointId) -> Option<Chain> {
         self.read().get(peer).map(|v| v.chain.clone())
@@ -420,6 +428,22 @@ mod tests {
                 tags: tags.iter().map(|t| t.to_string()).collect(),
                 ..Member::default()
             }
+        }
+
+        #[test]
+        fn find_name_skips_expired_chains() {
+            let net = net();
+            let laptop = admit(
+                &net,
+                Member {
+                    name: "laptop".into(),
+                    ..tagged(&[])
+                },
+            );
+            let now = cert::now();
+            assert_eq!(net.certs.find_name("laptop", now), Some(laptop));
+            assert_eq!(net.certs.find_name("desktop", now), None);
+            assert_eq!(net.certs.find_name("laptop", now + 2 * 86_400), None);
         }
 
         #[test]

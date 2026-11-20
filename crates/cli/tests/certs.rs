@@ -1,4 +1,5 @@
-//! `x net sign`, `x cert install` and `x cert show` against real config directories.
+//! `x net sign`, `x invite`, `x join`, `x cert install` and `x cert show` against real
+//! config directories.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -122,4 +123,79 @@ fn garbage_is_rejected() {
     let (_, node, _, _) = setup();
     let stderr = err(node.path(), &["cert", "install", "xcert1:00ff"]);
     assert!(stderr.contains("malformed"), "{stderr}");
+}
+
+/// A daemon serving `dir` with its identity, on `dir/d.sock`.
+async fn daemon(dir: &Path) -> tailormesh_daemon::Daemon {
+    let dir = tailormesh_core::config::ConfigDir::new(dir);
+    let key = tailormesh_core::keyfile::read(&dir.identity_key()).unwrap();
+    let listener = tailormesh_daemon::bind_socket(&dir.path().join("d.sock"))
+        .await
+        .unwrap();
+    let daemon = tailormesh_daemon::Daemon::new(
+        tailormesh_core::testing::bind_with(key).await,
+        dir.clone(),
+        dir.load_config().unwrap(),
+    );
+    tokio::spawn(daemon.serve(listener));
+    daemon
+}
+
+/// `x --socket dir/d.sock args`, off the runtime so the daemons keep running.
+async fn x_daemon(dir: &Path, args: &[&str]) -> Output {
+    let socket = dir.join("d.sock");
+    let mut all = vec!["--socket".to_string(), socket.display().to_string()];
+    all.extend(args.iter().map(|a| a.to_string()));
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = all.iter().map(String::as_str).collect();
+        x(&dir, &args)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn invite_and_join() {
+    let (admin, node) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let net = ok(admin.path(), &["net", "init"]).trim().to_string();
+    ok(admin.path(), &["init"]);
+    ok(node.path(), &["init"]);
+    std::fs::write(
+        admin.path().join("config.toml"),
+        format!("[network]\nid = \"{net}\"\n"),
+    )
+    .unwrap();
+    let _admin_daemon = daemon(admin.path()).await;
+    let _node_daemon = daemon(node.path()).await;
+
+    let out = x_daemon(
+        admin.path(),
+        &["invite", "--name", "work", "--tags", "server"],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let token = String::from_utf8(out.stdout).unwrap();
+    assert!(token.starts_with("x1:"), "{token}");
+
+    let out = x_daemon(node.path(), &["join", token.trim()]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout, format!("joined network {net} as work\n"));
+
+    let shown = ok(node.path(), &["cert", "show"]);
+    assert!(shown.contains("name      work"), "{shown}");
+    assert!(shown.contains("valid     for this node"), "{shown}");
+
+    let out = x_daemon(node.path(), &["invite", "--name", "other"]).await;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("isn't an issuer"));
 }

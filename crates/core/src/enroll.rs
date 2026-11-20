@@ -77,6 +77,16 @@ pub struct Enrolled {
     pub peers: Vec<Peer>,
 }
 
+impl Enrolled {
+    /// The member name in the certificate.
+    pub fn name(&self) -> &str {
+        match &self.chain.member.body.claims {
+            Claims::Member(member) => &member.name,
+            Claims::Issuer(_) => "",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
     pub name: String,
@@ -417,7 +427,7 @@ impl Service {
         };
         let reply = match result {
             Ok(enrolled) => {
-                tracing::info!(node = %node.fmt_short(), name = enrolled_name(&enrolled), "issued certificate");
+                tracing::info!(node = %node.fmt_short(), name = enrolled.name(), "issued certificate");
                 Reply::Enrolled(Box::new(enrolled))
             }
             Err(e) => {
@@ -429,13 +439,6 @@ impl Service {
         send.finish()?;
         send.stopped().await?;
         Ok(())
-    }
-}
-
-fn enrolled_name(enrolled: &Enrolled) -> &str {
-    match &enrolled.chain.member.body.claims {
-        Claims::Member(member) => &member.name,
-        Claims::Issuer(_) => "",
     }
 }
 

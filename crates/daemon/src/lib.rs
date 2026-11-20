@@ -2,6 +2,7 @@
 //! streams for the local CLI over a Unix socket.
 
 mod accept;
+mod enrollment;
 mod forwards;
 pub mod ipc;
 mod tun;
@@ -22,6 +23,7 @@ use iroh::{Endpoint, EndpointId};
 use tailormesh_core::cert::{self, Chain, Revocations};
 use tailormesh_core::config::{Config, ConfigDir};
 use tailormesh_core::echo::{self, Echo};
+use tailormesh_core::enroll;
 use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::guard::Guarded;
 use tailormesh_core::membership::{self, Membership};
@@ -34,8 +36,10 @@ use tailormesh_proto_shell::exec::ExecServer;
 use tailormesh_proto_shell::server::ShellServer;
 use tokio::io::{AsyncWriteExt, Join};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
 
 use crate::accept::{Acceptor, Hooks};
+use crate::enrollment::Renewal;
 use crate::forwards::Forwards;
 use crate::ipc::{PeerStatus, Request, Response, Status};
 use crate::tun::Tun;
@@ -124,6 +128,7 @@ pub struct Daemon {
     acceptor: Acceptor,
     /// Works around iroh not mapping ports over PCP/NAT-PMP.
     _portmap: Option<PortMap>,
+    _renewal: Renewal,
 }
 
 struct Inner {
@@ -132,6 +137,10 @@ struct Inner {
     config: RwLock<Config>,
     policy: Arc<SharedPolicy>,
     membership: Membership,
+    /// Serves `x/enroll/1` when this node holds the network key.
+    issuer: enroll::Service,
+    /// Wakes certificate renewal after a reload.
+    cert_changed: Arc<Notify>,
     /// Outbound connections, one per peer and ALPN.
     conns: Mutex<HashMap<(EndpointId, Vec<u8>), Connection>>,
     /// Inbound connections, for status. Weak, so they close when their handler is done.
@@ -155,6 +164,9 @@ impl Daemon {
             config.network.id,
             own_chain(&dir, &endpoint.id(), config.network.id),
         );
+
+        let issuer = enroll::Service::default();
+        issuer.set(enrollment::load_issuer(&dir, &config));
 
         let static_addrs = endpoint::add_static_addrs(&endpoint, &config)
             .inspect_err(|e| tracing::warn!("static peer addresses unavailable: {e:#}"))
@@ -180,6 +192,8 @@ impl Daemon {
             ),
             // Unguarded: this is how unknown peers become members.
             (membership::ALPN, Box::new(membership.clone())),
+            // Unguarded: joining nodes aren't members yet.
+            (enroll::ALPN, Box::new(issuer.clone())),
         ];
 
         let wanted = Forwards::wanted(&config);
@@ -190,6 +204,8 @@ impl Daemon {
             config: RwLock::new(config),
             policy,
             membership,
+            issuer,
+            cert_changed: Arc::default(),
             conns: Mutex::default(),
             accepted: Mutex::default(),
             forwards: Forwards::default(),
@@ -208,10 +224,12 @@ impl Daemon {
             Arc::new(InnerHooks(inner.this.clone())),
         );
         let _portmap = portmap::start(inner.endpoint.clone());
+        let _renewal = Renewal::spawn(inner.this.clone());
         Self {
             inner,
             acceptor,
             _portmap,
+            _renewal,
         }
     }
 
@@ -312,26 +330,38 @@ impl Inner {
                 Ok(Response::Done)
             }
             Request::Reload => {
-                let config = self.dir.load_config()?;
-                if let Some(lookup) = &self.static_addrs {
-                    let old = self.config.read().expect("config lock poisoned");
-                    endpoint::update_static_addrs(lookup, &old, &config);
-                }
-                self.policy.set(&config);
-                self.membership.configure(
-                    config.network.id,
-                    own_chain(&self.dir, &self.endpoint.id(), config.network.id),
-                );
-                self.forwards.apply(Forwards::wanted(&config), &self.this);
-                let want_tun = self.tun.is_up() || config.tun.enable;
-                *self.config.write().expect("config lock poisoned") = config;
-                if want_tun {
-                    self.tun_up()?;
-                }
-                tracing::info!("reloaded config");
+                self.reload()?;
                 Ok(Response::Reloaded)
             }
+            Request::Invite(spec) => self.invite(spec),
+            Request::Join { token } => self.join(&token).await,
         }
+    }
+
+    /// Re-reads `config.toml` and the certificate, and applies them.
+    fn reload(&self) -> Result<()> {
+        let config = self.dir.load_config()?;
+        if let Some(lookup) = &self.static_addrs {
+            let old = self.config.read().expect("config lock poisoned");
+            endpoint::update_static_addrs(lookup, &old, &config);
+        }
+        self.policy.set(&config);
+        self.membership.configure(
+            config.network.id,
+            own_chain(&self.dir, &self.endpoint.id(), config.network.id),
+        );
+        self.cert_changed.notify_one();
+        if self.issuer.get().map(|issuer| issuer.network()) != config.network.id {
+            self.issuer.set(enrollment::load_issuer(&self.dir, &config));
+        }
+        self.forwards.apply(Forwards::wanted(&config), &self.this);
+        let want_tun = self.tun.is_up() || config.tun.enable;
+        *self.config.write().expect("config lock poisoned") = config;
+        if want_tun {
+            self.tun_up()?;
+        }
+        tracing::info!("reloaded config");
+        Ok(())
     }
 
     fn tun_up(&self) -> Result<()> {
@@ -351,11 +381,28 @@ impl Inner {
         )
     }
 
+    /// A peer by `[[peer]]` name, node id, or the name in a certificate this node has
+    /// seen or issued.
     fn resolve(&self, peer: &str) -> Result<EndpointId> {
-        self.config
+        let resolved = self
+            .config
             .read()
             .expect("config lock poisoned")
-            .resolve_peer(peer)
+            .resolve_peer(peer);
+        resolved.or_else(|err| {
+            self.policy
+                .cache
+                .find_name(peer, cert::now())
+                .or_else(|| {
+                    self.issuer
+                        .get()?
+                        .peers()
+                        .into_iter()
+                        .find(|p| p.name == peer)
+                        .map(|p| p.node)
+                })
+                .ok_or(err)
+        })
     }
 
     async fn open_stream(
@@ -419,6 +466,13 @@ impl Inner {
         Ok(conn)
     }
 
+    /// The member name in `peer`'s certificate, if this node holds a valid one.
+    fn cert_name(&self, peer: &EndpointId) -> Option<String> {
+        self.policy
+            .cache
+            .with_member(peer, cert::now(), |member| member.name.clone())
+    }
+
     /// Open connections to peers, dialed or accepted. Prunes closed ones.
     fn live_connections(&self) -> Vec<Connection> {
         let mut conns = self.conns.lock().expect("conns lock poisoned");
@@ -468,7 +522,11 @@ impl Inner {
             .filter(|node| !config.peers.iter().any(|p| p.node == *node))
             .collect();
         let peers = named
-            .chain(unnamed.into_iter().map(|node| peer_status(None, node)))
+            .chain(
+                unnamed
+                    .into_iter()
+                    .map(|node| peer_status(self.cert_name(&node), node)),
+            )
             .collect();
 
         Status {
@@ -481,7 +539,9 @@ impl Inner {
                     .peers
                     .iter()
                     .find(|p| p.node == node)
-                    .map_or_else(|| node.fmt_short().to_string(), |p| p.name.clone())
+                    .map(|p| p.name.clone())
+                    .or_else(|| self.cert_name(&node))
+                    .unwrap_or_else(|| node.fmt_short().to_string())
             }),
         }
     }

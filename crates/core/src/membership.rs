@@ -100,6 +100,12 @@ impl Membership {
             .clear();
     }
 
+    /// This node's network and chain, if it has both.
+    pub fn own(&self) -> Option<(NetworkId, Chain)> {
+        let state = self.0.state.read().expect("membership lock poisoned");
+        state.as_ref().map(|s| (s.network, s.own.clone()))
+    }
+
     /// Swaps chains with `peer` unless that failed recently. Failures are logged; the
     /// caller asks its policy afterwards either way.
     pub async fn learn_peer(&self, peer: EndpointId) {

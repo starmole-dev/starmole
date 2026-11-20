@@ -51,6 +51,13 @@ enum Command {
         #[command(subcommand)]
         command: PeerCommand,
     },
+    /// Create an invite for a new node (on the node holding the network key)
+    Invite(certs::InviteArgs),
+    /// Join a network with an invite from `x invite`
+    Join {
+        /// The invite, or - for stdin
+        token: String,
+    },
     /// This node's certificate
     Cert {
         #[command(subcommand)]
@@ -189,6 +196,8 @@ async fn main() -> Result<()> {
             command: NetCommand::Sign(args),
         } => certs::sign(&dir, args),
         Command::Cert { command } => certs::run(&dir, command),
+        Command::Invite(args) => certs::invite(&socket, args).await,
+        Command::Join { token } => certs::join(&socket, &token).await,
         Command::Peer {
             command: PeerCommand::Add { name, node, caps },
         } => peer_add(&dir, &socket, &name, node, &caps).await,

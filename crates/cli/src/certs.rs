@@ -1,21 +1,22 @@
-//! `x net sign`, `x cert install` and `x cert show`.
+//! `x net sign`, `x invite`, `x join`, `x cert install` and `x cert show`.
 
 use std::io::Read;
 use std::net::Ipv4Addr;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use ipnet::IpNet;
 use tailormesh_core::cert::{self, Cert, CertBody, Chain, Claims, Member, Revocations};
 use tailormesh_core::config::ConfigDir;
+use tailormesh_core::enroll::InviteSpec;
 use tailormesh_core::network::NetworkId;
 use tailormesh_core::{EndpointId, keyfile};
+use tailormesh_daemon::ipc::{self, Request, Response};
 
-/// Claims for a member certificate, signed with the network key.
+/// What a member certificate says about a node.
 #[derive(Args)]
-pub struct SignArgs {
-    /// Node id to certify
-    node: EndpointId,
+pub struct ClaimArgs {
     /// The node's name in the network
     #[arg(long)]
     name: String,
@@ -34,9 +35,47 @@ pub struct SignArgs {
     /// A subnet the node may advertise (repeatable)
     #[arg(long = "route")]
     routes: Vec<IpNet>,
+}
+
+impl ClaimArgs {
+    fn into_member(self) -> Member {
+        Member {
+            name: self.name,
+            tags: self.tags,
+            user: self.user,
+            groups: self.groups,
+            ipv4: self.ipv4,
+            routes: self.routes,
+        }
+    }
+}
+
+/// A member certificate for a node, signed with the network key.
+#[derive(Args)]
+pub struct SignArgs {
+    /// Node id to certify
+    node: EndpointId,
+    #[command(flatten)]
+    claims: ClaimArgs,
     /// Lifetime: 30d, 12h, 15m or seconds
     #[arg(long, default_value = "30d", value_parser = parse_duration)]
     ttl: u64,
+}
+
+/// An invite for a new node, redeemed with `x join`.
+#[derive(Args)]
+pub struct InviteArgs {
+    #[command(flatten)]
+    claims: ClaimArgs,
+    /// Certificate lifetime, renewed at two thirds: 30d, 12h, 15m or seconds
+    #[arg(long, default_value = "30d", value_parser = parse_duration)]
+    ttl: u64,
+    /// How long the invite can be redeemed
+    #[arg(long, default_value = "1h", value_parser = parse_duration)]
+    expires: u64,
+    /// Give the name to the new node, taking it from the node that has it
+    #[arg(long)]
+    replace: bool,
 }
 
 #[derive(Subcommand)]
@@ -63,21 +102,13 @@ pub fn sign(dir: &ConfigDir, args: SignArgs) -> Result<()> {
     }
     let key = keyfile::read(&path)?;
     let network = NetworkId::new(key.public());
-    let member = Member {
-        name: args.name,
-        tags: args.tags,
-        user: args.user,
-        groups: args.groups,
-        ipv4: args.ipv4,
-        routes: args.routes,
-    };
     let body = CertBody::new(
         network,
         key.public(),
         args.node,
         cert::now(),
         args.ttl,
-        Claims::Member(member),
+        Claims::Member(args.claims.into_member()),
     );
     let chain = Chain {
         member: Cert::sign(body, &key)?,
@@ -87,6 +118,43 @@ pub fn sign(dir: &ConfigDir, args: SignArgs) -> Result<()> {
     eprintln!("install on the node with: x cert install <text>");
     println!("{}", chain.to_text());
     Ok(())
+}
+
+/// Asks the daemon, which must hold the network key, for an invite.
+pub async fn invite(socket: &Path, args: InviteArgs) -> Result<()> {
+    let spec = InviteSpec {
+        member: args.claims.into_member(),
+        cert_ttl: args.ttl,
+        token_ttl: args.expires,
+        replace: args.replace,
+    };
+    let name = spec.member.name.clone();
+    match ipc::request(socket, &Request::Invite(spec)).await? {
+        Response::Invite(token) => {
+            eprintln!(
+                "invite for {name}, valid {}; on the new node run:",
+                human(args.expires)
+            );
+            eprint!("  x join ");
+            println!("{token}");
+            Ok(())
+        }
+        other => bail!("unexpected response: {other:?}"),
+    }
+}
+
+/// Redeems an invite through the daemon.
+pub async fn join(socket: &Path, token: &str) -> Result<()> {
+    let token = read_arg(token)?;
+    let request = Request::Join { token };
+    match ipc::request(socket, &request).await? {
+        Response::Joined { network, name } => {
+            println!("joined network {network} as {name}");
+            eprintln!("let peers in with [[allow]] rules in config.toml, then `x reload`");
+            Ok(())
+        }
+        other => bail!("unexpected response: {other:?}"),
+    }
 }
 
 pub fn run(dir: &ConfigDir, command: CertCommand) -> Result<()> {
@@ -107,13 +175,11 @@ fn install(dir: &ConfigDir, text: &str) -> Result<()> {
     chain
         .verify(&network, &me, cert::now(), &Revocations::new(network))
         .context("the certificate doesn't verify for this node and network")?;
-    let path = dir.cert_file();
-    std::fs::write(&path, format!("{}\n", chain.to_text()))
-        .with_context(|| format!("writing {}", path.display()))?;
+    dir.save_cert(&chain)?;
     print!("{}", describe(&chain));
     eprintln!(
         "installed {}; run `x reload` if the daemon is running",
-        path.display()
+        dir.cert_file().display()
     );
     Ok(())
 }

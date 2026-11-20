@@ -11,6 +11,7 @@ use ipnet::IpNet;
 use iroh::RelayUrl;
 use serde::{Deserialize, Deserializer};
 
+use crate::cert::Chain;
 use crate::congestion::Congestion;
 use crate::forward::{ExposeRule, LocalForward, SocksListen};
 use crate::{EndpointId, network::NetworkId};
@@ -56,6 +57,32 @@ impl ConfigDir {
 
     pub fn network_key(&self) -> PathBuf {
         self.0.join("network.key")
+    }
+
+    /// Invites and issued names, when this node issues certificates.
+    pub fn issuer_state(&self) -> PathBuf {
+        self.0.join("issuer")
+    }
+
+    /// Writes `chain` as this node's certificate.
+    pub fn save_cert(&self, chain: &Chain) -> Result<()> {
+        let path = self.cert_file();
+        std::fs::write(&path, format!("{}\n", chain.to_text()))
+            .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Sets `[network] id` and `issuer` in `config.toml`, keeping the rest of the file
+    /// as it is. Fails if the file names another network.
+    pub fn join_network(&self, network: NetworkId, issuer: EndpointId) -> Result<()> {
+        let path = self.config_file();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let text = set_network(&text, network, issuer)?;
+        std::fs::create_dir_all(&self.0)?;
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
     }
 
     /// Loads `config.toml`, or the defaults if it doesn't exist.
@@ -175,6 +202,8 @@ pub struct NetworkConfig {
     pub address_lookup: bool,
     /// UDP port to listen on, for peers that dial this node by address. Random if unset.
     pub port: Option<u16>,
+    /// The node that renews this node's certificate. `x join` sets it.
+    pub issuer: Option<EndpointId>,
 }
 
 impl Default for NetworkConfig {
@@ -184,6 +213,7 @@ impl Default for NetworkConfig {
             relays: default_relays(),
             address_lookup: true,
             port: None,
+            issuer: None,
         }
     }
 }
@@ -346,6 +376,27 @@ impl<'de> Deserialize<'de> for Selector {
             .parse()
             .map_err(serde::de::Error::custom)
     }
+}
+
+/// `config` with `[network] id` and `issuer` set, other content untouched. Fails if it
+/// names another network.
+fn set_network(config: &str, network: NetworkId, issuer: EndpointId) -> Result<String> {
+    let mut doc: toml_edit::DocumentMut = config.parse().context("parsing config.toml")?;
+    let table = doc
+        .entry("network")
+        .or_insert_with(toml_edit::table)
+        .as_table_mut()
+        .context("[network] in config.toml isn't a table")?;
+    if let Some(current) = table.get("id").and_then(|id| id.as_str())
+        && current != network.to_string()
+    {
+        bail!("config.toml is for network {current}; remove [network] id to join another");
+    }
+    table["id"] = toml_edit::value(network.to_string());
+    table["issuer"] = toml_edit::value(issuer.to_string());
+    let text = doc.to_string();
+    Config::parse(&text)?;
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -657,5 +708,36 @@ mod tests {
         std::fs::write(cd.config_file(), "[nope]").unwrap();
         let err = format!("{:#}", cd.load_config().unwrap_err());
         assert!(err.contains("config.toml"), "{err}");
+    }
+
+    #[test]
+    fn set_network_keeps_the_rest_of_the_file() {
+        let (net, issuer) = (NetworkId::new(node()), node());
+        let before = "# my laptop\n[network]\nport = 4242 # fixed\n\n[[peer]]\nname = \"a\"\nnode = \"NODE\"\n"
+            .replace("NODE", &node().to_string());
+        let after = set_network(&before, net, issuer).unwrap();
+        assert!(after.contains("# my laptop"), "{after}");
+        assert!(after.contains("port = 4242 # fixed"), "{after}");
+        let c = Config::parse(&after).unwrap();
+        assert_eq!(c.network.id, Some(net));
+        assert_eq!(c.network.issuer, Some(issuer));
+        assert_eq!(c.peers.len(), 1);
+    }
+
+    #[test]
+    fn set_network_on_an_empty_file() {
+        let (net, issuer) = (NetworkId::new(node()), node());
+        let c = Config::parse(&set_network("", net, issuer).unwrap()).unwrap();
+        assert_eq!(c.network.id, Some(net));
+    }
+
+    #[test]
+    fn set_network_refuses_another_network() {
+        let (net, other) = (NetworkId::new(node()), NetworkId::new(node()));
+        let config = format!("[network]\nid = \"{other}\"\n");
+        assert!(set_network(&config, net, node()).is_err());
+        // The same network again is fine, for rejoining.
+        let config = format!("[network]\nid = \"{net}\"\n");
+        assert!(set_network(&config, net, node()).is_ok());
     }
 }

@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
+use tailormesh_core::enroll::InviteSpec;
 use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::network::NetworkId;
 use tailormesh_proto_tun::engine::LinkPath;
@@ -33,6 +34,12 @@ pub enum Request {
     /// Bring the tun device up, or restart it.
     TunUp,
     TunDown,
+    /// Create an invite, as the network's issuer.
+    Invite(InviteSpec),
+    /// Redeem an invite and start using its network.
+    Join {
+        token: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +49,8 @@ pub enum Response {
     Status(Box<Status>),
     Reloaded,
     Done,
+    Invite(String),
+    Joined { network: NetworkId, name: String },
     Error(String),
 }
 
@@ -56,7 +65,7 @@ pub struct Status {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerStatus {
-    /// `None` for peers we're connected to that aren't in the config.
+    /// From `[[peer]]` or the peer's certificate. `None` for connected peers with neither.
     pub name: Option<String>,
     pub node: EndpointId,
     /// Selected path of an open connection, if any.
