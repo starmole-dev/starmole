@@ -6,7 +6,7 @@
 //! private key never leaves it: the issuer certifies the key the node connected with.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 
@@ -17,8 +17,8 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
 use crate::cert::{
-    self, Cert, CertBody, Chain, Claims, MAX_SKEW, Member, RevocationBody, RevocationList,
-    Revocations, Revoked,
+    self, Cert, CertBody, Chain, Claims, IssuerLimits, MAX_SKEW, Member, RevocationBody,
+    RevocationList, Revocations, Revoked,
 };
 use crate::framing::{read_frame, write_frame};
 use crate::membership::Membership;
@@ -30,6 +30,9 @@ pub const ALPN: &[u8] = b"x/enroll/1";
 const TOKEN_PREFIX: &str = "x1:";
 /// Limit for a whole request, dial included.
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a revocation of a node with no record here lasts: longer than any cert
+/// for it should.
+const UNRECORDED_REVOCATION: u64 = 366 * 24 * 60 * 60;
 
 /// The token `x invite` prints and `x join` takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,11 +168,24 @@ async fn call(
     Ok(chain)
 }
 
-/// Signs certificates with the network key, for invites and renewals. Its state (open
-/// invites and the name each node holds) is kept in a file.
+fn load_state(path: &Path) -> Result<State> {
+    match std::fs::read(path) {
+        Ok(bytes) => postcard::from_bytes(&bytes).map_err(anyhow::Error::from),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+        Err(e) => Err(e.into()),
+    }
+    .with_context(|| format!("reading {}", path.display()))
+}
+
+/// Signs certificates for invites and renewals, with the network key or as an issuer the
+/// network key delegated to. Its state (open invites, the name each node holds and the
+/// revocation list) is kept in a file.
 #[derive(Debug)]
 pub struct Issuer {
+    /// Signs certificates: the network key, or this node's key when delegated.
     key: SecretKey,
+    /// The network key's cert for `key`, when delegated.
+    issuer_cert: Option<Cert>,
     network: NetworkId,
     path: PathBuf,
     state: Mutex<State>,
@@ -244,17 +260,28 @@ impl State {
 impl Issuer {
     /// The issuer for the network `key` names, with its state in the file at `path`.
     pub fn open(key: SecretKey, path: PathBuf) -> Result<Self> {
-        let state = match std::fs::read(&path) {
-            Ok(bytes) => postcard::from_bytes(&bytes).map_err(anyhow::Error::from),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
-            Err(e) => Err(e.into()),
-        }
-        .with_context(|| format!("reading {}", path.display()))?;
         Ok(Self {
             network: NetworkId::new(key.public()),
             key,
+            issuer_cert: None,
+            state: Mutex::new(load_state(&path)?),
             path,
-            state: Mutex::new(state),
+        })
+    }
+
+    /// An issuer that signs with this node's `key`, within the limits of `cert`, which
+    /// the network key issued for it. It can't revoke: revocation lists need the
+    /// network key.
+    pub fn delegated(key: SecretKey, cert: Cert, path: PathBuf, now: u64) -> Result<Self> {
+        let network = cert.body.network;
+        cert.verify_issuer(&network, &key.public(), now)
+            .context("the issuer certificate isn't valid for this node")?;
+        Ok(Self {
+            network,
+            key,
+            issuer_cert: Some(cert),
+            state: Mutex::new(load_state(&path)?),
+            path,
         })
     }
 
@@ -267,6 +294,15 @@ impl Issuer {
         let name = &spec.member.name;
         if name.is_empty() {
             bail!("an invite needs a name");
+        }
+        if self.issuer_cert.is_some() {
+            // Fails like the real thing would, before anyone is handed a token.
+            self.sign(
+                SecretKey::generate().public(),
+                &spec.member,
+                spec.cert_ttl,
+                now,
+            )?;
         }
         let mut state = self.lock();
         state.prune(now);
@@ -318,9 +354,17 @@ impl Issuer {
         }
         if let Some(holder) = state.issued.get(name).filter(|holder| holder.node != node) {
             let (old, until) = (holder.node, holder.not_after);
-            self.revise(&mut state, now, |entries| {
-                entries.push((Revoked::Key(old), until));
-            })?;
+            if self.issuer_cert.is_some() {
+                tracing::warn!(
+                    "{name} moved to {}; the old node's certificate stays valid until it \
+                     expires unless revoked with the network key",
+                    node.fmt_short()
+                );
+            } else {
+                self.revise(&mut state, now, |entries| {
+                    entries.push((Revoked::Key(old), until));
+                })?;
+            }
         }
         self.revise(&mut state, now, |entries| {
             entries.retain(|(revoked, _)| *revoked != Revoked::Key(node));
@@ -357,19 +401,34 @@ impl Issuer {
     /// Takes `name_or_node` off the record and revokes its key, so its certificates stop
     /// working everywhere once the new list spreads. Returns the node.
     pub fn revoke(&self, name_or_node: &str, now: u64) -> Result<EndpointId> {
+        if self.issuer_cert.is_some() {
+            bail!("revoking needs the network key: run `x revoke` on the node that holds it");
+        }
         let mut state = self.lock();
         let name = state
             .issued
             .iter()
             .find(|(name, issued)| *name == name_or_node || issued.node.to_string() == name_or_node)
-            .map(|(name, _)| name.clone())
-            .with_context(|| format!("{name_or_node:?} isn't a node this issuer certified"))?;
-        let issued = state.issued.remove(&name).expect("found above");
+            .map(|(name, _)| name.clone());
+        // A node another issuer certified isn't on record here; revoke its key for as
+        // long as any cert for it could last.
+        let (node, until) = match name {
+            Some(name) => {
+                let issued = state.issued.remove(&name).expect("found above");
+                (issued.node, issued.not_after)
+            }
+            None => {
+                let node: EndpointId = name_or_node.parse().map_err(|_| {
+                    anyhow!("{name_or_node:?} is neither a name on record nor a node id")
+                })?;
+                (node, now.saturating_add(UNRECORDED_REVOCATION))
+            }
+        };
         self.revise(&mut state, now, |entries| {
-            entries.push((Revoked::Key(issued.node), issued.not_after));
+            entries.push((Revoked::Key(node), until));
         })?;
         self.save(&state)?;
-        Ok(issued.node)
+        Ok(node)
     }
 
     /// The newest revocation list this issuer signed.
@@ -378,13 +437,17 @@ impl Issuer {
     }
 
     /// Signs a new revocation list with the entries `edit` leaves, if they changed.
-    /// Entries for certs that have expired anyway are dropped.
+    /// Entries for certs that have expired anyway are dropped. A delegated issuer leaves
+    /// the list alone: only the network key signs one.
     fn revise(
         &self,
         state: &mut State,
         now: u64,
         edit: impl FnOnce(&mut Vec<(Revoked, u64)>),
     ) -> Result<()> {
+        if self.issuer_cert.is_some() {
+            return Ok(());
+        }
         let (serial, old) = state.revocations.as_ref().map_or((0, Vec::new()), |list| {
             (list.body.serial, list.body.entries.clone())
         });
@@ -403,7 +466,17 @@ impl Issuer {
         Ok(())
     }
 
+    fn limits(&self) -> Option<&IssuerLimits> {
+        match &self.issuer_cert.as_ref()?.body.claims {
+            Claims::Issuer(limits) => Some(limits),
+            Claims::Member(_) => None,
+        }
+    }
+
+    /// Signs a member cert for `node`. A delegated issuer caps the lifetime at its limit
+    /// and refuses claims beyond its other limits.
     fn sign(&self, node: EndpointId, member: &Member, ttl: u64, now: u64) -> Result<Chain> {
+        let ttl = self.limits().map_or(ttl, |limits| ttl.min(limits.max_ttl));
         let body = CertBody::new(
             self.network,
             self.key.public(),
@@ -412,10 +485,16 @@ impl Issuer {
             ttl,
             Claims::Member(member.clone()),
         );
-        Ok(Chain {
+        let chain = Chain {
             member: Cert::sign(body, &self.key)?,
-            issuer: None,
-        })
+            issuer: self.issuer_cert.clone(),
+        };
+        if self.issuer_cert.is_some() {
+            chain
+                .verify(&self.network, &node, now, &Revocations::new(self.network))
+                .context("not within this issuer's limits")?;
+        }
+        Ok(chain)
     }
 
     fn save(&self, state: &State) -> Result<()> {
@@ -551,6 +630,26 @@ mod tests {
 
     fn issuer(dir: &TempDir) -> Issuer {
         Issuer::open(SecretKey::generate(), dir.path().join("issuer")).unwrap()
+    }
+
+    /// An issuer the network key delegated to, allowed `server*` tags for up to a week.
+    fn delegated(dir: &TempDir) -> Issuer {
+        let (root, node) = (SecretKey::generate(), SecretKey::generate());
+        let limits = IssuerLimits {
+            max_ttl: 7 * DAY,
+            tags: vec!["server*".into()],
+            ..IssuerLimits::default()
+        };
+        let body = CertBody::new(
+            NetworkId::new(root.public()),
+            root.public(),
+            node.public(),
+            0,
+            365 * DAY,
+            Claims::Issuer(limits),
+        );
+        let cert = Cert::sign(body, &root).unwrap();
+        Issuer::delegated(node, cert, dir.path().join("issuer"), 0).unwrap()
     }
 
     fn node() -> EndpointId {
@@ -781,6 +880,83 @@ mod tests {
         let renewed = issuer.renew(n, &chain, 5 * DAY).unwrap();
         assert_eq!(renewed.member.body.not_after, 12 * DAY);
         assert_eq!(issuer.peers(), [peer("home", n)]);
+    }
+
+    #[test]
+    fn delegated_issuer_signs_within_its_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = delegated(&dir);
+        let n = node();
+        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
+        let chain = issuer.redeem(n, &invite.secret, 0).unwrap();
+        assert!(chain.issuer.is_some());
+        assert_eq!(lifetime(&chain), 7 * DAY, "capped at the issuer's limit");
+        let network = issuer.network();
+        chain
+            .verify(&network, &n, DAY, &Revocations::new(network))
+            .unwrap();
+        let renewed = issuer.renew(n, &chain, 5 * DAY).unwrap();
+        assert!(renewed.issuer.is_some());
+    }
+
+    #[test]
+    fn delegated_issuer_refuses_claims_beyond_its_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = delegated(&dir);
+        let mut admin = spec("a");
+        admin.member.tags = vec!["admin".into()];
+        let err = issuer.invite(admin, addr(), 0).unwrap_err();
+        assert!(format!("{err:#}").contains("tag admin"), "{err:#}");
+    }
+
+    #[test]
+    fn delegated_issuer_moves_names_but_cannot_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = delegated(&dir);
+        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
+        let old = node();
+        issuer.redeem(old, &invite.secret, 0).unwrap();
+        let err = issuer.revoke("a", 0).unwrap_err();
+        assert!(err.to_string().contains("network key"), "{err}");
+
+        let mut replace = spec("a");
+        replace.replace = true;
+        let invite = issuer.invite(replace, addr(), 0).unwrap();
+        let new = node();
+        issuer.redeem(new, &invite.secret, 0).unwrap();
+        assert_eq!(issuer.peers(), [peer("a", new)]);
+        assert!(issuer.revocations().is_none());
+    }
+
+    #[test]
+    fn delegation_must_be_for_this_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SecretKey::generate();
+        let body = CertBody::new(
+            NetworkId::new(root.public()),
+            root.public(),
+            node(),
+            0,
+            DAY,
+            Claims::Issuer(IssuerLimits::default()),
+        );
+        let cert = Cert::sign(body, &root).unwrap();
+        let path = dir.path().join("issuer");
+        assert!(Issuer::delegated(SecretKey::generate(), cert, path, 0).is_err());
+    }
+
+    #[test]
+    fn root_revokes_a_node_it_has_no_record_of() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let stranger = node();
+        assert_eq!(issuer.revoke(&stranger.to_string(), DAY).unwrap(), stranger);
+        let entries = issuer.revocations().unwrap().body.entries;
+        assert_eq!(
+            entries,
+            [(Revoked::Key(stranger), DAY + UNRECORDED_REVOCATION)]
+        );
+        assert!(issuer.revoke("nobody", DAY).is_err());
     }
 
     #[test]

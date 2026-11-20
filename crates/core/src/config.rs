@@ -65,6 +65,11 @@ impl ConfigDir {
         self.0.join("peers")
     }
 
+    /// The network key's cert making this node an issuer, from `x cert install`.
+    pub fn issuer_cert(&self) -> PathBuf {
+        self.0.join("issuer.cert")
+    }
+
     /// Invites and issued names, when this node issues certificates.
     pub fn issuer_state(&self) -> PathBuf {
         self.0.join("issuer")

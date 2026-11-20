@@ -217,3 +217,69 @@ fn signing_without_a_node_certifies_this_one() {
     let installed = ok(dir.path(), &["cert", "install", cert.trim()]);
     assert!(installed.contains("name      home"), "{installed}");
 }
+
+#[tokio::test]
+async fn delegated_issuer_invites_within_its_limits() {
+    let (admin, office, node) = (
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+    );
+    let net = ok(admin.path(), &["net", "init"]).trim().to_string();
+    let office_id = ok(office.path(), &["init"]).trim().to_string();
+    ok(node.path(), &["init"]);
+    std::fs::write(
+        office.path().join("config.toml"),
+        format!("[network]\nid = \"{net}\"\n"),
+    )
+    .unwrap();
+
+    let cert = ok(
+        admin.path(),
+        &[
+            "net",
+            "sign-issuer",
+            &office_id,
+            "--tags",
+            "server-*",
+            "--max-ttl",
+            "7d",
+        ],
+    );
+    assert!(cert.starts_with("xissuer1:"), "{cert}");
+    let installed = ok(office.path(), &["cert", "install", cert.trim()]);
+    assert!(installed.contains("tags      server-*"), "{installed}");
+    assert!(office.path().join("issuer.cert").exists());
+
+    let _office_daemon = daemon(office.path()).await;
+    let _node_daemon = daemon(node.path()).await;
+    let out = x_daemon(office.path(), &["invite", "--name", "w", "--tags", "admin"]).await;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("tag admin"));
+
+    let out = x_daemon(
+        office.path(),
+        &["invite", "--name", "w", "--tags", "server-1"],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let token = String::from_utf8(out.stdout).unwrap();
+    let out = x_daemon(node.path(), &["join", token.trim()]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let shown = ok(node.path(), &["cert", "show"]);
+    assert!(shown.contains("signed by issuer"), "{shown}");
+    assert!(shown.contains("valid     for this node"), "{shown}");
+    // Capped at the issuer's week; a second may have passed.
+    assert!(
+        shown.contains("expires   in 7d 0h") || shown.contains("expires   in 6d 23h"),
+        "{shown}"
+    );
+}

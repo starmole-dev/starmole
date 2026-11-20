@@ -51,7 +51,7 @@ enum Command {
         #[command(subcommand)]
         command: PeerCommand,
     },
-    /// Create an invite for a new node (on the node holding the network key)
+    /// Create an invite for a new node (on an issuer: holds network.key or issuer.cert)
     Invite(certs::InviteArgs),
     /// Revoke a node's certificates, by name or node id (on the node holding the network
     /// key)
@@ -139,6 +139,8 @@ enum NetCommand {
     Init,
     /// Sign a member certificate for a node with the network key
     Sign(certs::SignArgs),
+    /// Sign an issuer certificate, letting a node invite members within limits
+    SignIssuer(certs::SignIssuerArgs),
 }
 
 #[derive(Subcommand)]
@@ -198,6 +200,9 @@ async fn main() -> Result<()> {
         Command::Net {
             command: NetCommand::Sign(args),
         } => certs::sign(&dir, args),
+        Command::Net {
+            command: NetCommand::SignIssuer(args),
+        } => certs::sign_issuer(&dir, args),
         Command::Cert { command } => certs::run(&dir, command),
         Command::Invite(args) => certs::invite(&socket, args).await,
         Command::Join { token } => certs::join(&socket, &token).await,

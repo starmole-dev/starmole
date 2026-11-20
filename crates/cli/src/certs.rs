@@ -1,4 +1,4 @@
-//! `x net sign`, `x invite`, `x join`, `x revoke`, `x cert install` and `x cert show`.
+//! `x net sign`, `x net sign-issuer`, `x invite`, `x join`, `x revoke`, `x cert install` and `x cert show`.
 
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -7,11 +7,13 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use ipnet::IpNet;
-use tailormesh_core::cert::{self, Cert, CertBody, Chain, Claims, Member, Revocations};
+use tailormesh_core::cert::{
+    self, Cert, CertBody, Chain, Claims, IssuerLimits, Member, Revocations,
+};
 use tailormesh_core::config::ConfigDir;
 use tailormesh_core::enroll::InviteSpec;
 use tailormesh_core::network::NetworkId;
-use tailormesh_core::{EndpointId, keyfile};
+use tailormesh_core::{EndpointId, SecretKey, keyfile};
 use tailormesh_daemon::ipc::{self, Request, Response};
 
 /// What a member certificate says about a node.
@@ -62,6 +64,31 @@ pub struct SignArgs {
     ttl: u64,
 }
 
+/// An issuer certificate: lets a node invite and renew members within limits.
+#[derive(Args)]
+pub struct SignIssuerArgs {
+    /// Node id of the issuer
+    node: EndpointId,
+    /// Tags it may grant; a trailing * matches by prefix, e.g. server-*
+    #[arg(long, value_delimiter = ',')]
+    tags: Vec<String>,
+    /// Groups it may grant
+    #[arg(long, value_delimiter = ',')]
+    groups: Vec<String>,
+    /// Whether it may name users
+    #[arg(long)]
+    users: bool,
+    /// Networks member IPv4 addresses and routes must fall within (repeatable)
+    #[arg(long = "net")]
+    nets: Vec<IpNet>,
+    /// Longest member certificate it may sign
+    #[arg(long, default_value = "30d", value_parser = parse_duration)]
+    max_ttl: u64,
+    /// Lifetime of the issuer certificate itself
+    #[arg(long, default_value = "365d", value_parser = parse_duration)]
+    ttl: u64,
+}
+
 /// An invite for a new node, redeemed with `x join`.
 #[derive(Args)]
 pub struct InviteArgs {
@@ -92,7 +119,8 @@ pub enum CertCommand {
     },
 }
 
-pub fn sign(dir: &ConfigDir, args: SignArgs) -> Result<()> {
+/// The network key, which only the machine that ran `x net init` has.
+fn network_key(dir: &ConfigDir) -> Result<SecretKey> {
     let path = dir.network_key();
     if !path.exists() {
         bail!(
@@ -100,7 +128,11 @@ pub fn sign(dir: &ConfigDir, args: SignArgs) -> Result<()> {
             path.display()
         );
     }
-    let key = keyfile::read(&path)?;
+    keyfile::read(&path)
+}
+
+pub fn sign(dir: &ConfigDir, args: SignArgs) -> Result<()> {
+    let key = network_key(dir)?;
     let network = NetworkId::new(key.public());
     let node = match args.node {
         Some(node) => node,
@@ -174,6 +206,31 @@ pub async fn join(socket: &Path, token: &str) -> Result<()> {
     }
 }
 
+/// Signs an issuer cert: `node` may then invite and renew members within the limits.
+pub fn sign_issuer(dir: &ConfigDir, args: SignIssuerArgs) -> Result<()> {
+    let key = network_key(dir)?;
+    let limits = IssuerLimits {
+        max_ttl: args.max_ttl,
+        tags: args.tags,
+        groups: args.groups,
+        users: args.users,
+        nets: args.nets,
+    };
+    let body = CertBody::new(
+        NetworkId::new(key.public()),
+        key.public(),
+        args.node,
+        cert::now(),
+        args.ttl,
+        Claims::Issuer(limits),
+    );
+    let cert = Cert::sign(body, &key)?;
+    eprint!("{}", describe_issuer(&cert));
+    eprintln!("install on the issuer with: x cert install <text>");
+    println!("{}", cert.to_issuer_text());
+    Ok(())
+}
+
 pub fn run(dir: &ConfigDir, command: CertCommand) -> Result<()> {
     match command {
         CertCommand::Install { cert } => install(dir, &cert),
@@ -182,13 +239,28 @@ pub fn run(dir: &ConfigDir, command: CertCommand) -> Result<()> {
 }
 
 fn install(dir: &ConfigDir, text: &str) -> Result<()> {
-    let chain = Chain::from_text(&read_arg(text)?)?;
+    let text = read_arg(text)?;
     let me = super::load_identity(dir)?.public();
     let network = dir
         .load_config()?
         .network
         .id
         .context("set [network] id in config.toml before installing a certificate")?;
+    if text.trim_start().starts_with(cert::ISSUER_TEXT_PREFIX) {
+        let cert = Cert::from_issuer_text(&text)?;
+        cert.verify_issuer(&network, &me, cert::now())
+            .context("the issuer certificate doesn't verify for this node and network")?;
+        let path = dir.issuer_cert();
+        std::fs::write(&path, format!("{}\n", cert.to_issuer_text()))
+            .with_context(|| format!("writing {}", path.display()))?;
+        print!("{}", describe_issuer(&cert));
+        eprintln!(
+            "installed {}; run `x reload` if the daemon is running",
+            path.display()
+        );
+        return Ok(());
+    }
+    let chain = Chain::from_text(&text)?;
     chain
         .verify(&network, &me, cert::now(), &Revocations::new(network))
         .context("the certificate doesn't verify for this node and network")?;
@@ -211,6 +283,10 @@ fn show(dir: &ConfigDir, text: Option<&str>) -> Result<()> {
             })?
         }
     };
+    if text.trim_start().starts_with(cert::ISSUER_TEXT_PREFIX) {
+        print!("{}", describe_issuer(&Cert::from_issuer_text(&text)?));
+        return Ok(());
+    }
     let chain = Chain::from_text(&text)?;
     print!("{}", describe(&chain));
     let me = super::load_identity(dir).ok().map(|k| k.public());
@@ -265,14 +341,44 @@ fn describe(chain: &Chain) -> String {
         Some(issuer) => format!("issuer {} ({})", body.issuer.fmt_short(), issuer.id()),
     };
     line("signed by", signer);
-    let now = cert::now();
-    let expiry = if now >= body.not_after {
-        format!("expired {} ago", human(now - body.not_after))
-    } else {
-        format!("in {}", human(body.not_after - now))
-    };
-    line("expires", expiry);
+    line("expires", expiry(body.not_after));
     out
+}
+
+fn describe_issuer(cert: &Cert) -> String {
+    let body = &cert.body;
+    let mut out = String::new();
+    let mut line = |label: &str, value: String| out.push_str(&format!("{label:<9} {value}\n"));
+    line("issuer", cert.id().to_string());
+    line("network", body.network.to_string());
+    line("node", body.subject.to_string());
+    if let Claims::Issuer(limits) = &body.claims {
+        let none = |v: &[String]| {
+            if v.is_empty() {
+                "(none)".into()
+            } else {
+                v.join(", ")
+            }
+        };
+        line("tags", none(&limits.tags));
+        line("groups", none(&limits.groups));
+        line("users", if limits.users { "yes" } else { "no" }.into());
+        let nets: Vec<String> = limits.nets.iter().map(ToString::to_string).collect();
+        line("nets", none(&nets));
+        line("max ttl", human(limits.max_ttl));
+    }
+    line("expires", expiry(body.not_after));
+    out
+}
+
+/// `in 29d 23h`, or `expired 2h 5m ago`.
+fn expiry(not_after: u64) -> String {
+    let now = cert::now();
+    if now >= not_after {
+        format!("expired {} ago", human(now - not_after))
+    } else {
+        format!("in {}", human(not_after - now))
+    }
 }
 
 /// A duration like `29d 23h`, `5h 12m` or `40s`.

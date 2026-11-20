@@ -20,6 +20,8 @@ const CERT_ID_DOMAIN: &[u8] = b"x/cert-id/v1";
 const REVOCATION_DOMAIN: &[u8] = b"x/revocations/v1";
 const VERSION: u8 = 1;
 const TEXT_PREFIX: &str = "xcert1:";
+/// Starts the text form of an issuer cert, telling it apart from a chain's.
+pub const ISSUER_TEXT_PREFIX: &str = "xissuer1:";
 
 /// Clock difference tolerated between nodes, in seconds.
 pub const MAX_SKEW: u64 = 5 * 60;
@@ -156,6 +158,18 @@ pub enum CertError {
     Malformed(String),
 }
 
+fn to_text(prefix: &str, bytes: &[u8]) -> String {
+    format!("{prefix}{}", hex::encode(bytes))
+}
+
+fn from_text(prefix: &str, text: &str) -> Result<Vec<u8>, CertError> {
+    let text = text
+        .trim()
+        .strip_prefix(prefix)
+        .ok_or_else(|| CertError::Malformed(format!("missing {prefix} prefix")))?;
+    hex::decode(text).ok_or_else(|| CertError::Malformed("not hex".into()))
+}
+
 fn signed_message(domain: &[u8], body: &impl Serialize) -> Vec<u8> {
     let mut message = domain.to_vec();
     message.extend(postcard::to_stdvec(body).expect("bodies always serialize"));
@@ -170,6 +184,40 @@ impl Cert {
         }
         let signature = key.sign(&signed_message(CERT_DOMAIN, &body));
         Ok(Self { body, signature })
+    }
+
+    /// An issuer cert as one line of text, for files and pasting.
+    pub fn to_issuer_text(&self) -> String {
+        to_text(
+            ISSUER_TEXT_PREFIX,
+            &postcard::to_stdvec(self).expect("certs always serialize"),
+        )
+    }
+
+    pub fn from_issuer_text(text: &str) -> Result<Self, CertError> {
+        let bytes = from_text(ISSUER_TEXT_PREFIX, text)?;
+        postcard::from_bytes(&bytes).map_err(|e| CertError::Malformed(e.to_string()))
+    }
+
+    /// Checks that this is an issuer cert from the network key for `subject`, valid at
+    /// `now`, and returns what it may issue.
+    pub fn verify_issuer(
+        &self,
+        network: &NetworkId,
+        subject: &PublicKey,
+        now: u64,
+    ) -> Result<&IssuerLimits, CertError> {
+        self.check(network, now)?;
+        let Claims::Issuer(limits) = &self.body.claims else {
+            return Err(CertError::NotAnIssuer);
+        };
+        if self.body.issuer != *network.public_key() {
+            return Err(CertError::UntrustedIssuer);
+        }
+        if self.body.subject != *subject {
+            return Err(CertError::WrongSubject);
+        }
+        Ok(limits)
     }
 
     pub fn id(&self) -> CertId {
@@ -211,17 +259,11 @@ pub struct Chain {
 impl Chain {
     /// The chain as one line of text, for files and pasting.
     pub fn to_text(&self) -> String {
-        format!("{TEXT_PREFIX}{}", hex::encode(&self.to_bytes()))
+        to_text(TEXT_PREFIX, &self.to_bytes())
     }
 
     pub fn from_text(text: &str) -> Result<Self, CertError> {
-        let malformed = |what: &str| CertError::Malformed(what.into());
-        let text = text
-            .trim()
-            .strip_prefix(TEXT_PREFIX)
-            .ok_or_else(|| malformed("missing xcert1: prefix"))?;
-        let bytes = hex::decode(text).ok_or_else(|| malformed("not hex"))?;
-        Self::from_bytes(&bytes)
+        Self::from_bytes(&from_text(TEXT_PREFIX, text)?)
     }
 
     /// The member's name, or empty if the member cert has no member claims.
@@ -866,5 +908,54 @@ mod tests {
             b.claims,
         );
         assert_eq!(forever.not_after, u64::MAX);
+    }
+
+    #[test]
+    fn issuer_cert_text_and_standalone_check() {
+        let (net, other) = (net(), net());
+        let (issuer, node) = (SecretKey::generate(), SecretKey::generate());
+        let cert = issued(&net, &issuer, &node, limits(), member(&[]))
+            .issuer
+            .unwrap();
+        let text = cert.to_issuer_text();
+        assert!(text.starts_with("xissuer1:"));
+        let parsed = Cert::from_issuer_text(&text).unwrap();
+        assert_eq!(parsed, cert);
+        assert_eq!(
+            parsed.verify_issuer(&net.id, &issuer.public(), NOW),
+            Ok(&limits())
+        );
+        assert!(Cert::from_issuer_text("xcert1:00").is_err());
+
+        let wrong = |r: Result<&IssuerLimits, CertError>| r.unwrap_err();
+        assert_eq!(
+            wrong(parsed.verify_issuer(&net.id, &node.public(), NOW)),
+            CertError::WrongSubject
+        );
+        assert_eq!(
+            wrong(parsed.verify_issuer(&net.id, &issuer.public(), NOW + 2 * DAY)),
+            CertError::Expired
+        );
+        assert_eq!(
+            wrong(parsed.verify_issuer(&other.id, &issuer.public(), NOW)),
+            CertError::WrongNetwork
+        );
+        let member_cert = root_signed(&net, &node, member(&[])).member;
+        assert_eq!(
+            wrong(member_cert.verify_issuer(&net.id, &node.public(), NOW)),
+            CertError::NotAnIssuer
+        );
+        // An issuer cert signed by another issuer, not the network key.
+        let body = body(
+            &net,
+            issuer.public(),
+            node.public(),
+            Claims::Issuer(limits()),
+        );
+        let sub_issuer = Cert::sign(body, &issuer).unwrap();
+        assert_eq!(
+            wrong(sub_issuer.verify_issuer(&net.id, &node.public(), NOW)),
+            CertError::UntrustedIssuer
+        );
     }
 }

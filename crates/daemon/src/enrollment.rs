@@ -4,7 +4,8 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tailormesh_core::cert::{self, Chain};
+use tailormesh_core::SecretKey;
+use tailormesh_core::cert::{self, Cert, Chain};
 use tailormesh_core::config::{Config, ConfigDir};
 use tailormesh_core::enroll::{self, Invite, InviteSpec, Issuer};
 use tailormesh_core::keyfile;
@@ -18,19 +19,31 @@ const CHECK: Duration = Duration::from_secs(3_600);
 /// Wait after a failed renewal.
 const RETRY: Duration = Duration::from_secs(300);
 
-/// The issuer for the configured network, if `network.key` in `dir` is its key.
-pub(crate) fn load_issuer(dir: &ConfigDir, config: &Config) -> Option<Issuer> {
+/// The issuer for the configured network: from `network.key` in `dir` if it is the
+/// network's key, or else from `issuer.cert` signing with this node's `key`.
+pub(crate) fn load_issuer(dir: &ConfigDir, config: &Config, key: &SecretKey) -> Option<Issuer> {
     let network = config.network.id?;
-    let path = dir.network_key();
-    if !path.exists() {
+    let (root_key, issuer_cert) = (dir.network_key(), dir.issuer_cert());
+    let opened = if root_key.exists() {
+        keyfile::read(&root_key).and_then(|key| {
+            if NetworkId::new(key.public()) != network {
+                bail!("{} is the key of another network", root_key.display());
+            }
+            Issuer::open(key, dir.issuer_state())
+        })
+    } else if issuer_cert.exists() {
+        std::fs::read_to_string(&issuer_cert)
+            .with_context(|| format!("reading {}", issuer_cert.display()))
+            .and_then(|text| {
+                let cert = Cert::from_issuer_text(&text)?;
+                if cert.body.network != network {
+                    bail!("{} is for another network", issuer_cert.display());
+                }
+                Issuer::delegated(key.clone(), cert, dir.issuer_state(), cert::now())
+            })
+    } else {
         return None;
-    }
-    let opened = keyfile::read(&path).and_then(|key| {
-        if NetworkId::new(key.public()) != network {
-            bail!("{} is the key of another network", path.display());
-        }
-        Issuer::open(key, dir.issuer_state())
-    });
+    };
     opened
         .inspect_err(|e| tracing::warn!("not issuing certificates: {e:#}"))
         .ok()
@@ -56,10 +69,9 @@ pub(crate) fn spawn_renewal(inner: Weak<Inner>) -> Task {
 
 impl Inner {
     pub(crate) fn invite(&self, spec: InviteSpec) -> Result<Response> {
-        let issuer = self
-            .issuer
-            .get()
-            .context("this node isn't an issuer: it needs network.key and [network] id")?;
+        let issuer = self.issuer.get().context(
+            "this node isn't an issuer: it needs [network] id and network.key or issuer.cert",
+        )?;
         let invite = issuer.invite(spec, self.endpoint.addr(), cert::now())?;
         Ok(Response::Invite(invite.to_text()))
     }

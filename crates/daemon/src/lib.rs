@@ -168,7 +168,11 @@ impl Daemon {
         );
 
         let issuer = enroll::Service::new(membership.clone());
-        issuer.set(enrollment::load_issuer(&dir, &config));
+        issuer.set(enrollment::load_issuer(
+            &dir,
+            &config,
+            endpoint.secret_key(),
+        ));
 
         let static_addrs = endpoint::add_static_addrs(&endpoint, &config)
             .inspect_err(|e| tracing::warn!("static peer addresses unavailable: {e:#}"))
@@ -389,7 +393,11 @@ impl Inner {
         );
         self.cert_changed.notify_one();
         if self.issuer.get().map(|issuer| issuer.network()) != config.network.id {
-            self.issuer.set(enrollment::load_issuer(&self.dir, &config));
+            self.issuer.set(enrollment::load_issuer(
+                &self.dir,
+                &config,
+                self.endpoint.secret_key(),
+            ));
         }
         self.forwards.apply(Forwards::wanted(&config), &self.this);
         let want_tun = self.tun.is_up() || config.tun.enable;
