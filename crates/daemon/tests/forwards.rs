@@ -233,3 +233,27 @@ async fn reload_retargets_adds_and_removes_forwards() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
 }
+
+#[tokio::test]
+async fn edited_config_applies_without_a_reload() {
+    let target = target_server().await;
+    let port = free_port().await;
+    let p = Pair::new(&[target], "").await;
+    let config = p.a.dir.path().join("config.toml");
+
+    // A file that doesn't parse, as an editor might leave mid-save, changes nothing.
+    std::fs::write(&config, "[[peer]\n").unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(p.a.forwards().await.is_empty());
+
+    let forward = format!("forward = [\"{port}:127.0.0.1:{}\"]", target.port());
+    std::fs::write(&config, a_config(&p.b_key, &forward)).unwrap();
+    for _ in 0..60 {
+        if !p.a.forwards().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    assert_eq!(exchange(tcp, b"hi").await, b"got:hi");
+}

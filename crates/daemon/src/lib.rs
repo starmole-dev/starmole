@@ -151,6 +151,7 @@ pub struct Daemon {
     _renewal: Task,
     _sync: SyncTask,
     _cert_watch: Task,
+    _config_watch: Task,
 }
 
 struct Inner {
@@ -266,6 +267,7 @@ impl Daemon {
         let _renewal = enrollment::spawn_renewal(inner.this.clone());
         let _sync = inner.membership.spawn_sync();
         let _cert_watch = watch_certs(inner.this.clone(), inner.policy.cache.changes());
+        let _config_watch = watch_config(inner.this.clone());
         Self {
             inner,
             acceptor,
@@ -273,6 +275,7 @@ impl Daemon {
             _renewal,
             _sync,
             _cert_watch,
+            _config_watch,
         }
     }
 
@@ -322,6 +325,39 @@ fn watch_certs(inner: Weak<Inner>, mut changes: tokio::sync::watch::Receiver<u64
         while changes.changed().await.is_ok() {
             let Some(inner) = inner.upgrade() else { return };
             inner.certs_changed();
+        }
+    }))
+}
+
+/// How often `config.toml` and `cert` are checked for changes.
+const CONFIG_POLL: Duration = Duration::from_secs(2);
+
+/// Reloads when `config.toml` or `cert` changes, as `knit reload` would. A config that
+/// doesn't parse is logged and the running one kept, so a half-saved file does no harm.
+fn watch_config(inner: Weak<Inner>) -> Task {
+    Task(tokio::spawn(async move {
+        let stamp = |dir: &ConfigDir| {
+            [dir.config_file(), dir.cert_file()].map(|path| {
+                let meta = std::fs::metadata(path).ok()?;
+                Some((meta.modified().ok()?, meta.len()))
+            })
+        };
+        let mut last = match inner.upgrade() {
+            Some(inner) => stamp(&inner.dir),
+            None => return,
+        };
+        loop {
+            tokio::time::sleep(CONFIG_POLL).await;
+            let Some(inner) = inner.upgrade() else { return };
+            let now = stamp(&inner.dir);
+            if now == last {
+                continue;
+            }
+            last = now;
+            match inner.reload().await {
+                Ok(()) => tracing::info!("config changed, reloaded"),
+                Err(e) => tracing::warn!("config changed but wasn't applied: {e:#}"),
+            }
         }
     }))
 }

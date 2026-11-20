@@ -2,8 +2,9 @@
 
 `knit` reads `~/.config/meshknit/config.toml` (or `$XDG_CONFIG_HOME/meshknit/config.toml`, or
 the one in `--config-dir`). A daemon running as root reads `/etc/meshknit/config.toml`. Every
-section is optional. After editing, `knit reload` applies it without restarting; the tun device only
-restarts if its own settings changed.
+section is optional. The daemon notices edits within a couple of seconds and applies them
+without restarting (`knit reload` does it right away); the tun device only restarts if its own
+settings changed. A file that doesn't parse is logged and the running config kept.
 
 A full example:
 

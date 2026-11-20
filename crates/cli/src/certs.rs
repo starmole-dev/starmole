@@ -253,7 +253,7 @@ fn install(dir: &ConfigDir, text: &str) -> Result<()> {
             .with_context(|| format!("writing {}", path.display()))?;
         print!("{}", describe_issuer(&cert));
         eprintln!(
-            "installed {}; run `knit reload` if the daemon is running",
+            "installed {}; a running daemon picks it up within a few seconds",
             path.display()
         );
         return Ok(());
@@ -265,7 +265,7 @@ fn install(dir: &ConfigDir, text: &str) -> Result<()> {
     dir.save_cert(&chain)?;
     print!("{}", describe(&chain));
     eprintln!(
-        "installed {}; run `knit reload` if the daemon is running",
+        "installed {}; a running daemon picks it up within a few seconds",
         dir.cert_file().display()
     );
     Ok(())
