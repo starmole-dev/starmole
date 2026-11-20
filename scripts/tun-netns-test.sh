@@ -45,6 +45,10 @@ if [[ $TUN_TEST_USERS == 1 ]]; then
   mount --bind "$tmp/passwd" /etc/passwd
   mount --bind "$tmp/group" /etc/group
   if [[ -d /var/run/nscd ]]; then mount --bind "$tmp/no-nscd" /var/run/nscd; fi
+  # tester's logind runtime directory, as if they were logged in.
+  mkdir -p "$tmp/run-user/1500"
+  chown 1500:1500 "$tmp/run-user/1500"
+  mount --bind "$tmp/run-user" /run/user
 fi
 
 fail() { echo "FAIL: $*" >&2; for n in a b c; do echo "--- $n.log" >&2; cat "$tmp/$n.log" >&2 || true; done; exit 1; }
@@ -270,8 +274,8 @@ pass "status names c from its certificate"
 if [[ $TUN_TEST_USERS == 1 ]]; then
   printf '\n[[allow]]\nfrom = ["tag:admin"]\ncaps = ["shell"]\nas = ["tester"]\n' >> "$tmp/c/config.toml"
   xc reload >/dev/null 2>&1 || fail "c reload with as"
-  out=$(xa exec c 'id -un; pwd; echo "$HOME"' 2>&1) || fail "exec as tester: $out"
-  [[ $out == "tester"$'\n'"$tmp/tester"$'\n'"$tmp/tester" ]] || fail "exec ran as: $out"
+  out=$(xa exec c 'id -un; pwd; echo "$HOME"; echo "$XDG_RUNTIME_DIR"' 2>&1) || fail "exec as tester: $out"
+  [[ $out == "tester"$'\n'"$tmp/tester"$'\n'"$tmp/tester"$'\n/run/user/1500' ]] || fail "exec ran as: $out"
   pass "c, running as root, runs commands as the user in as"
   if out=$(xa exec root@c id -un 2>&1); then fail "exec as root allowed: $out"; fi
   [[ $out == *"may not run as root"* ]] || fail "exec as root: $out"

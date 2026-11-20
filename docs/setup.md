@@ -312,7 +312,8 @@ systemd.services.x = {
 ```
 
 Sessions get the daemon's `PATH`, as with sshd; `path` above gives them the system's
-programs. Interactive shells are login shells and set up the rest themselves.
+programs. They also get `XDG_RUNTIME_DIR` when the user has a `/run/user` directory, so
+`systemctl --user` works. Interactive shells are login shells and set up the rest themselves.
 
 ## Firewalls
 

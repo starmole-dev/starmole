@@ -207,6 +207,11 @@ fn switch_user(cmd: &mut Command, account: &Account) -> Result<()> {
         .env("LOGNAME", &account.name)
         .env("SHELL", &account.shell)
         .env("PATH", path);
+    // systemd-logind's per-user directory, which `systemctl --user` and friends need.
+    let runtime = PathBuf::from(format!("/run/user/{}", account.uid));
+    if runtime.is_dir() {
+        cmd.env("XDG_RUNTIME_DIR", runtime);
+    }
     let (uid, gid) = (account.uid, account.gid);
     let home = CString::new(account.home.as_os_str().as_bytes())?;
     // SAFETY: only async-signal-safe calls, on data prepared before the fork.
