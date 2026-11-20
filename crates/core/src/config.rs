@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 use iroh::RelayUrl;
 use serde::{Deserialize, Deserializer};
+use url::Url;
 
 use crate::cert::Chain;
 use crate::congestion::Congestion;
@@ -196,10 +197,11 @@ pub struct NetworkConfig {
     /// Relays to use, in order. Empty disables relaying.
     #[serde(default = "default_relays")]
     pub relays: Vec<Relay>,
-    /// Publish and resolve addresses via n0's DNS/pkarr service. Without it, peers can
-    /// only be reached by explicit address.
-    #[serde(default = "default_true")]
-    pub address_lookup: bool,
+    /// Where to publish and resolve node addresses: `true` (n0's service, the default),
+    /// `false`, or `{ pkarr = "https://…/pkarr", dns = "…" }` for a self-hosted
+    /// iroh-dns-server.
+    #[serde(default)]
+    pub address_lookup: AddressLookup,
     /// UDP port to listen on, for peers that dial this node by address. Random if unset.
     pub port: Option<u16>,
     /// The node that renews this node's certificate. `x join` sets it.
@@ -211,7 +213,7 @@ impl Default for NetworkConfig {
         Self {
             id: None,
             relays: default_relays(),
-            address_lookup: true,
+            address_lookup: AddressLookup::N0,
             port: None,
             issuer: None,
         }
@@ -222,8 +224,57 @@ fn default_relays() -> Vec<Relay> {
     vec![Relay::Default]
 }
 
-fn default_true() -> bool {
-    true
+/// Where nodes publish their addresses and look up each other's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AddressLookup {
+    /// n0's public DNS/pkarr service.
+    #[default]
+    N0,
+    /// None: peers are only reachable by explicit address.
+    Off,
+    /// A self-hosted iroh-dns-server.
+    Custom {
+        /// Its pkarr endpoint, for publishing and resolving over HTTPS.
+        pkarr: Url,
+        /// Its DNS zone, for resolving over plain DNS too.
+        dns: Option<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for AddressLookup {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Custom {
+            pkarr: Url,
+            dns: Option<String>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Enabled(bool),
+            Custom(Custom),
+        }
+
+        let raw = Raw::deserialize(deserializer).map_err(|_| {
+            serde::de::Error::custom(
+                r#"address_lookup must be true, false or { pkarr = "https://…", dns = "…" }"#,
+            )
+        })?;
+        match raw {
+            Raw::Enabled(true) => Ok(Self::N0),
+            Raw::Enabled(false) => Ok(Self::Off),
+            Raw::Custom(Custom { pkarr, dns }) => {
+                if !matches!(pkarr.scheme(), "http" | "https") {
+                    return Err(serde::de::Error::custom(format!(
+                        "address_lookup pkarr must be an http(s) URL, got {pkarr}"
+                    )));
+                }
+                Ok(Self::Custom { pkarr, dns })
+            }
+        }
+    }
 }
 
 /// A relay entry: `"default"` for n0's public relays, or a relay URL.
@@ -460,7 +511,7 @@ mod tests {
     fn empty_config_uses_defaults() {
         let c = Config::parse("").unwrap();
         assert_eq!(c.network.relays, vec![Relay::Default]);
-        assert!(c.network.address_lookup);
+        assert_eq!(c.network.address_lookup, AddressLookup::N0);
         assert!(c.network.id.is_none());
         assert!(c.peers.is_empty());
     }
@@ -490,9 +541,47 @@ mod tests {
                 Relay::Default
             ]
         );
-        assert!(!c.network.address_lookup);
+        assert_eq!(c.network.address_lookup, AddressLookup::Off);
         assert_eq!(c.peers[0].node, laptop);
         assert_eq!(c.peers[0].caps, vec![CapName::Shell, CapName::Forward]);
+    }
+
+    #[test]
+    fn self_hosted_address_lookup() {
+        let c = Config::parse(
+            r#"
+            [network]
+            address_lookup = { pkarr = "https://dns.example.com/pkarr", dns = "dns.example.com" }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.network.address_lookup,
+            AddressLookup::Custom {
+                pkarr: "https://dns.example.com/pkarr".parse().unwrap(),
+                dns: Some("dns.example.com".into()),
+            }
+        );
+        let c = Config::parse(
+            r#"
+            [network]
+            address_lookup = { pkarr = "http://10.0.0.1:8080/pkarr" }
+            "#,
+        )
+        .unwrap();
+        assert!(matches!(
+            c.network.address_lookup,
+            AddressLookup::Custom { dns: None, .. }
+        ));
+        for bad in [
+            r#"address_lookup = "yes""#,
+            r#"address_lookup = { pkarr = "ftp://x/pkarr" }"#,
+            r#"address_lookup = { pkarr = "not a url" }"#,
+            r#"address_lookup = { pkarr = "https://x/pkarr", typo = 1 }"#,
+        ] {
+            let config = format!("[network]\n{bad}\n");
+            assert!(Config::parse(&config).is_err(), "{bad}");
+        }
     }
 
     #[test]

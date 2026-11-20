@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
 
-use crate::config::NetworkConfig;
+use crate::config::{AddressLookup, NetworkConfig};
 use crate::endpoint;
 
 /// No relays, no address lookup.
@@ -13,7 +13,7 @@ pub fn local_only() -> NetworkConfig {
     NetworkConfig {
         id: None,
         relays: vec![],
-        address_lookup: false,
+        address_lookup: AddressLookup::Off,
         port: None,
         issuer: None,
     }

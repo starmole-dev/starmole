@@ -3,11 +3,11 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::Result;
-use iroh::address_lookup::MemoryLookup;
+use iroh::address_lookup::{DnsAddressLookup, MemoryLookup, PkarrPublisher, PkarrResolver};
 use iroh::endpoint::{Builder, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, SecretKey, TransportAddr};
 
-use crate::config::{Config, NetworkConfig, Relay};
+use crate::config::{AddressLookup, Config, NetworkConfig, Relay};
 
 /// Maps configured relays to an iroh [`RelayMode`]. `"default"` expands to n0's
 /// production relays.
@@ -31,10 +31,18 @@ pub fn relay_mode(relays: &[Relay]) -> RelayMode {
 /// An endpoint builder with our identity, relays, address lookup and listen port
 /// applied. Callers add ALPNs (or use a `Router`) and bind.
 pub fn builder(secret: SecretKey, network: &NetworkConfig) -> Result<Builder> {
-    let mut builder = if network.address_lookup {
-        Endpoint::builder(presets::N0)
-    } else {
-        Endpoint::builder(presets::Minimal)
+    let mut builder = match &network.address_lookup {
+        AddressLookup::N0 => Endpoint::builder(presets::N0),
+        AddressLookup::Off => Endpoint::builder(presets::Minimal),
+        AddressLookup::Custom { pkarr, dns } => {
+            let builder = Endpoint::builder(presets::Minimal)
+                .address_lookup(PkarrPublisher::builder(pkarr.clone()))
+                .address_lookup(PkarrResolver::builder(pkarr.clone()));
+            match dns {
+                Some(origin) => builder.address_lookup(DnsAddressLookup::builder(origin.clone())),
+                None => builder,
+            }
+        }
     };
     if let Some(port) = network.port {
         builder = builder
@@ -117,5 +125,26 @@ mod tests {
         for u in n0.urls::<Vec<_>>() {
             assert!(map.contains(&u));
         }
+    }
+
+    #[tokio::test]
+    async fn self_hosted_lookup_builds_an_endpoint() {
+        let network = NetworkConfig {
+            address_lookup: AddressLookup::Custom {
+                pkarr: "http://127.0.0.1:1/pkarr".parse().unwrap(),
+                dns: Some("dns.example.com".into()),
+            },
+            relays: vec![],
+            ..NetworkConfig::default()
+        };
+        let ep = builder(SecretKey::generate(), &network)
+            .unwrap()
+            .bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        assert!(ep.address_lookup().is_ok());
+        ep.close().await;
     }
 }
