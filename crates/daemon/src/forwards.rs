@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
 
 use iroh::EndpointId;
 use tailormesh_core::config::Config;
@@ -38,18 +39,21 @@ pub(crate) struct Spec {
     target: Target,
 }
 
+// First and longest wait between attempts to bind a busy port.
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
 struct Listener {
-    /// Shared with the accept task, so a changed target applies without rebinding.
+    /// Shared with the task, so a changed target applies without rebinding.
     spec: Arc<RwLock<Spec>>,
-    task: Option<JoinHandle<()>>,
-    error: Option<String>,
+    /// Why the port isn't bound yet, while the task keeps trying.
+    error: Arc<Mutex<Option<String>>>,
+    task: JoinHandle<()>,
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
-        }
+        self.task.abort();
     }
 }
 
@@ -83,30 +87,28 @@ impl Forwards {
     }
 
     /// Makes the running listeners match `wanted`: stops removed ones, retargets changed
-    /// ones in place, and binds new or previously failed ones.
+    /// ones in place, and starts new ones. A port that's taken is retried until it's free.
     pub(crate) fn apply(&self, wanted: BTreeMap<SocketAddr, Spec>, inner: &Weak<Inner>) {
         let mut listeners = self.lock();
         listeners.retain(|addr, _| wanted.contains_key(addr));
         for (addr, spec) in wanted {
-            if let Some(listener) = listeners.get_mut(&addr)
-                && listener.task.is_some()
-            {
+            if let Some(listener) = listeners.get_mut(&addr) {
                 *listener.spec.write().expect("spec lock poisoned") = spec;
                 continue;
             }
             let spec = Arc::new(RwLock::new(spec));
-            let (task, error) = match bind(addr) {
-                Ok(tcp) => {
-                    tracing::info!(%addr, "forward listening");
-                    let task = tokio::spawn(accept_loop(tcp, spec.clone(), inner.clone()));
-                    (Some(task), None)
-                }
-                Err(e) => {
-                    tracing::warn!(%addr, "forward not listening: {e}");
-                    (None, Some(e.to_string()))
-                }
-            };
-            listeners.insert(addr, Listener { spec, task, error });
+            // The first attempt happens here, so status shows a busy port right away.
+            let first =
+                bind(addr).inspect_err(|e| tracing::warn!(%addr, "forward not listening yet: {e}"));
+            let error = Arc::new(Mutex::new(first.as_ref().err().map(ToString::to_string)));
+            let task = tokio::spawn(serve(
+                addr,
+                first.ok(),
+                spec.clone(),
+                error.clone(),
+                inner.clone(),
+            ));
+            listeners.insert(addr, Listener { spec, error, task });
         }
     }
 
@@ -119,7 +121,7 @@ impl Forwards {
                     listen: *addr,
                     peer: spec.peer_name.clone(),
                     target: spec.target.to_string(),
-                    error: listener.error.clone(),
+                    error: listener.error.lock().expect("error lock poisoned").clone(),
                 }
             })
             .collect()
@@ -132,6 +134,34 @@ impl Forwards {
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<SocketAddr, Listener>> {
         self.0.lock().expect("forwards lock poisoned")
     }
+}
+
+/// Accepts on `addr`, binding it first if `bound` is `None`, and retrying while the port
+/// is taken.
+async fn serve(
+    addr: SocketAddr,
+    bound: Option<tokio::net::TcpListener>,
+    spec: Arc<RwLock<Spec>>,
+    error: Arc<Mutex<Option<String>>>,
+    inner: Weak<Inner>,
+) {
+    let tcp = match bound {
+        Some(tcp) => tcp,
+        None => {
+            let mut delay = RETRY_MIN;
+            loop {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(RETRY_MAX);
+                match bind(addr) {
+                    Ok(tcp) => break tcp,
+                    Err(e) => *error.lock().expect("error lock poisoned") = Some(e.to_string()),
+                }
+            }
+        }
+    };
+    *error.lock().expect("error lock poisoned") = None;
+    tracing::info!(%addr, "forward listening");
+    accept_loop(tcp, spec, inner).await;
 }
 
 fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {

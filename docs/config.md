@@ -104,7 +104,7 @@ socks = "1080"
 | `as` | Local users it may run as, as in `[[allow]]`. |
 | `ipv4` | Its IPv4 address on the tun device, if it has one. |
 | `addrs` | Addresses to dial it at directly, e.g. on a LAN without address lookup. |
-| `forward` | Always-on local forwards through it: `[BIND:]LPORT:HOST:RPORT`, as in `ssh -L`. |
+| `forward` | Always-on local forwards through it: `[BIND:]LPORT:HOST:RPORT`, as in `ssh -L`. A port that's taken shows as an error in `x status` and is retried until it frees up. |
 | `socks` | An always-on SOCKS5 proxy through it, on `PORT` or `ADDR:PORT`. |
 
 ## `[daemon]`

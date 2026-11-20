@@ -2,6 +2,7 @@ mod certs;
 mod ssh_compat;
 
 use std::future::Future;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -157,15 +158,24 @@ enum PeerCommand {
     },
 }
 
-const CONFIG_TEMPLATE: &str = r#"# [network]
-# id = "<network id from `x net init`>"
+const CONFIG_TEMPLATE: &str = r#"# `x join` fills in [network] for you. See docs/config.md for everything else.
+# [network]
+# id = "<network id>"
 # relays = ["default"]        # or ["https://relay.example.com", "default"]; [] disables relays
-# address_lookup = true       # publish/resolve addresses via n0 DNS
+# address_lookup = true       # publish and find addresses via n0's DNS service
 
-# [[peer]]
-# name = "laptop"
-# node = "<node id>"
-# caps = ["shell", "forward"]
+# What members may do here, matched against their certificates. Nothing by default.
+# [[allow]]
+# from = ["tag:admin"]
+# caps = ["shell", "exec", "forward", "tun"]
+# as = ["<user>"]             # who sessions run as, when the daemon runs as root
+
+# What forwards and SOCKS from members with the forward cap may reach.
+# [expose]
+# forward = ["127.0.0.1:22"]
+
+# [tun]
+# enable = true
 "#;
 
 #[tokio::main]
@@ -189,6 +199,8 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| default_level.into()),
         )
         .with_writer(std::io::stderr)
+        // Colour codes only belong on a terminal, not in a log file or the journal.
+        .with_ansi(std::io::stderr().is_terminal())
         .init();
 
     let dir = match cli.config_dir {

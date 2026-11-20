@@ -180,12 +180,23 @@ async fn denied_destination_closes_the_local_connection() {
 }
 
 #[tokio::test]
-async fn port_in_use_shows_in_status() {
+async fn busy_port_shows_in_status_and_is_retried() {
     let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = taken.local_addr().unwrap().port();
     let p = Pair::new(&[], &format!("forward = [\"{port}:127.0.0.1:1\"]")).await;
     let forwards = p.a.forwards().await;
     assert!(forwards[0].error.is_some(), "{forwards:?}");
+
+    // Once the port is free, the daemon takes it without a reload.
+    drop(taken);
+    for _ in 0..50 {
+        if p.a.forwards().await[0].error.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(p.a.forwards().await[0].error.is_none());
+    TcpStream::connect(("127.0.0.1", port)).await.unwrap();
 }
 
 #[tokio::test]
