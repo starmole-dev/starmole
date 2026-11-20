@@ -1,0 +1,108 @@
+# Configuration
+
+`x` reads `~/.config/x/config.toml` (or `$XDG_CONFIG_HOME/x/config.toml`, or the one in
+`--config-dir`). Every section is optional. After editing, `x reload` applies it without
+restarting; the tun device only restarts if its own settings changed.
+
+A full example:
+
+```toml
+[network]
+id = "9a41c7f2b0e6d3a8c5f1b7e4d2a9c6f3b8e5d1a7c4f2b9e6d3a8c5f1b7e4d2a9"
+issuer = "3b6f0d2e8c41a7e95d0c2f6b8e1a4d7c9f3b5e2a8d6c1f4e7b9a2d5c8e1f3a6b"
+
+[[allow]]
+from = ["tag:admin", "user:alice@example.com"]
+caps = ["shell", "exec", "forward", "tun"]
+
+[[allow]]
+from = ["tag:ci"]
+caps = ["exec"]
+
+[expose]
+forward = ["127.0.0.1:22", "127.0.0.1:8250", "192.168.1.0/24"]
+routes = ["192.168.1.0/24"]
+
+[tun]
+enable = true
+accept_routes = true
+```
+
+## `[network]`
+
+| Key | Default | What |
+|---|---|---|
+| `id` | none | The network to be in: the id `x net init` printed. Needed for certificates, `[[allow]]` and the tun device. `x join` sets it. |
+| `issuer` | none | The node that renews this machine's certificate. `x join` sets it. |
+| `relays` | `["default"]` | Relays to use, in order: `"default"` for n0's public relays, or URLs of your own (`iroh-relay`). An empty list turns relaying off, and then machines behind NAT may not reach each other. |
+| `address_lookup` | `true` | Where machines publish and find each other's addresses. `true` uses n0's DNS service, `false` turns lookup off (peers need `addrs`), and `{ pkarr = "https://dns.example.com/pkarr", dns = "dns.example.com" }` uses your own `iroh-dns-server`. `dns` is optional. |
+| `port` | random | UDP port to listen on. Only useful when peers dial this machine by address, or for a port forward on your router; port mapping over UPnP, PCP and NAT-PMP happens either way. |
+
+Every machine in a network should use the same `relays` and `address_lookup`.
+
+## `[[allow]]`
+
+What members with certificates may do on this machine. A member gets the caps of every
+rule that matches it; nothing matches by default.
+
+| Key | What |
+|---|---|
+| `from` | Selectors, any of which may match: `tag:server`, `group:ops`, `user:alice@example.com`, `name:workstation`, or `node:<node id>`. |
+| `caps` | `shell`, `exec`, `forward`, `tun`. `shell` includes `exec`. |
+
+`[[allow]]` needs `[network] id`.
+
+## `[expose]`
+
+What peers may reach through this machine.
+
+| Key | What |
+|---|---|
+| `forward` | Destinations for forwards and SOCKS from peers with the `forward` cap: `ADDR:PORT` for one port, or an address or CIDR for any port. Names aren't allowed here; the rules match the addresses names resolve to. Empty means nothing. |
+| `routes` | Subnets behind this machine that peers with the `tun` cap may reach over the tun device. This machine has to forward, and usually masquerade, for them. |
+
+## `[tun]`
+
+| Key | Default | What |
+|---|---|---|
+| `enable` | `false` | Bring the device up when the daemon starts. `x up` and `x down` work either way. |
+| `ipv4` | from certificate | This machine's IPv4 address on the device. Without it, the `ipv4` in its certificate is used, if there is one. |
+| `accept_routes` | `false` | Install routes for subnets peers expose. |
+| `congestion` | `"fixed"` | Congestion control for tun connections: `"fixed"` (a fixed 8 MiB window, best on lossy links), `"cubic"` or `"bbr"`. |
+
+The device is `x0` on Linux and a `utunN` on macOS. It needs `CAP_NET_ADMIN` on Linux
+(`sudo setcap cap_net_admin+ep $(which x)`) and root on macOS.
+
+## `[[peer]]`
+
+Peers listed by node id, the way to connect machines without certificates. A listed peer is
+a member and gets its `caps` on top of anything `[[allow]]` grants.
+
+```toml
+[[peer]]
+name = "nas"
+node = "c07e4b1d9a2f6e8b3d5c1a7f4e9b2d6c8a3f5e1b7d9c2a4f6e8b1d3c5a7f9e2b"
+caps = ["shell", "forward"]
+ipv4 = "100.64.0.9"
+addrs = ["192.168.1.20:4433"]
+forward = ["8250:localhost:8250", "2222:127.0.0.1:22"]
+socks = "1080"
+```
+
+| Key | What |
+|---|---|
+| `name` | What to call it in commands. Can't look like a node id. |
+| `node` | Its node id. |
+| `caps` | What it may do here: `shell`, `exec`, `forward`, `tun`. |
+| `ipv4` | Its IPv4 address on the tun device, if it has one. |
+| `addrs` | Addresses to dial it at directly, e.g. on a LAN without address lookup. |
+| `forward` | Always-on local forwards through it: `[BIND:]LPORT:HOST:RPORT`, as in `ssh -L`. |
+| `socks` | An always-on SOCKS5 proxy through it, on `PORT` or `ADDR:PORT`. |
+
+## Environment
+
+| Variable | What |
+|---|---|
+| `X_CONFIG_DIR` | Same as `--config-dir`. |
+| `X_SOCKET` | Same as `--socket`: where the CLI finds the daemon. |
+| `RUST_LOG` | Log level for `x daemon`, e.g. `info` or `tailormesh_daemon=debug`. |

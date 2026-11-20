@@ -1,0 +1,295 @@
+# Setting up a network
+
+This walks through a small network: a Linux machine at home that holds the network key, a
+Linux workstation behind a NAT you don't control, and a Mac. Neither side needs open
+ports. The same steps work for any number of machines.
+
+## 1. Install
+
+Build `x` from the repository (Rust 1.91 or later) and put it on your `PATH`:
+
+```bash
+cargo build --release -p tailormesh-cli
+install -m 755 target/release/x ~/.local/bin/x
+```
+
+For Linux machines without Rust, build a static binary with `devenv shell -- build-static`
+and copy `target/x86_64-unknown-linux-musl/release/x` over (`scp`, or through whatever
+jump host you use today; you won't need it afterwards). On a Mac with
+Nix, `scripts/build-macos.sh` builds one that only links system libraries.
+
+## 2. Give each machine a key
+
+On every machine:
+
+```bash
+x init
+```
+
+This writes `~/.config/x/identity.key` and prints the node id, the public half. The key never
+leaves the machine; it is the machine's address and identity. `x id` prints it again.
+
+## 3. Create the network
+
+On the machine that will hold the network key, home here:
+
+```bash
+x net init
+```
+
+That writes `~/.config/x/network.key` and prints the network id. The network key signs
+certificates, and whoever has it can let anything into the network, so keep it on one
+machine you trust and back it up somewhere offline. If it's lost, you start a new network.
+
+Only one machine's config directory may hold `network.key`: any daemon that finds it there
+becomes an issuer, and two would sign competing revocation lists. If you copied it around
+while experimenting, move the other copies out of `~/.config/x`.
+
+Add the network id to `~/.config/x/config.toml` on home:
+
+```toml
+[network]
+id = "9a41c7f2b0e6d3a8c5f1b7e4d2a9c6f3b8e5d1a7c4f2b9e6d3a8c5f1b7e4d2a9"
+```
+
+## 4. Run the daemon
+
+The daemon owns the connections; the CLI talks to it over a Unix socket. Run it in the
+foreground to try things (`x daemon`), or as a service.
+
+On Linux, as a systemd user service:
+
+```bash
+cp contrib/systemd/x.service ~/.config/systemd/user/
+systemctl --user enable --now x
+loginctl enable-linger "$USER"     # keep it running while you're logged out
+journalctl --user -u x -f          # logs
+```
+
+On macOS, as a launchd agent:
+
+```bash
+sed "s|HOME|$HOME|g" contrib/launchd/x.plist > ~/Library/LaunchAgents/x.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/x.plist
+tail -f ~/Library/Logs/x.log
+```
+
+On a machine you mostly reach remotely, linger matters: without it, systemd stops your user
+services when your last session ends, and the machine drops off the network until you log
+in again. `loginctl show-user "$USER" -p Linger` tells you whether it's on.
+
+`x status` shows whether it's up.
+
+## 5. Certify the first machine
+
+Home needs a certificate of its own before others will talk to it. Since it holds the
+network key, it can sign one directly:
+
+```bash
+x net sign --name home --tags admin --ipv4 100.64.0.1 | x cert install -
+x reload
+```
+
+`--name` is how other machines refer to it, `--tags` are what access rules match on, and
+`--ipv4` is its address on the tun device, if you'll use IPv4 there. This certificate lasts
+30 days and the daemon renews it on its own.
+
+## 6. Invite the other machines
+
+On home:
+
+```console
+$ x invite --name workstation --tags server --ipv4 100.64.0.2
+invite for workstation, valid 1h 0m; on the new node run:
+  x join x1:4ba8edda0c...
+```
+
+On the workstation, with its daemon running and nothing in its config yet:
+
+```console
+$ x join x1:4ba8edda0c...
+joined network 9a41c7f2b0... as workstation
+```
+
+The invite holds home's node id and relay, so the workstation finds home without any
+address. It works once, within the hour (`--expires` changes that), and the name and tags
+stay with home: editing the token can't get you more. `x join` writes the certificate,
+sets `[network] id` and `issuer` in `config.toml` (keeping whatever else is in there), and
+reloads the daemon.
+
+Do the same for the Mac with `--name mac` and whatever tags fit.
+
+Joined machines renew their certificates with home at two thirds of their lifetime. Home
+only has to be reachable now and then: with the default 30 days, it can be gone for a week
+and nobody notices.
+
+## 7. Decide who may do what
+
+A valid certificate makes a machine a member: it can connect, and it learns about the
+others. What it may do on each machine is up to that machine's `[[allow]]` rules. Nothing
+is allowed by default.
+
+On the workstation, to let admins open shells and forward ports:
+
+```toml
+[[allow]]
+from = ["tag:admin"]
+caps = ["shell", "exec", "forward"]
+
+# What forwards and SOCKS may reach on this side. Nothing, unless listed.
+[expose]
+forward = ["127.0.0.1:80", "192.168.1.0/24"]
+```
+
+Then `x reload`. From home:
+
+```bash
+x shell workstation
+x exec workstation 'df -h /'
+x forward workstation 8080:localhost:80
+x socks workstation                       # SOCKS5 on localhost:1080
+```
+
+Selectors are `tag:`, `group:`, `user:`, `name:` and `node:`. Caps are `shell`, `exec`
+(commands without a terminal, also granted by `shell`), `forward` (forwards and SOCKS) and
+`tun`. See [config.md](config.md) for all of it.
+
+## 8. The tun device (optional)
+
+With the tun device up, each machine gets an IPv6 address in the network's own range and,
+if its certificate has one, an IPv4 address. Normal programs reach peers by those addresses:
+`ssh`, `curl`, `iperf3`, anything.
+
+Let members use it, in `config.toml` on each machine:
+
+```toml
+[tun]
+enable = true
+
+[[allow]]
+from = ["tag:admin", "tag:server"]
+caps = ["tun"]
+```
+
+On Linux the binary needs `CAP_NET_ADMIN` to create the device:
+
+```bash
+sudo setcap cap_net_admin+ep ~/.local/bin/x
+systemctl --user restart x
+```
+
+`setcap` has to be run again whenever you replace the binary. `x status` shows the device,
+its addresses, routes and per-peer links; `x id` prints this machine's overlay address.
+
+Machines only know each other's IPv4 addresses from their certificates, so for IPv4 between
+two machines, both need `--ipv4` in their certificates (or `ipv4` in `[tun]` plus a
+`[[peer]]` entry on the other side). IPv6 works without it.
+
+To reach a LAN behind a machine, list it in that machine's `[expose] routes` and turn on
+`accept_routes` in `[tun]` on the others. The exposing machine has to forward and usually
+masquerade for that subnet.
+
+### macOS
+
+The device on macOS is a `utunN` that the system names. Creating it needs root, and the
+launchd agent above runs as you, so the tun device stays off there. Everything else works.
+Running the daemon as root would give remote shells root too, so I don't recommend it until
+there's a separate privileged helper for the device.
+
+## Always-on forwards
+
+`x forward` lasts until you stop it. For forwards that should always be there, such as the
+ports a login flow calls back on, add a `[[peer]]` entry for the target machine on the
+machine that wants the ports, with an empty `caps` so it grants nothing:
+
+```toml
+[[peer]]
+name = "workstation"
+node = "51f8a2c9e3d7b1f5a8c2e6d4b9f3a7c1e5d8b2f6a4c9e3d7b1f5a8c2e6d4b9f3"
+caps = []
+forward = [
+  "8250:127.0.0.1:8250",   # vault login callback
+  "8000:127.0.0.1:8000",
+  "12222:127.0.0.1:22",    # ssh to the workstation: ssh -p 12222 localhost
+]
+socks = "1080"             # like ssh -D 1080
+```
+
+`x id` on the target prints its node id. The target has to allow `forward` for this
+machine and expose the destinations; for a SOCKS proxy that reaches anything the target
+can, that's `forward = ["0.0.0.0/0", "::/0"]` in its `[expose]`.
+
+If an ssh session already holds those ports (`LocalForward` lines), `x status` lists the
+forwards as not listening. Close the session, or drop the lines from your ssh config, and
+run `x reload`.
+
+## Firewalls
+
+Neither side needs inbound ports. If a host firewall drops traffic on the tun device,
+allow it there. With ufw on the workstation:
+
+```bash
+sudo ufw allow in on x0
+```
+
+## Removing a machine
+
+On home:
+
+```bash
+x revoke workstation
+```
+
+Home signs a new revocation list and sends it to a few members right away, and each one
+passes it on as soon as it has it. A member that was offline catches up when it next
+syncs.
+Each member drops the workstation and closes its connections as soon as it has the list.
+The workstation can't renew either.
+
+To move a name to a new machine, invite it with `--replace`. The old machine is revoked as
+the new one joins.
+
+## Sharing the work of inviting
+
+If one machine shouldn't be the only one that can invite, give another one an issuer
+certificate. On home:
+
+```bash
+x net sign-issuer 51f8a2c9e3... --tags 'server-*' --max-ttl 7d
+```
+
+Install the printed `xissuer1:` text on that machine with `x cert install` and `x reload`.
+It can then `x invite` and renew machines, but only with tags matching `server-*` and
+certificates of at most 7 days. It can't revoke; `x revoke` stays with the network key.
+
+## Moving from `[[peer]]` entries
+
+Older configs list each peer with its node id and caps. Those keep working next to
+certificates, and a peer gets whatever either grants. Once every machine has a certificate
+and your `[[allow]]` rules cover what the `[[peer]]` entries granted, delete the entries and
+`x reload`.
+
+## Using your own relay and lookup servers
+
+By default machines publish their addresses to n0's public DNS service and use n0's
+relays. Both are open source and self-hostable (`iroh-relay` and `iroh-dns-server`):
+
+```toml
+[network]
+relays = ["https://relay.example.com"]
+address_lookup = { pkarr = "https://dns.example.com/pkarr", dns = "dns.example.com" }
+```
+
+All machines in a network need the same settings to find each other.
+
+## When something doesn't work
+
+- `x status` on both machines: is the peer connected, and over which path?
+- `x ping workstation` shows the round trip and whether it's direct or relayed.
+- `x netcheck` reports the NAT type, public addresses and relay latency.
+- A pair of machines that stays on `relay` usually has a hard NAT on one side and no port
+  mapping on the other. It still works, only slower; turning on UPnP, PCP or NAT-PMP on
+  either router usually gets it direct.
+- The daemon logs say why a connection was refused: unknown peer, no certificate, a cert
+  for another network, or no rule granting the cap.
+- `x cert show` prints this machine's certificate and whether it's valid.

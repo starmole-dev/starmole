@@ -1,0 +1,106 @@
+`x` connects your machines to each other directly, wherever they are, by public key. Shells,
+commands, port forwards, a SOCKS proxy and an optional tun device, between machines behind
+NAT, without opening ports or running a VPN server. I built it to reach my workstation
+from home and the other way around.
+
+```console
+$ x status
+node    3b6f0d2e8c41a7e95d0c2f6b8e1a4d7c9f3b5e2a8d6c1f4e7b9a2d5c8e1f3a6b
+network 9a41c7f2b0e6d3a8c5f1b7e4d2a9c6f3b8e5d1a7c4f2b9e6d3a8c5f1b7e4d2a9
+workstation  51f8a2c9e3  direct 192.168.20.31:41641 (6.8ms)
+mac          c07e4b1d9a  relay https://euc1-1.relay.n0.iroh.link./ (31.2ms)
+
+$ x shell workstation
+john@workstation:~$
+
+$ x exec workstation uptime
+ 09:41:02 up 12 days,  3:14,  2 users,  load average: 0.31, 0.40, 0.38
+
+$ rsync -av -e "x exec" ./notes/ workstation:notes/
+```
+
+Each machine has a key, and that key is its address. Connections are QUIC over
+[iroh](https://iroh.computer): they start through a relay and switch to a direct path once
+hole punching works. Who may connect, and to what, is decided by certificates that your
+network's key signs, so adding a machine doesn't mean editing every other machine's config.
+
+## What it does
+
+- `x shell` and `x exec`: an interactive shell or a single command on another machine, with
+  ssh agent forwarding (`-A`). `x exec` works anywhere ssh's exec mode does: rsync, git, scp.
+- `x forward` and `x socks`: local port forwards and a SOCKS5 proxy through a peer, one-off
+  or always on.
+- `x up`: a tun device with an IPv6 address per machine (and IPv4 if you want), so normal
+  programs can reach peers. Peers can expose subnets behind them.
+- Invites: `x invite` on one machine, `x join` on the new one. Certificates renew
+  themselves, and `x revoke` cuts a machine off everywhere within seconds.
+- Access rules by tag, group, user or name: `[[allow]] from = ["tag:admin"] caps = ["shell"]`.
+
+## Install
+
+There are no releases yet; build it from this repository with Rust 1.91 or later:
+
+```bash
+cargo build --release -p tailormesh-cli
+install -m 755 target/release/x ~/.local/bin/x
+```
+
+The repo has a [devenv](https://devenv.sh) environment. In it, `build-static` builds a
+static Linux binary you can copy to any x86_64 Linux machine.
+
+Linux and macOS work. The tun device needs `CAP_NET_ADMIN` on Linux and root on macOS;
+everything else runs as your user.
+
+## Try it
+
+On the first machine, which will hold the network key:
+
+```bash
+x init                                   # this machine's key
+x net init                               # the network's key; prints the network id
+```
+
+Put the network id in `~/.config/x/config.toml`:
+
+```toml
+[network]
+id = "9a41c7f2b0..."
+```
+
+Start the daemon (or use the [systemd](contrib/systemd/x.service) or
+[launchd](contrib/launchd/x.plist) files), give this machine a certificate, and invite another:
+
+```bash
+x daemon &
+x net sign --name home --tags admin | x cert install -
+x reload
+x invite --name workstation --tags server
+```
+
+On the other machine, after `x init` and starting its daemon:
+
+```bash
+x join x1:4ba8edda...
+```
+
+Then let admins in on the workstation by adding to its `config.toml` and running `x reload`:
+
+```toml
+[[allow]]
+from = ["tag:admin"]
+caps = ["shell", "exec", "forward"]
+```
+
+`x shell workstation` from home now works. [docs/setup.md](docs/setup.md) walks through a
+full setup, including the tun device, macOS and taking over from `[[peer]]` entries.
+
+## Docs
+
+- [Setting up a network](docs/setup.md): install, invites, access rules, tun, macOS.
+- [How it works](docs/how-it-works.md): keys, NAT traversal, certificates, revocation.
+- [Configuration](docs/config.md): every `config.toml` setting.
+
+## Status
+
+Early, and used daily by me on a few machines. The wire protocols may still change between
+versions, so update all machines together.
