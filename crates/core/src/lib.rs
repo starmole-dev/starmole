@@ -9,6 +9,7 @@ pub mod endpoint;
 pub mod forward;
 pub mod framing;
 pub mod guard;
+pub mod hex;
 pub mod keyfile;
 pub mod membership;
 pub mod network;

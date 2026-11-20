@@ -8,6 +8,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use iroh::SecretKey;
 
+use crate::hex;
+
 /// Writes `key` to a new file at `path`. Fails if the file already exists.
 pub fn write_new(path: &Path, key: &SecretKey) -> Result<()> {
     if let Some(dir) = path.parent() {
@@ -19,7 +21,7 @@ pub fn write_new(path: &Path, key: &SecretKey) -> Result<()> {
         .mode(0o600)
         .open(path)
         .with_context(|| format!("creating {}", path.display()))?;
-    writeln!(file, "{}", hex(&key.to_bytes()))?;
+    writeln!(file, "{}", hex::encode(&key.to_bytes()))?;
     file.sync_all()?;
     Ok(())
 }
@@ -56,10 +58,6 @@ pub fn load_or_create(path: &Path) -> Result<(SecretKey, bool)> {
         }
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

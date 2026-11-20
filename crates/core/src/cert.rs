@@ -12,6 +12,7 @@ use ipnet::IpNet;
 use iroh::{EndpointId, PublicKey, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
+use crate::hex;
 use crate::network::NetworkId;
 
 const CERT_DOMAIN: &[u8] = b"x/cert/v1";
@@ -210,24 +211,16 @@ pub struct Chain {
 impl Chain {
     /// The chain as one line of text, for files and pasting.
     pub fn to_text(&self) -> String {
-        let hex: String = self.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
-        format!("{TEXT_PREFIX}{hex}")
+        format!("{TEXT_PREFIX}{}", hex::encode(&self.to_bytes()))
     }
 
     pub fn from_text(text: &str) -> Result<Self, CertError> {
         let malformed = |what: &str| CertError::Malformed(what.into());
-        let hex = text
+        let text = text
             .trim()
             .strip_prefix(TEXT_PREFIX)
             .ok_or_else(|| malformed("missing xcert1: prefix"))?;
-        if !hex.is_ascii() || hex.len() % 2 != 0 {
-            return Err(malformed("not hex"));
-        }
-        let bytes = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-            .collect::<Result<Vec<u8>, _>>()
-            .map_err(|_| malformed("not hex"))?;
+        let bytes = hex::decode(text).ok_or_else(|| malformed("not hex"))?;
         Self::from_bytes(&bytes)
     }
 
