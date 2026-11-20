@@ -55,7 +55,7 @@ rule that matches it; nothing matches by default.
 |---|---|
 | `from` | Selectors, any of which may match: `tag:server`, `group:ops`, `user:alice@example.com`, `name:workstation`, or `node:<node id>`. |
 | `caps` | `shell`, `exec`, `forward`, `tun`. `shell` includes `exec`. |
-| `as` | Local users shells and commands may run as, when the daemon runs as root. The first is the default; `x shell deploy@host` picks another. Root only if listed. A daemon running as a normal user runs everything as itself and ignores this. |
+| `as` | Local users shells and commands may run as, when the daemon runs as root. The first is the default; `x shell deploy@host` picks another. Root is allowed only when listed, as in `as = ["root"]`. A daemon running as a normal user runs everything as itself and ignores this. |
 
 `[[allow]]` needs `[network] id`.
 

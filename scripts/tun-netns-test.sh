@@ -276,6 +276,13 @@ if [[ $TUN_TEST_USERS == 1 ]]; then
   if out=$(xa exec root@c id -un 2>&1); then fail "exec as root allowed: $out"; fi
   [[ $out == *"may not run as root"* ]] || fail "exec as root: $out"
   pass "root refused unless listed"
+  sed -i 's/^as = \["tester"\]$/as = ["tester", "root"]/' "$tmp/c/config.toml"
+  xc reload >/dev/null 2>&1 || fail "c reload with root in as"
+  out=$(xa exec root@c id -u 2>&1) || fail "exec as listed root: $out"
+  [[ $out == 0 ]] || fail "exec as listed root ran as: $out"
+  out=$(xa exec c id -un 2>&1) || fail "exec as default: $out"
+  [[ $out == tester ]] || fail "default user changed to: $out"
+  pass "root allowed once listed, first entry stays the default"
   out=$(xa shell tester@c -- id -un </dev/null 2>&1) || fail "shell as tester: $out"
   [[ $out == tester* ]] || fail "shell ran as: $out"
   pass "shell sessions run as tester too"

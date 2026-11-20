@@ -72,8 +72,10 @@ request is checked: a shell needs `shell`, a forward needs `forward` and a targe
 
 A daemon running as a normal user runs shells and commands as itself. One running as root
 runs them as a local user from the `as` list of the rule that granted them, and refuses
-when there is none. It switches user in the child process before the shell starts, the way
-sshd does, and the socket it opens for agent forwarding belongs to that user.
+when there is none. Root is one of those users only when a rule lists it. It switches
+user in the child process before the shell starts, the way sshd does, starting in the
+user's home directory, or `/` if they can't enter it. The socket it opens for agent
+forwarding belongs to that user.
 
 ## Joining
 

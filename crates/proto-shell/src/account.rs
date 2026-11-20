@@ -3,7 +3,7 @@
 //! the `as` lists that granted the session, and never as root unless one lists it.
 
 use std::ffi::{CStr, CString, OsString};
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -163,13 +163,6 @@ impl Runner {
         }
     }
 
-    fn home(&self) -> Option<PathBuf> {
-        match self {
-            Self::Inherit => std::env::var_os("HOME").map(PathBuf::from),
-            Self::Switch(account) => Some(account.home.clone()),
-        }
-    }
-
     /// A command for the user's shell, in their home directory, running as them.
     /// `login` starts it as a login shell (`-sh`), as for an interactive session.
     pub fn shell_command(&self, login: bool) -> Result<Command> {
@@ -181,11 +174,13 @@ impl Runner {
             arg0.push(name);
             cmd.arg0(arg0);
         }
-        if let Some(home) = self.home() {
-            cmd.current_dir(home);
-        }
-        if let Self::Switch(account) = self {
-            switch_user(&mut cmd, account)?;
+        match self {
+            Self::Inherit => {
+                if let Some(home) = std::env::var_os("HOME") {
+                    cmd.current_dir(home);
+                }
+            }
+            Self::Switch(account) => switch_user(&mut cmd, account)?,
         }
         Ok(cmd)
     }
@@ -199,7 +194,8 @@ impl Runner {
     }
 }
 
-/// Makes `cmd` run as `account` with a fresh environment.
+/// Makes `cmd` run as `account` with a fresh environment, in their home directory, or in
+/// `/` when they can't enter it (as sshd does).
 fn switch_user(cmd: &mut Command, account: &Account) -> Result<()> {
     let groups = account.groups()?;
     let path = std::env::var_os("PATH")
@@ -212,6 +208,7 @@ fn switch_user(cmd: &mut Command, account: &Account) -> Result<()> {
         .env("SHELL", &account.shell)
         .env("PATH", path);
     let (uid, gid) = (account.uid, account.gid);
+    let home = CString::new(account.home.as_os_str().as_bytes())?;
     // SAFETY: only async-signal-safe calls, on data prepared before the fork.
     unsafe {
         cmd.pre_exec(move || {
@@ -223,6 +220,10 @@ fn switch_user(cmd: &mut Command, account: &Account) -> Result<()> {
                 || libc::setgid(gid) != 0
                 || libc::setuid(uid) != 0
             {
+                return Err(std::io::Error::last_os_error());
+            }
+            // After switching, so it's the user's access that counts.
+            if libc::chdir(home.as_ptr()) != 0 && libc::chdir(c"/".as_ptr()) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
