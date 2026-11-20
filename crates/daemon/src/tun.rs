@@ -15,7 +15,12 @@ use tailormesh_proto_tun::{ALPN, TunServer};
 use crate::Inner;
 use crate::ipc::{TunLink, TunRoute, TunStatus};
 
-pub(crate) const DEVICE_NAME: &str = "x0";
+/// macOS only allows `utunN` names and picks one itself.
+const DEVICE_NAME: Option<&str> = if cfg!(target_os = "macos") {
+    None
+} else {
+    Some("x0")
+};
 
 struct Running {
     engine: Arc<Engine>,
@@ -81,7 +86,7 @@ impl Tun {
             .collect();
         let inner = daemon.this.clone();
         let (device, from_device, to_device) = device::open(&DeviceConfig {
-            name: DEVICE_NAME.into(),
+            name: DEVICE_NAME.map(String::from),
             overlay,
             ipv4,
         })?;
@@ -101,7 +106,7 @@ impl Tun {
                         inner.connection(peer, ALPN).await
                     })
                 }),
-                on_route: device::kernel_routes(device.index, ipv4)?,
+                on_route: device::kernel_routes(&device, ipv4)?,
                 max_datagram: None,
                 own_udp_ports,
             },
@@ -110,7 +115,7 @@ impl Tun {
         );
         drop(config);
         self.server.set(Some(engine.clone()));
-        tracing::info!(device = DEVICE_NAME, %overlay, ?ipv4, "tun up");
+        tracing::info!(device = %device.name, %overlay, ?ipv4, "tun up");
         *self.lock() = Some(Running {
             engine,
             device,

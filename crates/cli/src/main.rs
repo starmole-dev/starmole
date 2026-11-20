@@ -27,7 +27,7 @@ struct Cli {
     #[arg(long, global = true, env = "X_CONFIG_DIR")]
     config_dir: Option<PathBuf>,
 
-    /// Daemon socket [default: $XDG_RUNTIME_DIR/x/daemon.sock]
+    /// Daemon socket [default: $XDG_RUNTIME_DIR/x/daemon.sock, or ~/.local/state/x/daemon.sock]
     #[arg(long, global = true, env = "X_SOCKET")]
     socket: Option<PathBuf>,
 
@@ -73,7 +73,7 @@ enum Command {
         /// Forward your ssh agent (SSH_AUTH_SOCK) to the session
         #[arg(short = 'A', long)]
         forward_agent: bool,
-        /// Peer alias or node id
+        /// Peer name or node id
         peer: String,
         /// Command to run instead of an interactive shell
         #[arg(last = true)]
@@ -85,7 +85,7 @@ enum Command {
         /// Forward your ssh agent (SSH_AUTH_SOCK) to the command
         #[arg(short = 'A', long)]
         forward_agent: bool,
-        /// Peer alias or node id
+        /// Peer name or node id
         peer: String,
         /// Command and arguments, joined with spaces and run by the remote shell
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -94,7 +94,7 @@ enum Command {
     /// Forward a local port to a destination behind a peer, until interrupted. For
     /// always-on forwards, use `forward = [...]` on the peer in config.toml.
     Forward {
-        /// Peer alias or node id
+        /// Peer name or node id
         peer: String,
         /// `[BIND:]LPORT:HOST:RPORT`, as in ssh -L. HOST is resolved by the peer.
         spec: LocalForward,
@@ -102,13 +102,13 @@ enum Command {
     /// Run a SOCKS5 proxy through a peer, until interrupted. For an always-on proxy,
     /// use `socks = "1080"` on the peer in config.toml.
     Socks {
-        /// Peer alias or node id
+        /// Peer name or node id
         peer: String,
         /// Port or address to listen on
         #[arg(long, default_value = "1080")]
         listen: SocksListen,
     },
-    /// Bring up the tun device (x0) with this node's overlay address
+    /// Bring up the tun device (x0, or utunN on macOS) with this node's overlay address
     Up,
     /// Take the tun device down
     Down,
@@ -118,7 +118,7 @@ enum Command {
     Status,
     /// Measure round-trip time to a peer and show the path in use
     Ping {
-        /// Peer alias or node id
+        /// Peer name or node id
         peer: String,
         /// Number of pings
         #[arg(short, long, default_value_t = 5)]

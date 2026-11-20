@@ -9,13 +9,15 @@ anyhow.workspace = true
 bytes.workspace = true
 ipnet.workspace = true
 iroh.workspace = true
-rtnetlink.workspace = true
 serde.workspace = true
 tailormesh-core.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tun-rs.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rtnetlink.workspace = true
 
 [dev-dependencies]
 tailormesh-core = { workspace = true, features = ["test-support"] }

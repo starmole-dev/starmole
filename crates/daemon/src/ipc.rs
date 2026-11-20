@@ -120,10 +120,15 @@ pub struct TunRoute {
     pub peer: String,
 }
 
-/// `$XDG_RUNTIME_DIR/x/daemon.sock`.
+/// `$XDG_RUNTIME_DIR/x/daemon.sock`, or `~/.local/state/x/daemon.sock` where there is no
+/// `XDG_RUNTIME_DIR`, as on macOS. Daemons started by launchd see the same home as a
+/// terminal, but not always the same temporary directory.
 pub fn default_socket_path() -> Result<PathBuf> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
-    Ok(PathBuf::from(dir).join("x").join("daemon.sock"))
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir).join("x").join("daemon.sock"));
+    }
+    let home = std::env::var_os("HOME").context("neither XDG_RUNTIME_DIR nor HOME is set")?;
+    Ok(PathBuf::from(home).join(".local/state/x/daemon.sock"))
 }
 
 /// Sends `request` and returns the daemon's response along with the socket, which is

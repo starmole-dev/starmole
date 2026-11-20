@@ -1,127 +1,21 @@
-//! The real tun device, and kernel routes for subnets peers expose. Needs
-//! `CAP_NET_ADMIN`.
+//! Kernel routes over netlink, on Linux.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use bytes::{Bytes, BytesMut};
 use ipnet::IpNet;
 use rtnetlink::RouteMessageBuilder;
 use rtnetlink::packet_route::route::RouteMessage;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 use crate::engine::{RouteEvent, RouteHook};
-use crate::frag::{HEADROOM, Packet};
-
-/// IPv6's minimum MTU, so the inner packet fits a datagram on nearly every path.
-pub const MTU: u16 = 1280;
-/// The overlay network's prefix length; the kernel routes the whole network to the
-/// device once the address is assigned.
-const OVERLAY_PREFIX: u8 = 48;
-/// Read size: the MTU plus slack.
-const MAX_READ: usize = MTU as usize + 64;
-/// Size of the buffers packets are read into, many packets each.
-const ARENA: usize = 256 * 1024;
-
-pub struct DeviceConfig {
-    pub name: String,
-    pub overlay: Ipv6Addr,
-    pub ipv4: Option<Ipv4Addr>,
-}
-
-/// An open tun device. Removed from the system when dropped.
-pub struct Device {
-    pub name: String,
-    pub index: u32,
-    tasks: Vec<JoinHandle<()>>,
-}
-
-impl Device {
-    /// Stops reading and writing and waits until the device is gone, so one with the same
-    /// name can be opened right after.
-    pub async fn close(mut self) {
-        for task in self.tasks.drain(..) {
-            task.abort();
-            let _ = task.await;
-        }
-    }
-}
-
-impl Drop for Device {
-    fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-    }
-}
-
-/// Opens the device and returns it with the packets read from it and a sender for
-/// packets to write to it.
-pub fn open(
-    config: &DeviceConfig,
-) -> Result<(Device, mpsc::Receiver<Packet>, mpsc::Sender<Bytes>)> {
-    let mut builder = tun_rs::DeviceBuilder::new()
-        .name(&config.name)
-        .mtu(MTU)
-        .ipv6(config.overlay, OVERLAY_PREFIX);
-    if let Some(ip) = config.ipv4 {
-        builder = builder.ipv4(ip, 32u8, None);
-    }
-    let device = Arc::new(builder.build_async().with_context(|| {
-        format!(
-            "creating tun device {} (needs CAP_NET_ADMIN, e.g. sudo setcap cap_net_admin+ep $(which x))",
-            config.name
-        )
-    })?);
-    let index = device.if_index().context("reading the tun device index")?;
-
-    let (from_device_tx, from_device) = mpsc::channel(256);
-    let (to_device, mut to_device_rx) = mpsc::channel::<Bytes>(256);
-    let reader = {
-        let device = device.clone();
-        tokio::spawn(async move {
-            // Packets are read straight into a shared buffer, after HEADROOM spare bytes,
-            // and split off it; a new buffer is allocated when this one runs out.
-            let mut arena = BytesMut::new();
-            loop {
-                if arena.len() < HEADROOM + MAX_READ {
-                    arena = BytesMut::zeroed(ARENA);
-                }
-                let Ok(n) = device.recv(&mut arena[HEADROOM..HEADROOM + MAX_READ]).await else {
-                    break;
-                };
-                let packet = Packet::from_headroom(arena.split_to(HEADROOM + n));
-                if from_device_tx.send(packet).await.is_err() {
-                    break;
-                }
-            }
-        })
-    };
-    let writer = tokio::spawn(async move {
-        while let Some(packet) = to_device_rx.recv().await {
-            if let Err(e) = device.send(&packet).await {
-                tracing::debug!("tun write failed: {e}");
-            }
-        }
-    });
-    Ok((
-        Device {
-            name: config.name.clone(),
-            index,
-            tasks: vec![reader, writer],
-        },
-        from_device,
-        to_device,
-    ))
-}
 
 /// Installs and removes kernel routes through the device with index `device` over
 /// netlink, in this process, so a capability granted to the binary is enough. IPv4
 /// routes use `ipv4` as their preferred source, so replies come back to this node.
 /// Changes are applied in order.
-pub fn kernel_routes(device: u32, ipv4: Option<Ipv4Addr>) -> Result<RouteHook> {
+pub(super) fn kernel_routes(device: u32, ipv4: Option<Ipv4Addr>) -> Result<RouteHook> {
     let (connection, handle, _) =
         rtnetlink::new_connection().context("opening a netlink socket")?;
     tokio::spawn(connection);
