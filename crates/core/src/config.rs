@@ -80,6 +80,9 @@ pub struct Config {
     pub expose: ExposeConfig,
     #[serde(default)]
     pub tun: TunConfig,
+    /// Capabilities granted by certificate claims.
+    #[serde(default)]
+    pub allow: Vec<AllowRule>,
 }
 
 impl Config {
@@ -130,6 +133,9 @@ impl Config {
             if !listens.insert(addr) {
                 bail!("peer {peer:?}: {addr} is used by more than one forward");
             }
+        }
+        if !self.allow.is_empty() && self.network.id.is_none() {
+            bail!("[[allow]] needs [network] id, which certificates are checked against");
         }
         if self.tun.enable && self.network.id.is_none() {
             bail!("[tun] enable needs [network] id, which overlay addresses are derived from");
@@ -286,11 +292,114 @@ pub enum CapName {
     Tun,
 }
 
+/// An `[[allow]]` rule: peers whose certificate matches any selector in `from` get
+/// `caps`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AllowRule {
+    pub from: Vec<Selector>,
+    pub caps: Vec<CapName>,
+}
+
+/// Matches certificate claims: `tag:server`, `group:ops`, `user:alice@corp`,
+/// `name:laptop` or `node:<id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selector {
+    Tag(String),
+    Group(String),
+    User(String),
+    Name(String),
+    Node(EndpointId),
+}
+
+impl FromStr for Selector {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (kind, value) = s
+            .split_once(':')
+            .filter(|(_, value)| !value.is_empty())
+            .ok_or_else(|| format!("selector {s:?} should look like tag:server"))?;
+        let value = value.to_string();
+        Ok(match kind {
+            "tag" => Self::Tag(value),
+            "group" => Self::Group(value),
+            "user" => Self::User(value),
+            "name" => Self::Name(value),
+            "node" => Self::Node(
+                value
+                    .parse()
+                    .map_err(|_| format!("selector {s:?}: not a node id"))?,
+            ),
+            other => {
+                return Err(format!(
+                    "selector {s:?}: unknown kind {other:?} (use tag, group, user, name or node)"
+                ));
+            }
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for Selector {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use iroh::SecretKey;
 
     use super::*;
+
+    #[test]
+    fn allow_rules_parse() {
+        let n = node();
+        let c = Config::parse(&format!(
+            "[network]\nid = \"{}\"\n\n\
+             [[allow]]\nfrom = [\"tag:server\", \"group:ops\", \"user:alice@corp\", \"name:laptop\", \"node:{n}\"]\ncaps = [\"shell\", \"exec\"]\n",
+            node()
+        ))
+        .unwrap();
+        assert_eq!(c.allow.len(), 1);
+        assert_eq!(
+            c.allow[0].from,
+            vec![
+                Selector::Tag("server".into()),
+                Selector::Group("ops".into()),
+                Selector::User("alice@corp".into()),
+                Selector::Name("laptop".into()),
+                Selector::Node(n),
+            ]
+        );
+        assert_eq!(c.allow[0].caps, vec![CapName::Shell, CapName::Exec]);
+    }
+
+    #[test]
+    fn bad_selectors_are_rejected() {
+        let net = node();
+        for (selector, expected) in [
+            ("server", "should look like"),
+            ("tag:", "should look like"),
+            ("role:admin", "unknown kind"),
+            ("node:nope", "not a node id"),
+        ] {
+            let err = Config::parse(&format!(
+                "[network]\nid = \"{net}\"\n[[allow]]\nfrom = [\"{selector}\"]\ncaps = []\n"
+            ))
+            .unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{selector}: {err:#}");
+        }
+    }
+
+    #[test]
+    fn allow_rules_need_a_network() {
+        let err =
+            Config::parse("[[allow]]\nfrom = [\"tag:server\"]\ncaps = [\"shell\"]\n").unwrap_err();
+        assert!(err.to_string().contains("[network] id"), "{err}");
+    }
 
     fn node() -> EndpointId {
         SecretKey::generate().public()

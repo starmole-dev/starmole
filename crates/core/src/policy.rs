@@ -3,12 +3,15 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::net::SocketAddr;
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ipnet::IpNet;
 
 use crate::EndpointId;
-use crate::config::{CapName, Config};
+use crate::cert::{self, CertError, Chain, MAX_SKEW, Member, Revocations};
+use crate::config::{AllowRule, CapName, Config, Selector};
 use crate::forward::ExposeRule;
+use crate::network::NetworkId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Capability {
@@ -26,6 +29,24 @@ pub trait Policy: Send + Sync + Debug + 'static {
 
     /// Whether `peer` may use `cap`. Implies [`Policy::is_member`].
     fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool;
+}
+
+/// Whether holding the caps `has` grants `cap`, given what this node exposes.
+fn grants(
+    has: impl Fn(CapName) -> bool,
+    cap: &Capability,
+    expose: &[ExposeRule],
+    routes: &[IpNet],
+) -> bool {
+    match cap {
+        Capability::Shell => has(CapName::Shell),
+        Capability::Exec => has(CapName::Exec) || has(CapName::Shell),
+        Capability::Forward(addr) => {
+            has(CapName::Forward) && expose.iter().any(|rule| rule.allows(addr))
+        }
+        Capability::Tun => has(CapName::Tun),
+        Capability::Route(net) => has(CapName::Tun) && routes.iter().any(|r| r.contains(net)),
+    }
 }
 
 /// Phase 1 policy: the `[[peer]]` entries in `config.toml`, plus `[expose]` for forwards.
@@ -59,17 +80,140 @@ impl Policy for AllowlistPolicy {
         let Some(caps) = self.peers.get(peer) else {
             return false;
         };
-        match cap {
-            Capability::Shell => caps.contains(&CapName::Shell),
-            Capability::Exec => caps.contains(&CapName::Exec) || caps.contains(&CapName::Shell),
-            Capability::Forward(addr) => {
-                caps.contains(&CapName::Forward) && self.expose.iter().any(|rule| rule.allows(addr))
-            }
-            Capability::Tun => caps.contains(&CapName::Tun),
-            Capability::Route(net) => {
-                caps.contains(&CapName::Tun) && self.routes.iter().any(|r| r.contains(net))
-            }
+        grants(|c| caps.contains(&c), cap, &self.expose, &self.routes)
+    }
+}
+
+struct Verified {
+    chain: Chain,
+    member: Member,
+    /// When the earliest cert in the chain expires.
+    not_after: u64,
+}
+
+/// Peers' verified certificate chains, by node.
+#[derive(Default)]
+pub struct CertCache(RwLock<HashMap<EndpointId, Verified>>);
+
+impl Debug for CertCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CertCache")
+            .field(&self.read().len())
+            .finish()
+    }
+}
+
+impl CertCache {
+    /// Verifies `chain` for `peer` and remembers it. Replaces what was held for `peer`.
+    pub fn insert(
+        &self,
+        chain: Chain,
+        network: &NetworkId,
+        peer: &EndpointId,
+        now: u64,
+        revocations: &Revocations,
+    ) -> Result<Member, CertError> {
+        let member = chain.verify(network, peer, now, revocations)?.clone();
+        let not_after = chain
+            .issuer
+            .iter()
+            .map(|issuer| issuer.body.not_after)
+            .fold(chain.member.body.not_after, u64::min);
+        let verified = Verified {
+            chain,
+            member: member.clone(),
+            not_after,
+        };
+        self.write().insert(*peer, verified);
+        Ok(member)
+    }
+
+    /// Runs `f` on `peer`'s claims, if it has a chain that hasn't expired at `now`.
+    pub fn with_member<T>(
+        &self,
+        peer: &EndpointId,
+        now: u64,
+        f: impl FnOnce(&Member) -> T,
+    ) -> Option<T> {
+        let held = self.read();
+        let verified = held.get(peer)?;
+        (now <= verified.not_after.saturating_add(MAX_SKEW)).then(|| f(&verified.member))
+    }
+
+    /// `peer`'s chain, for handing on to others.
+    pub fn chain(&self, peer: &EndpointId) -> Option<Chain> {
+        self.read().get(peer).map(|v| v.chain.clone())
+    }
+
+    /// Drops chains that no longer verify, after a revocation list or the network
+    /// changed.
+    pub fn revalidate(&self, network: &NetworkId, now: u64, revocations: &Revocations) {
+        self.write().retain(|peer, verified| {
+            verified
+                .chain
+                .verify(network, peer, now, revocations)
+                .is_ok()
+        });
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, HashMap<EndpointId, Verified>> {
+        self.0.read().expect("cert cache lock poisoned")
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, HashMap<EndpointId, Verified>> {
+        self.0.write().expect("cert cache lock poisoned")
+    }
+}
+
+impl Selector {
+    fn matches(&self, peer: &EndpointId, member: &Member) -> bool {
+        match self {
+            Selector::Tag(tag) => member.tags.contains(tag),
+            Selector::Group(group) => member.groups.contains(group),
+            Selector::User(user) => member.user.as_ref() == Some(user),
+            Selector::Name(name) => member.name == *name,
+            Selector::Node(node) => node == peer,
         }
+    }
+}
+
+/// Grants caps by `[[allow]]` rules matched against peers' verified certificates. Any
+/// peer with a valid certificate is a member; caps need a matching rule.
+#[derive(Debug)]
+pub struct CertPolicy {
+    rules: Vec<AllowRule>,
+    expose: Vec<ExposeRule>,
+    routes: Vec<IpNet>,
+    certs: Arc<CertCache>,
+}
+
+impl CertPolicy {
+    pub fn from_config(config: &Config, certs: Arc<CertCache>) -> Self {
+        Self {
+            rules: config.allow.clone(),
+            expose: config.expose.forward.clone(),
+            routes: config.expose.routes.clone(),
+            certs,
+        }
+    }
+}
+
+impl Policy for CertPolicy {
+    fn is_member(&self, peer: &EndpointId) -> bool {
+        self.certs.with_member(peer, cert::now(), |_| ()).is_some()
+    }
+
+    fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
+        self.certs
+            .with_member(peer, cert::now(), |member| {
+                let has = |c: CapName| {
+                    self.rules.iter().any(|rule| {
+                        rule.caps.contains(&c) && rule.from.iter().any(|s| s.matches(peer, member))
+                    })
+                };
+                grants(has, cap, &self.expose, &self.routes)
+            })
+            .unwrap_or(false)
     }
 }
 
@@ -207,5 +351,205 @@ mod tests {
         assert!(!p.authorize(&tun, &route("10.0.0.1/32")));
         assert!(!p.authorize(&shell, &Capability::Tun));
         assert!(!p.authorize(&shell, &route("192.168.1.10/32")));
+    }
+
+    mod certs {
+        use super::*;
+        use crate::cert::{Cert, CertBody, Claims, RevocationBody, RevocationList, Revoked};
+
+        struct Net {
+            key: SecretKey,
+            id: NetworkId,
+            certs: Arc<CertCache>,
+        }
+
+        fn net() -> Net {
+            let key = SecretKey::generate();
+            let id = NetworkId::new(key.public());
+            Net {
+                key,
+                id,
+                certs: Arc::default(),
+            }
+        }
+
+        fn chain(net: &Net, node: EndpointId, member: Member, not_before: u64, ttl: u64) -> Chain {
+            let body = CertBody::new(
+                net.id,
+                net.key.public(),
+                node,
+                not_before,
+                ttl,
+                Claims::Member(member),
+            );
+            Chain {
+                member: Cert::sign(body, &net.key).unwrap(),
+                issuer: None,
+            }
+        }
+
+        /// A node holding a day-long cert with `member`'s claims, verified into the cache.
+        fn admit(net: &Net, member: Member) -> EndpointId {
+            let node = node();
+            let now = cert::now();
+            let chain = chain(net, node, member, now - 60, 86_400);
+            let revocations = Revocations::new(net.id);
+            net.certs
+                .insert(chain, &net.id, &node, now, &revocations)
+                .unwrap();
+            node
+        }
+
+        fn policy(net: &Net, rules: &str) -> CertPolicy {
+            let config = Config::parse(&format!(
+                "[network]\nid = \"{}\"\n{rules}\n[expose]\nforward = [\"127.0.0.1:22\"]\nroutes = [\"192.168.1.0/24\"]\n",
+                net.id
+            ))
+            .unwrap();
+            CertPolicy::from_config(&config, net.certs.clone())
+        }
+
+        fn tagged(tags: &[&str]) -> Member {
+            Member {
+                name: "n".into(),
+                tags: tags.iter().map(|t| t.to_string()).collect(),
+                ..Member::default()
+            }
+        }
+
+        #[test]
+        fn rules_match_each_kind_of_claim() {
+            let net = net();
+            let by_tag = admit(&net, tagged(&["server"]));
+            let by_group = admit(
+                &net,
+                Member {
+                    groups: vec!["ops".into()],
+                    ..tagged(&[])
+                },
+            );
+            let by_user = admit(
+                &net,
+                Member {
+                    user: Some("alice@corp".into()),
+                    ..tagged(&[])
+                },
+            );
+            let by_name = admit(
+                &net,
+                Member {
+                    name: "laptop".into(),
+                    ..tagged(&[])
+                },
+            );
+            let by_node = admit(&net, tagged(&[]));
+            let nobody = admit(&net, tagged(&["printer"]));
+            let p = policy(
+                &net,
+                &format!(
+                    "[[allow]]\nfrom = [\"tag:server\", \"group:ops\", \"user:alice@corp\", \"name:laptop\", \"node:{by_node}\"]\ncaps = [\"shell\"]\n"
+                ),
+            );
+            for peer in [by_tag, by_group, by_user, by_name, by_node] {
+                assert!(p.is_member(&peer));
+                assert!(p.authorize(&peer, &Capability::Shell));
+                assert!(p.authorize(&peer, &Capability::Exec), "shell implies exec");
+                assert!(!p.authorize(&peer, &Capability::Tun));
+            }
+            assert!(p.is_member(&nobody), "any valid cert makes a member");
+            assert!(!p.authorize(&nobody, &Capability::Shell));
+        }
+
+        #[test]
+        fn caps_add_up_across_rules() {
+            let net = net();
+            let peer = admit(
+                &net,
+                Member {
+                    groups: vec!["ops".into()],
+                    ..tagged(&["ci"])
+                },
+            );
+            let p = policy(
+                &net,
+                "[[allow]]\nfrom = [\"tag:ci\"]\ncaps = [\"exec\"]\n\
+                 [[allow]]\nfrom = [\"group:ops\"]\ncaps = [\"forward\", \"tun\"]\n",
+            );
+            assert!(p.authorize(&peer, &Capability::Exec));
+            assert!(!p.authorize(&peer, &Capability::Shell));
+            assert!(p.authorize(&peer, &Capability::Tun));
+            assert!(p.authorize(&peer, &Capability::Route("192.168.1.0/24".parse().unwrap())));
+            assert!(!p.authorize(&peer, &Capability::Route("10.0.0.0/8".parse().unwrap())));
+            let fwd = |s: &str| Capability::Forward(s.parse().unwrap());
+            assert!(p.authorize(&peer, &fwd("127.0.0.1:22")));
+            assert!(
+                !p.authorize(&peer, &fwd("127.0.0.1:23")),
+                "[expose] still applies"
+            );
+        }
+
+        #[test]
+        fn no_cert_means_nothing() {
+            let net = net();
+            let p = policy(
+                &net,
+                "[[allow]]\nfrom = [\"tag:server\"]\ncaps = [\"shell\"]\n",
+            );
+            let stranger = node();
+            assert!(!p.is_member(&stranger));
+            assert!(!p.authorize(&stranger, &Capability::Shell));
+        }
+
+        #[test]
+        fn expired_cert_stops_counting() {
+            let net = net();
+            let node = node();
+            let hour_ago = cert::now() - 3_600 - MAX_SKEW;
+            let chain = chain(&net, node, tagged(&["server"]), hour_ago - 60, 120);
+            net.certs
+                .insert(chain, &net.id, &node, hour_ago, &Revocations::new(net.id))
+                .unwrap();
+            let p = policy(
+                &net,
+                "[[allow]]\nfrom = [\"tag:server\"]\ncaps = [\"shell\"]\n",
+            );
+            assert!(!p.is_member(&node));
+            assert!(!p.authorize(&node, &Capability::Shell));
+        }
+
+        #[test]
+        fn invalid_chain_is_not_cached() {
+            let (net, other) = (net(), net());
+            let node = node();
+            let chain = chain(&other, node, tagged(&[]), cert::now() - 60, 3_600);
+            let revocations = Revocations::new(net.id);
+            assert_eq!(
+                net.certs
+                    .insert(chain, &net.id, &node, cert::now(), &revocations),
+                Err(CertError::WrongNetwork)
+            );
+            assert!(net.certs.chain(&node).is_none());
+        }
+
+        #[test]
+        fn revocation_drops_cached_chains() {
+            let net = net();
+            let (kept, revoked) = (admit(&net, tagged(&[])), admit(&net, tagged(&[])));
+            let mut revocations = Revocations::new(net.id);
+            let body = RevocationBody {
+                network: net.id,
+                serial: 1,
+                entries: vec![(Revoked::Key(revoked), cert::now() + 86_400)],
+            };
+            revocations
+                .update(RevocationList::sign(body, &net.key).unwrap())
+                .unwrap();
+            net.certs.revalidate(&net.id, cert::now(), &revocations);
+            assert!(net.certs.chain(&kept).is_some());
+            assert!(net.certs.chain(&revoked).is_none());
+            let p = policy(&net, "");
+            assert!(p.is_member(&kept));
+            assert!(!p.is_member(&revoked));
+        }
     }
 }
