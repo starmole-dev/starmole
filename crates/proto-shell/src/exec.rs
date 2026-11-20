@@ -98,7 +98,7 @@ impl ProtocolHandler for ExecServer {
     }
 }
 
-/// Runs one command over a stream pair. Requires [`Capability::Shell`].
+/// Runs one command over a stream pair. Requires [`Capability::Exec`].
 ///
 /// The command is killed if the client stops reading or the connection goes, even
 /// while its stdin is blocked on a command that doesn't read it.
@@ -116,7 +116,7 @@ where
         .context("timed out waiting for exec request")??
         .context("stream closed before exec request")?;
 
-    if !policy.authorize(&peer, &Capability::Shell) {
+    if !policy.authorize(&peer, &Capability::Exec) {
         tracing::warn!(peer = %peer.fmt_short(), "exec denied");
         write_frame(&mut send, &ShellReply::Denied).await?;
         return Ok(());

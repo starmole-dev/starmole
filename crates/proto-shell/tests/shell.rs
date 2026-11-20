@@ -280,3 +280,11 @@ async fn agent_is_forwarded_into_shell_sessions() {
     assert!(out.contains(support::KEY_COMMENT), "{out}");
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn exec_cap_does_not_grant_a_shell() {
+    let h = Harness::new(r#"["exec"]"#).await;
+    let err = h.run("echo nope", b"", no_resizes()).await.unwrap_err();
+    assert!(err.to_string().contains("denied"), "{err}");
+    h.shutdown().await;
+}

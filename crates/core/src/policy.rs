@@ -13,6 +13,8 @@ use crate::forward::ExposeRule;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Capability {
     Shell,
+    /// Running commands without a terminal. Granted by `exec` or `shell`.
+    Exec,
     Forward(SocketAddr),
     Tun,
     Route(IpNet),
@@ -59,6 +61,7 @@ impl Policy for AllowlistPolicy {
         };
         match cap {
             Capability::Shell => caps.contains(&CapName::Shell),
+            Capability::Exec => caps.contains(&CapName::Exec) || caps.contains(&CapName::Shell),
             Capability::Forward(addr) => {
                 caps.contains(&CapName::Forward) && self.expose.iter().any(|rule| rule.allows(addr))
             }
@@ -124,6 +127,20 @@ mod tests {
         let p = policy(&[(n, r#"["shell"]"#)]);
         assert!(p.authorize(&n, &Capability::Shell));
         assert!(!p.authorize(&n, &fwd()));
+    }
+
+    #[test]
+    fn exec_is_granted_by_exec_or_shell() {
+        let (e, s, f) = (node(), node(), node());
+        let p = policy(&[
+            (e, r#"["exec"]"#),
+            (s, r#"["shell"]"#),
+            (f, r#"["forward"]"#),
+        ]);
+        assert!(p.authorize(&e, &Capability::Exec));
+        assert!(!p.authorize(&e, &Capability::Shell));
+        assert!(p.authorize(&s, &Capability::Exec));
+        assert!(!p.authorize(&f, &Capability::Exec));
     }
 
     #[test]

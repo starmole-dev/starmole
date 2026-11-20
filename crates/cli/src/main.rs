@@ -137,7 +137,7 @@ enum PeerCommand {
     Add {
         name: String,
         node: EndpointId,
-        /// Capabilities to grant: shell, forward
+        /// Capabilities to grant: shell, exec, forward, tun
         #[arg(long, value_delimiter = ',')]
         caps: Vec<String>,
     },

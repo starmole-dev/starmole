@@ -281,6 +281,7 @@ pub struct TunConfig {
 #[serde(rename_all = "lowercase")]
 pub enum CapName {
     Shell,
+    Exec,
     Forward,
     Tun,
 }

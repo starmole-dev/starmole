@@ -176,7 +176,7 @@ async fn only_allowed_env_is_passed() {
 }
 
 #[tokio::test]
-async fn member_without_shell_cap_is_denied() {
+async fn member_without_exec_or_shell_cap_is_denied() {
     let h = Harness::new(r#"["forward"]"#).await;
     let err = h.exec(&["true"], vec![]).await.unwrap_err();
     assert!(err.to_string().contains("denied"), "{err}");
@@ -331,5 +331,13 @@ async fn no_agent_socket_without_forwarding() {
         .await
         .unwrap();
     assert_eq!(out.stdout, b"none\n");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn exec_cap_alone_is_enough() {
+    let h = Harness::new(r#"["exec"]"#).await;
+    let out = h.exec(&["echo", "hi"], vec![]).await.unwrap();
+    assert_eq!(out.stdout, b"hi\n");
     h.shutdown().await;
 }
