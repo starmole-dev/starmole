@@ -6,7 +6,7 @@ mod common;
 use std::time::Duration;
 
 use common::{Net, Node, Setup, exec_on, introduce, restart, spawn};
-use tailormesh_core::cert::Member;
+use tailormesh_core::cert::{Chain, Member};
 use tailormesh_core::config::Config;
 use tailormesh_core::enroll::InviteSpec;
 use tailormesh_daemon::ipc::{Request, Response};
@@ -17,6 +17,7 @@ async fn home(net: &Net, ttl: u64) -> Node {
         config: format!("[network]\nid = \"{}\"\n", net.id),
         cert: Some(&|k| net.sign_named(k, "home", &["admin"], ttl)),
         network_key: Some(&net.key),
+        ..Setup::default()
     })
     .await
 }
@@ -138,7 +139,7 @@ async fn only_the_network_key_holder_invites() {
     let member = spawn(Setup {
         config: format!("[network]\nid = \"{}\"\n", net.id),
         cert: Some(&|k| net.sign(k, &[])),
-        network_key: None,
+        ..Setup::default()
     })
     .await;
     let err = member
@@ -266,4 +267,33 @@ async fn revoked_node_is_dropped_by_every_member() {
     .await;
     // And work can't get back in with its revoked certificate.
     assert!(ping(&work, &home.id()).await.is_err());
+}
+
+#[tokio::test]
+async fn delegated_issuer_renews_its_own_certificate_with_the_root() {
+    let net = Net::new();
+    let home = home(&net, 3_600).await;
+    // May issue server* certs, but its own cert is an admin one, so it can't renew it.
+    let office = spawn(Setup {
+        config: format!(
+            "[network]\nid = \"{}\"\nissuer = \"{}\"\n",
+            net.id,
+            home.key.public()
+        ),
+        issuer_cert: Some(&|k| net.delegate(k, &["server*"])),
+        ..Setup::default()
+    })
+    .await;
+    introduce(&office, &home);
+    let cert = net.sign_named(&office.key, "office", &["admin"], 3);
+    std::fs::write(office.path().join("cert"), cert.to_text()).unwrap();
+    office.request(&Request::Reload).await.unwrap();
+
+    let first = cert_text(&office);
+    eventually("renewal by home", async || {
+        (cert_text(&office) != first).then_some(())
+    })
+    .await;
+    let renewed = Chain::from_text(&cert_text(&office)).unwrap();
+    assert!(renewed.issuer.is_none(), "signed by the network key");
 }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
-use tailormesh_core::cert::{self, Cert, CertBody, Chain, Claims, Member};
+use tailormesh_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member};
 use tailormesh_core::config::{Config, ConfigDir};
 use tailormesh_core::keyfile;
 use tailormesh_core::network::NetworkId;
@@ -32,6 +32,24 @@ impl Net {
     /// A member cert for `node`, valid for an hour.
     pub fn sign(&self, node: &SecretKey, tags: &[&str]) -> Chain {
         self.sign_named(node, "n", tags, 3_600)
+    }
+
+    /// An issuer cert for `node`, allowing `tags`, valid for a day.
+    pub fn delegate(&self, node: &SecretKey, tags: &[&str]) -> Cert {
+        let limits = IssuerLimits {
+            max_ttl: 3_600,
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            ..IssuerLimits::default()
+        };
+        let body = CertBody::new(
+            self.id,
+            self.key.public(),
+            node.public(),
+            cert::now() - 60,
+            86_400,
+            Claims::Issuer(limits),
+        );
+        Cert::sign(body, &self.key).unwrap()
     }
 
     pub fn sign_named(&self, node: &SecretKey, name: &str, tags: &[&str], ttl: u64) -> Chain {
@@ -83,6 +101,8 @@ pub struct Setup<'a> {
     pub cert: Option<&'a dyn Fn(&SecretKey) -> Chain>,
     /// Makes the node its network's issuer.
     pub network_key: Option<&'a SecretKey>,
+    /// Makes the node an issuer by delegation; given the node's key.
+    pub issuer_cert: Option<&'a dyn Fn(&SecretKey) -> Cert>,
 }
 
 /// Stops `node`'s daemon and starts a new one with the same key and directory.
@@ -114,6 +134,10 @@ pub async fn spawn(setup: Setup<'_>) -> Node {
     if let Some(network_key) = setup.network_key {
         keyfile::write_new(&dir.path().join("network.key"), network_key).unwrap();
     }
+    if let Some(issuer_cert) = setup.issuer_cert {
+        let text = issuer_cert(&key).to_issuer_text();
+        std::fs::write(dir.path().join("issuer.cert"), text).unwrap();
+    }
     std::fs::write(dir.path().join("config.toml"), &setup.config).unwrap();
     let socket = dir.path().join("daemon.sock");
     let listener = bind_socket(&socket).await.unwrap();
@@ -136,7 +160,7 @@ pub async fn start(net: &Net, cert: Option<&dyn Fn(&SecretKey) -> Chain>, extra:
     spawn(Setup {
         config: format!("[network]\nid = \"{}\"\n{extra}", net.id),
         cert,
-        network_key: None,
+        ..Setup::default()
     })
     .await
 }

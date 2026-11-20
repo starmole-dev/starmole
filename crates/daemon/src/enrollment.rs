@@ -129,22 +129,34 @@ impl Inner {
         }
     }
 
+    /// Renews with this node's own issuer if it has one and it can, or else with the
+    /// configured `[network] issuer`. A delegated issuer can't renew its own cert when
+    /// that cert claims more than its limits allow; the network key's holder can.
     async fn renew(&self, network: NetworkId, chain: Chain) -> Result<()> {
         let me = self.endpoint.id();
-        let chain = match self.issuer.get().filter(|i| i.network() == network) {
-            Some(issuer) => issuer.renew(me, &chain, cert::now())?,
-            None => {
-                let issuer = self
-                    .config
-                    .read()
-                    .expect("config lock poisoned")
-                    .network
-                    .issuer
-                    .context("no [network] issuer to renew with")?;
+        let local = self
+            .issuer
+            .get()
+            .filter(|issuer| issuer.network() == network)
+            .map(|issuer| issuer.renew(me, &chain, cert::now()));
+        let remote = self
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .network
+            .issuer
+            .filter(|issuer| *issuer != me);
+        let renewed = match (local, remote) {
+            (Some(Ok(renewed)), _) => renewed,
+            (Some(Err(e)), Some(issuer)) => {
+                tracing::debug!("own issuer can't renew this node's certificate: {e:#}");
                 enroll::renew(&self.endpoint, issuer, network, chain).await?
             }
+            (Some(Err(e)), None) => return Err(e),
+            (None, Some(issuer)) => enroll::renew(&self.endpoint, issuer, network, chain).await?,
+            (None, None) => bail!("no [network] issuer to renew with"),
         };
-        self.install(&chain).await
+        self.install(&renewed).await
     }
 
     async fn install(&self, chain: &Chain) -> Result<()> {
