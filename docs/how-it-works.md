@@ -62,7 +62,9 @@ Members also keep each other up to date over `meshknit/certsync/1`: every few mi
 daemon swaps everything it knows (all certificates and the revocation list) with a few
 other members. So a machine knows the names and addresses of members it has never talked
 to, and keeps knowing them across restarts, since it saves what it learned to
-`~/.config/meshknit/peers`.
+`~/.config/meshknit/peers`. A machine that knows no other members yet, such as a fresh one
+or one that lost that file, syncs with its issuer (`[network] issuer`) first. Every member
+does the same, so the issuer soon knows everyone and passes them on.
 
 ### Access rules
 

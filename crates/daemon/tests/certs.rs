@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Net, exec_on, introduce, start};
+use common::{Net, Node, Setup, exec_on, introduce, spawn, start};
 use meshknit_core::testing::loopback_addr;
 use meshknit_daemon::ipc::{Request, Response};
 use meshknit_proto_shell::channels::ClientForwards;
@@ -130,4 +130,73 @@ async fn reload_installs_a_new_cert() {
     let response = laptop.request(&Request::Reload).await.unwrap();
     assert_eq!(response, Response::Reloaded);
     assert_eq!(exec_on(&laptop, &server.id()).await.unwrap(), b"hi\n");
+}
+
+const ADMINS_GET_EXEC: &str = "[[allow]]\nfrom = [\"tag:admin\"]\ncaps = [\"exec\"]\n";
+
+async fn reload(node: &Node, config: &str) {
+    std::fs::write(node.path().join("config.toml"), config).unwrap();
+    assert_eq!(
+        node.request(&Request::Reload).await.unwrap(),
+        Response::Reloaded
+    );
+}
+
+/// Polls `exec_on(from, peer)` for a few seconds, until it works.
+async fn eventually_exec(from: &Node, peer: &str) {
+    let mut last = None;
+    for _ in 0..50 {
+        match exec_on(from, peer).await {
+            Ok(out) => return assert_eq!(out, b"hi\n"),
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("exec on {peer} never worked: {:#}", last.unwrap());
+}
+
+#[tokio::test]
+async fn members_with_nothing_saved_learn_each_other_from_the_issuer() {
+    let net = Net::new();
+    let issuer = spawn(Setup {
+        config: format!("[network]\nid = \"{}\"\n", net.id),
+        cert: Some(&|k| net.sign_named(k, "home", &["admin"], 3_600)),
+        network_key: Some(&net.key),
+        ..Setup::default()
+    })
+    .await;
+    let mac = start(
+        &net,
+        Some(&|k| net.sign_named(k, "mac", &["admin"], 3_600)),
+        ADMINS_GET_EXEC,
+    )
+    .await;
+    let ws = start(
+        &net,
+        Some(&|k| net.sign_named(k, "ws", &["admin"], 3_600)),
+        "",
+    )
+    .await;
+    introduce(&mac, &issuer);
+    introduce(&ws, &issuer);
+    introduce(&issuer, &mac);
+    introduce(&ws, &mac);
+    assert!(
+        exec_on(&ws, "mac").await.is_err(),
+        "ws shouldn't know mac yet"
+    );
+
+    // Told who their issuer is, each syncs with it: the issuer learns mac, then ws
+    // learns mac from the issuer.
+    let with_issuer = |extra: &str| {
+        format!(
+            "[network]\nid = \"{}\"\nissuer = \"{}\"\n{extra}",
+            net.id,
+            issuer.id()
+        )
+    };
+    reload(&mac, &with_issuer(ADMINS_GET_EXEC)).await;
+    eventually_exec(&issuer, "mac").await;
+    reload(&ws, &with_issuer("")).await;
+    eventually_exec(&ws, "mac").await;
 }

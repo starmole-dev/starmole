@@ -186,6 +186,7 @@ impl Daemon {
             config.network.id,
             own_chain(&dir, &endpoint.id(), config.network.id),
         );
+        membership.set_issuer(config.network.issuer);
 
         let issuer = enroll::Service::new(membership.clone());
         issuer.set(enrollment::load_issuer(
@@ -426,6 +427,7 @@ impl Inner {
             config.network.id,
             own_chain(&self.dir, &self.endpoint.id(), config.network.id),
         );
+        self.membership.set_issuer(config.network.issuer);
         self.cert_changed.notify_one();
         if self.issuer.get().map(|issuer| issuer.network()) != config.network.id {
             self.issuer.set(enrollment::load_issuer(

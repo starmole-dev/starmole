@@ -81,6 +81,9 @@ struct Inner {
     saved: AtomicU64,
     /// Where the next sync round starts in the sorted member list.
     next: AtomicUsize,
+    /// The node that renews this one's certificate, from `[network] issuer`. It knows every
+    /// member, so rounds include it until its own certificate is known.
+    issuer: Mutex<Option<EndpointId>>,
     sync_now: Arc<Notify>,
 }
 
@@ -114,6 +117,7 @@ impl Membership {
             failed: Mutex::default(),
             saved: AtomicU64::new(0),
             next: AtomicUsize::new(0),
+            issuer: Mutex::default(),
             sync_now: Arc::default(),
         }))
     }
@@ -206,6 +210,16 @@ impl Membership {
         self.save_if_changed();
     }
 
+    /// Sets the issuer to sync with while this node doesn't know it as a member yet, as
+    /// after a start with nothing saved. Syncs soon when it changes.
+    pub fn set_issuer(&self, issuer: Option<EndpointId>) {
+        let mut current = self.0.issuer.lock().expect("membership lock poisoned");
+        if *current != issuer {
+            *current = issuer;
+            self.sync_soon();
+        }
+    }
+
     /// Starts a sync round now instead of at the next interval.
     pub fn sync_soon(&self) {
         self.0.sync_now.notify_one();
@@ -240,9 +254,11 @@ impl Membership {
         Ok(())
     }
 
-    async fn sync_round(&self) {
+    /// Returns whether to try again soon: the issuer couldn't be reached and no other
+    /// member is known.
+    async fn sync_round(&self) -> bool {
         if self.own().is_none() {
-            return;
+            return false;
         }
         let me = self.0.endpoint.id();
         let mut members: Vec<EndpointId> = self
@@ -253,8 +269,17 @@ impl Membership {
             .map(|(peer, _)| peer)
             .filter(|peer| *peer != me)
             .collect();
+        let issuer = *self.0.issuer.lock().expect("membership lock poisoned");
+        if let Some(issuer) = issuer.filter(|i| *i != me && !members.contains(i))
+            && let Err(e) = self.sync_with(issuer).await
+        {
+            tracing::debug!(peer = %issuer.fmt_short(), "sync with the issuer failed: {e:#}");
+            if members.is_empty() {
+                return true;
+            }
+        }
         if members.is_empty() {
-            return;
+            return false;
         }
         members.sort();
         let start = self.0.next.fetch_add(SYNC_FANOUT, Ordering::Relaxed);
@@ -264,6 +289,7 @@ impl Membership {
                 tracing::debug!(peer = %peer.fmt_short(), "sync failed: {e:#}");
             }
         }
+        false
     }
 
     /// Everything this node knows, own chain included, if it may share it.
@@ -460,11 +486,12 @@ async fn sync_loop(inner: Weak<Inner>) {
             return;
         };
         let membership = Membership(strong);
-        membership.sync_round().await;
+        let retry = membership.sync_round().await;
         let wake = membership.0.sync_now.clone();
         drop(membership);
+        let wait = if retry { BACKOFF } else { SYNC_INTERVAL };
         tokio::select! {
-            () = tokio::time::sleep(SYNC_INTERVAL) => {}
+            () = tokio::time::sleep(wait) => {}
             () = wake.notified() => {}
         }
     }
