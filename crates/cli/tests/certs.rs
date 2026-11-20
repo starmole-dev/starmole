@@ -199,3 +199,21 @@ async fn invite_and_join() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("isn't an issuer"));
 }
+
+#[test]
+fn signing_without_a_node_certifies_this_one() {
+    let dir = TempDir::new().unwrap();
+    let net = ok(dir.path(), &["net", "init"]).trim().to_string();
+    ok(dir.path(), &["init"]);
+    std::fs::write(
+        dir.path().join("config.toml"),
+        format!("[network]\nid = \"{net}\"\n"),
+    )
+    .unwrap();
+    let cert = ok(
+        dir.path(),
+        &["net", "sign", "--name", "home", "--tags", "admin"],
+    );
+    let installed = ok(dir.path(), &["cert", "install", cert.trim()]);
+    assert!(installed.contains("name      home"), "{installed}");
+}

@@ -53,8 +53,8 @@ impl ClaimArgs {
 /// A member certificate for a node, signed with the network key.
 #[derive(Args)]
 pub struct SignArgs {
-    /// Node id to certify
-    node: EndpointId,
+    /// Node id to certify [default: this node]
+    node: Option<EndpointId>,
     #[command(flatten)]
     claims: ClaimArgs,
     /// Lifetime: 30d, 12h, 15m or seconds
@@ -102,10 +102,14 @@ pub fn sign(dir: &ConfigDir, args: SignArgs) -> Result<()> {
     }
     let key = keyfile::read(&path)?;
     let network = NetworkId::new(key.public());
+    let node = match args.node {
+        Some(node) => node,
+        None => super::load_identity(dir)?.public(),
+    };
     let body = CertBody::new(
         network,
         key.public(),
-        args.node,
+        node,
         cert::now(),
         args.ttl,
         Claims::Member(args.claims.into_member()),
