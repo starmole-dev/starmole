@@ -283,6 +283,13 @@ if [[ $TUN_TEST_USERS == 1 ]]; then
     fail "agent: $out"
   [[ $out == $'1500\n1500' ]] || fail "agent socket owner: $out"
   pass "forwarded agent socket belongs to tester"
+
+  cp "$x" "$tmp/x-for-tester" # tester can't reach the build directory
+  as_tester() { setpriv --reuid=1500 --regid=1500 --clear-groups "$tmp/x-for-tester" --socket "$tmp/a.sock" "$@"; }
+  as_tester status >/dev/null 2>&1 || fail "status as tester"
+  if out=$(as_tester reload 2>&1); then fail "tester could reload a"; fi
+  [[ $out == *"only root"* ]] || fail "reload as tester: $out"
+  pass "other local users may look at a root daemon but not change it"
 fi
 
 xa revoke c >/dev/null 2>&1 || fail "revoke c"

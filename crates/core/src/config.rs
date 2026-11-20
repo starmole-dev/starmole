@@ -17,6 +17,9 @@ use crate::congestion::Congestion;
 use crate::forward::{ExposeRule, LocalForward, SocksListen};
 use crate::{EndpointId, network::NetworkId};
 
+/// The config directory of a daemon running as root.
+pub const SYSTEM_CONFIG_DIR: &str = "/etc/x";
+
 /// Directory holding `config.toml`, `identity.key` and optionally `network.key`.
 #[derive(Debug, Clone)]
 pub struct ConfigDir(PathBuf);
@@ -26,8 +29,12 @@ impl ConfigDir {
         Self(path.into())
     }
 
-    /// `$XDG_CONFIG_HOME/x`, falling back to `~/.config/x`.
+    /// `/etc/x` for root, which is where a system daemon keeps its identity. For anyone
+    /// else `$XDG_CONFIG_HOME/x`, falling back to `~/.config/x`.
     pub fn default_location() -> Result<Self> {
+        if crate::is_root() {
+            return Ok(Self(PathBuf::from(SYSTEM_CONFIG_DIR)));
+        }
         let base = match std::env::var_os("XDG_CONFIG_HOME") {
             Some(dir) if !dir.is_empty() => PathBuf::from(dir),
             _ => {

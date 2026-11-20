@@ -24,11 +24,12 @@ use tokio::net::{TcpListener, TcpStream};
     about = "Peer-to-peer connectivity addressed by public key"
 )]
 struct Cli {
-    /// Config directory [default: $XDG_CONFIG_HOME/x]
+    /// Config directory [default: $XDG_CONFIG_HOME/x, or /etc/x for root]
     #[arg(long, global = true, env = "X_CONFIG_DIR")]
     config_dir: Option<PathBuf>,
 
-    /// Daemon socket [default: $XDG_RUNTIME_DIR/x/daemon.sock, or ~/.local/state/x/daemon.sock]
+    /// Daemon socket [default: your own daemon's in $XDG_RUNTIME_DIR/x or ~/.local/state/x,
+    /// else the system daemon's in /var/run/x]
     #[arg(long, global = true, env = "X_SOCKET")]
     socket: Option<PathBuf>,
 
@@ -201,7 +202,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Init => init(&dir),
-        Command::Id => id(&dir),
+        Command::Id => id(&dir, &socket).await,
         Command::Net {
             command: NetCommand::Init,
         } => net_init(&dir),
@@ -299,14 +300,21 @@ fn load_identity(dir: &ConfigDir) -> Result<iroh::SecretKey> {
     keyfile::read(&path)
 }
 
-fn id(dir: &ConfigDir) -> Result<()> {
-    let key = load_identity(dir)?;
-    let config = dir.load_config()?;
-    println!("node    {}", key.public());
-    match config.network.id {
+/// Prints this node's id. Without an identity of its own, as for a user next to a daemon
+/// running as root, it asks the daemon.
+async fn id(dir: &ConfigDir, socket: &Path) -> Result<()> {
+    let (node, network) = match load_identity(dir) {
+        Ok(key) => (key.public(), dir.load_config()?.network.id),
+        Err(e) => match ipc::request(socket, &Request::Status).await {
+            Ok(Response::Status(status)) => (status.node, status.network),
+            _ => return Err(e),
+        },
+    };
+    println!("node    {node}");
+    match network {
         Some(net) => {
             println!("network {net}");
-            println!("overlay {}", addr::overlay_addr(&net, &key.public()));
+            println!("overlay {}", addr::overlay_addr(&net, &node));
         }
         None => println!("network (none, see `x net init`)"),
     }

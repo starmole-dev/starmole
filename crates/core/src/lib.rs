@@ -20,3 +20,14 @@ pub mod portmap;
 pub mod testing;
 
 pub use iroh::{EndpointId, SecretKey};
+
+/// The user id this process runs as.
+pub fn euid() -> u32 {
+    // SAFETY: geteuid can't fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Whether this process runs as root, as a system daemon does.
+pub fn is_root() -> bool {
+    euid() == 0
+}

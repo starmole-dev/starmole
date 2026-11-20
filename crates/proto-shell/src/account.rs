@@ -25,8 +25,7 @@ pub struct Account {
 impl Account {
     /// The user this process runs as.
     pub fn current() -> Result<Self> {
-        // SAFETY: geteuid can't fail.
-        let uid = unsafe { libc::geteuid() };
+        let uid = tailormesh_core::euid();
         lookup(|pwd, buf, result| {
             // SAFETY: the pointers are valid for the call, `buf` for its length.
             unsafe { libc::getpwuid_r(uid, pwd, buf.as_mut_ptr(), buf.len(), result) }

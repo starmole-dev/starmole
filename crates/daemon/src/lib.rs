@@ -33,6 +33,7 @@ use tailormesh_core::policy::{AllowlistPolicy, Capability, CertCache, CertPolicy
 use tailormesh_core::portmap::{self, PortMap};
 use tailormesh_core::{endpoint, keyfile};
 use tailormesh_proto_fwd::ForwardServer;
+use tailormesh_proto_shell::account::Account;
 use tailormesh_proto_shell::exec::ExecServer;
 use tailormesh_proto_shell::server::ShellServer;
 use tokio::io::{AsyncWriteExt, Join};
@@ -340,10 +341,25 @@ impl Hooks for InnerHooks {
 
 impl Inner {
     async fn handle(&self, mut stream: UnixStream) -> Result<()> {
+        let uid = stream.peer_cred()?.uid();
         let request: Request = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut stream))
             .await
             .context("timed out waiting for request")??
             .context("no request")?;
+
+        let operators = self
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .daemon
+            .operators
+            .clone();
+        if !permitted(&request, uid, tailormesh_core::euid(), &operators) {
+            tracing::warn!(uid, "refused a request from a local user");
+            let refusal = "only root, the daemon's own user and [daemon] operators may do that";
+            write_frame(&mut stream, &Response::Error(refusal.into())).await?;
+            return Ok(());
+        }
 
         if let Request::OpenStream { peer, alpn } = request {
             let opened = self.open_stream(&peer, &alpn).await;
@@ -668,11 +684,15 @@ async fn splice(
     Ok(())
 }
 
-/// Binds the CLI socket with mode 0600, replacing a stale socket from a previous run.
+/// Binds the CLI socket, replacing a stale socket from a previous run. It's private to
+/// the daemon's user, or, for a daemon running as root, open to every local user, who
+/// may each do what [`permitted`] allows.
 pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
+    let shared = tailormesh_core::is_root();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let mode = if shared { 0o755 } else { 0o700 };
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;
     }
     if path.exists() {
         if UnixStream::connect(path).await.is_ok() {
@@ -682,8 +702,30 @@ pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
     }
     let listener =
         UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let mode = if shared { 0o666 } else { 0o600 };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     Ok(listener)
+}
+
+/// Whether a client running as `uid` may make `request`. Root, the daemon's own user
+/// (`me`) and `operators` may do anything; others may only look.
+fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool {
+    let looks_only = match request {
+        Request::Status | Request::Ping { .. } => true,
+        Request::OpenStream { .. }
+        | Request::Reload
+        | Request::TunUp
+        | Request::TunDown
+        | Request::Invite(_)
+        | Request::Revoke { .. }
+        | Request::Join { .. } => false,
+    };
+    looks_only
+        || uid == 0
+        || uid == me
+        || operators
+            .iter()
+            .any(|name| Account::by_name(name).is_ok_and(|account| account.uid == uid))
 }
 
 /// Runs the daemon until SIGINT or SIGTERM.
@@ -709,4 +751,37 @@ pub async fn run(dir: ConfigDir, socket: PathBuf) -> Result<()> {
     let _ = std::fs::remove_file(&socket);
     daemon.shutdown().await?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_may_use_the_socket() {
+        let me = Account::current().unwrap();
+        let (daemon, stranger) = (me.uid + 1, me.uid + 2);
+        let operators = [me.name.clone()];
+        let ping = Request::Ping {
+            peer: "home".into(),
+            seq: 1,
+        };
+        let open = Request::OpenStream {
+            peer: "home".into(),
+            alpn: b"x/shell/1".to_vec(),
+        };
+        for looks in [&Request::Status, &ping] {
+            assert!(permitted(looks, stranger, daemon, &[]), "anyone may look");
+        }
+        for changes in [&open, &Request::Reload, &Request::TunUp] {
+            assert!(!permitted(changes, stranger, daemon, &operators));
+            assert!(permitted(changes, 0, daemon, &[]), "root");
+            assert!(permitted(changes, daemon, daemon, &[]), "the daemon's user");
+            assert!(
+                permitted(changes, me.uid, daemon, &operators),
+                "an operator"
+            );
+            assert!(!permitted(changes, me.uid, daemon, &[]), "not listed");
+        }
+    }
 }

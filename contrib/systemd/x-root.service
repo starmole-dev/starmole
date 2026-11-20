@@ -1,0 +1,17 @@
+# System service: runs `x daemon` as root, with its config in /etc/x. Sessions run as
+# the users in each rule's `as`. Install with:
+#   sudo install -m 755 x /usr/local/bin/x
+#   sudo cp contrib/systemd/x-root.service /etc/systemd/system/x.service
+#   sudo systemctl enable --now x
+[Unit]
+Description=x peer-to-peer daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/x daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

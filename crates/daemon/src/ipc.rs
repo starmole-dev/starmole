@@ -120,10 +120,26 @@ pub struct TunRoute {
     pub peer: String,
 }
 
+/// The socket of a daemon running as root, open to every local user.
+pub const SYSTEM_SOCKET: &str = "/var/run/x/daemon.sock";
+
+/// [`SYSTEM_SOCKET`] for root. For anyone else their own daemon's socket, or the system
+/// daemon's when they don't run one.
+pub fn default_socket_path() -> Result<PathBuf> {
+    if tailormesh_core::is_root() {
+        return Ok(SYSTEM_SOCKET.into());
+    }
+    let own = user_socket_path()?;
+    if !own.exists() && Path::new(SYSTEM_SOCKET).exists() {
+        return Ok(SYSTEM_SOCKET.into());
+    }
+    Ok(own)
+}
+
 /// `$XDG_RUNTIME_DIR/x/daemon.sock`, or `~/.local/state/x/daemon.sock` where there is no
 /// `XDG_RUNTIME_DIR`, as on macOS. Daemons started by launchd see the same home as a
 /// terminal, but not always the same temporary directory.
-pub fn default_socket_path() -> Result<PathBuf> {
+fn user_socket_path() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
         return Ok(PathBuf::from(dir).join("x").join("daemon.sock"));
     }

@@ -70,6 +70,11 @@ machine's `[[allow]]` rules, matched against the claims in the member's certific
 request is checked: a shell needs `shell`, a forward needs `forward` and a target that
 `[expose]` allows, a tun connection needs `tun`.
 
+A daemon running as a normal user runs shells and commands as itself. One running as root
+runs them as a local user from the `as` list of the rule that granted them, and refuses
+when there is none. It switches user in the child process before the shell starts, the way
+sshd does, and the socket it opens for agent forwarding belongs to that user.
+
 ## Joining
 
 An invite token holds the network id, the issuer's node id and relay, a random secret and
@@ -104,7 +109,8 @@ connection comes up.
 
 ## Files
 
-Everything lives in `~/.config/x` (or `$XDG_CONFIG_HOME/x`, or `--config-dir`):
+Everything lives in `~/.config/x` (or `$XDG_CONFIG_HOME/x`, or `--config-dir`), or `/etc/x`
+for a daemon running as root:
 
 | File | What |
 |---|---|
@@ -117,4 +123,7 @@ Everything lives in `~/.config/x` (or `$XDG_CONFIG_HOME/x`, or `--config-dir`):
 | `issuer` | Open invites, issued names and the revocation list, on issuers. |
 
 The daemon's socket is `$XDG_RUNTIME_DIR/x/daemon.sock`, or `~/.local/state/x/daemon.sock`
-where `XDG_RUNTIME_DIR` isn't set, as on macOS.
+where `XDG_RUNTIME_DIR` isn't set, as on macOS. Only its user can open it. A daemon running
+as root listens on `/var/run/x/daemon.sock`, which every local user can open; it asks the
+kernel who is on the other end of each connection and lets only root and the
+`[daemon] operators` do more than look.

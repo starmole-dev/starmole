@@ -78,6 +78,9 @@ On a machine you mostly reach remotely, linger matters: without it, systemd stop
 services when your last session ends, and the machine drops off the network until you log
 in again. `loginctl show-user "$USER" -p Linger` tells you whether it's on.
 
+You can also run it as root, which lets sessions run as other local users and brings the
+tun device to macOS; see [Running the daemon as root](#running-the-daemon-as-root).
+
 `x status` shows whether it's up.
 
 ## 5. Certify the first machine
@@ -171,7 +174,8 @@ from = ["tag:admin", "tag:server"]
 caps = ["tun"]
 ```
 
-On Linux the binary needs `CAP_NET_ADMIN` to create the device:
+A daemon running as root can create the device. One running as you on Linux needs
+`CAP_NET_ADMIN` on the binary:
 
 ```bash
 sudo setcap cap_net_admin+ep ~/.local/bin/x
@@ -191,10 +195,9 @@ masquerade for that subnet.
 
 ### macOS
 
-The device on macOS is a `utunN` that the system names. Creating it needs root, and the
-launchd agent above runs as you, so the tun device stays off there. Everything else works.
-Running the daemon as root would give remote shells root too, so I don't recommend it until
-there's a separate privileged helper for the device.
+The device on macOS is a `utunN` that the system names. Creating it needs root, so it stays
+off under the launchd agent above, which runs as you. Run the daemon as root to get it (see
+[below](#running-the-daemon-as-root)). I haven't tried tun on a Mac yet.
 
 ## Programs that run ssh
 
@@ -211,8 +214,10 @@ GREED_SSH=x-ssh greed ssh workstation
 
 `x-ssh` reads ssh's command line, runs the command through `x exec`, or opens a shell when
 there is none. Options that only tune ssh's connection (`-p`, `-i`, `-o ConnectTimeout=...`,
-`-T`, `user@` in front of the host) are ignored; `-A` and `-o ForwardAgent=yes` forward your
-agent. Port forwarding options (`-L`, `-R`, `-D`) are refused: forwards come from
+`-T`) are ignored; `-A` and `-o ForwardAgent=yes` forward your agent. A user, as in
+`deploy@workstation` or `-l deploy`, is passed on: a daemon running as root starts the
+session as that user if a rule allows it, and one running as a normal user refuses anyone
+but itself. Port forwarding options (`-L`, `-R`, `-D`) are refused: forwards come from
 `config.toml` or `x forward`, as below.
 
 ## Always-on forwards
@@ -241,6 +246,73 @@ can, that's `forward = ["0.0.0.0/0", "::/0"]` in its `[expose]`.
 If an ssh session already holds those ports (`LocalForward` lines), `x status` lists the
 forwards as not listening. Close the session, or drop the lines from your ssh config, and
 run `x reload`.
+
+## Running the daemon as root
+
+A daemon running as you can only start sessions as you, and on Linux it needs `setcap` again
+after every upgrade. Running it as root, it starts sessions as whichever local users you
+allow, and the tun device works on macOS too. Sessions never run as root unless a rule
+lists `root`.
+
+Its config directory is `/etc/x`. To move a machine over, keeping its node id:
+
+```bash
+systemctl --user disable --now x
+sudo mkdir -p /etc/x
+sudo cp -a ~/.config/x/. /etc/x/
+sudo chown -R root:root /etc/x
+mv ~/.config/x ~/.config/x.moved      # so nothing uses the old copy by mistake
+sudo install -m 755 ~/.local/bin/x /usr/local/bin/x
+sudo cp contrib/systemd/x-root.service /etc/systemd/system/x.service
+sudo systemctl enable --now x
+journalctl -u x -f                    # logs
+```
+
+On a Mac, unload the agent (`launchctl bootout gui/$(id -u)/x`) and load
+`contrib/launchd/x-root.plist` instead; its comment says how. Logs go to `/var/log/x.log`.
+
+Then say who sessions run as, and let yourself use the daemon without `sudo`, in
+`/etc/x/config.toml`:
+
+```toml
+[daemon]
+operators = ["john"]
+
+[[allow]]
+from = ["tag:admin"]
+caps = ["shell", "exec", "forward", "tun"]
+as = ["john"]
+```
+
+and `sudo x reload`. Now `x shell workstation` opens a shell as john there. With
+`as = ["john", "deploy"]`, `x shell deploy@workstation` gets you deploy instead, and
+`x-ssh` passes on `deploy@workstation` and `-l deploy` the same way. A rule without `as`
+grants no sessions on a root daemon.
+
+The CLI finds the root daemon at `/var/run/x/daemon.sock` when you don't run one of your
+own. Everyone on the machine can run `x status` and `x ping`; everything else is for root and
+the operators. Commands that read the config directory themselves (`x cert install`,
+`x net sign`) need `sudo` there.
+
+On NixOS, `/etc/systemd/system` belongs to Nix, so declare the service instead:
+
+```nix
+systemd.services.x = {
+  description = "x peer-to-peer daemon";
+  wantedBy = [ "multi-user.target" ];
+  wants = [ "network-online.target" ];
+  after = [ "network-online.target" ];
+  path = [ "/run/wrappers" "/run/current-system/sw" ];
+  serviceConfig = {
+    ExecStart = "/usr/local/bin/x daemon";
+    Restart = "on-failure";
+    RestartSec = 2;
+  };
+};
+```
+
+Sessions get the daemon's `PATH`, as with sshd; `path` above gives them the system's
+programs. Interactive shells are login shells and set up the rest themselves.
 
 ## Firewalls
 

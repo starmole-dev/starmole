@@ -1,8 +1,9 @@
 # Configuration
 
 `x` reads `~/.config/x/config.toml` (or `$XDG_CONFIG_HOME/x/config.toml`, or the one in
-`--config-dir`). Every section is optional. After editing, `x reload` applies it without
-restarting; the tun device only restarts if its own settings changed.
+`--config-dir`). A daemon running as root reads `/etc/x/config.toml`. Every section is
+optional. After editing, `x reload` applies it without restarting; the tun device only
+restarts if its own settings changed.
 
 A full example:
 
@@ -14,10 +15,12 @@ issuer = "3b6f0d2e8c41a7e95d0c2f6b8e1a4d7c9f3b5e2a8d6c1f4e7b9a2d5c8e1f3a6b"
 [[allow]]
 from = ["tag:admin", "user:alice@example.com"]
 caps = ["shell", "exec", "forward", "tun"]
+as = ["john"]
 
 [[allow]]
 from = ["tag:ci"]
 caps = ["exec"]
+as = ["deploy"]
 
 [expose]
 forward = ["127.0.0.1:22", "127.0.0.1:8250", "192.168.1.0/24"]
@@ -26,6 +29,9 @@ routes = ["192.168.1.0/24"]
 [tun]
 enable = true
 accept_routes = true
+
+[daemon]
+operators = ["john"]
 ```
 
 ## `[network]`
@@ -49,6 +55,7 @@ rule that matches it; nothing matches by default.
 |---|---|
 | `from` | Selectors, any of which may match: `tag:server`, `group:ops`, `user:alice@example.com`, `name:workstation`, or `node:<node id>`. |
 | `caps` | `shell`, `exec`, `forward`, `tun`. `shell` includes `exec`. |
+| `as` | Local users shells and commands may run as, when the daemon runs as root. The first is the default; `x shell deploy@host` picks another. Root only if listed. A daemon running as a normal user runs everything as itself and ignores this. |
 
 `[[allow]]` needs `[network] id`.
 
@@ -94,10 +101,17 @@ socks = "1080"
 | `name` | What to call it in commands. Can't look like a node id. |
 | `node` | Its node id. |
 | `caps` | What it may do here: `shell`, `exec`, `forward`, `tun`. |
+| `as` | Local users it may run as, as in `[[allow]]`. |
 | `ipv4` | Its IPv4 address on the tun device, if it has one. |
 | `addrs` | Addresses to dial it at directly, e.g. on a LAN without address lookup. |
 | `forward` | Always-on local forwards through it: `[BIND:]LPORT:HOST:RPORT`, as in `ssh -L`. |
 | `socks` | An always-on SOCKS5 proxy through it, on `PORT` or `ADDR:PORT`. |
+
+## `[daemon]`
+
+| Key | What |
+|---|---|
+| `operators` | Local users who may use and change the daemon, besides root and the user it runs as. Only matters for a daemon running as root, whose socket every local user can reach: anyone else may only run `x status` and `x ping`. |
 
 ## Environment
 

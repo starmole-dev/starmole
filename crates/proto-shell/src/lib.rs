@@ -40,8 +40,7 @@ fn runner(
     cap: &Capability,
     requested: Option<&str>,
 ) -> Result<Runner, String> {
-    // SAFETY: geteuid can't fail.
-    let uid = unsafe { libc::geteuid() };
+    let uid = tailormesh_core::euid();
     let me = Account::current().map_or_else(|_| uid.to_string(), |a| a.name);
     let user = account::choose(requested, &policy.users(peer, cap), &me, uid == 0)?;
     Runner::for_user(user).map_err(|e| format!("{e:#}"))
