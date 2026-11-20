@@ -1,4 +1,6 @@
+use std::fs::File;
 use std::io::{Read, Write};
+use std::process::Child;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,15 +8,16 @@ use anyhow::{Context, Result, anyhow};
 use iroh::EndpointId;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::policy::{Capability, Policy};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
+use crate::account::Runner;
 use crate::channels::{ChannelMsg, Channels, ServerForwards};
+use crate::pty::{self, Pty};
 use crate::{
-    ClientFrame, ServerFrame, ShellReply, ShellRequest, is_forwarded_env, login_shell,
+    ClientFrame, ServerFrame, ShellReply, ShellRequest, is_forwarded_env, runner,
     spawn_frame_reader,
 };
 
@@ -73,9 +76,13 @@ where
     }
 
     let (channels, channel_out) = Channels::new();
-    let started = ServerForwards::start(&request.forwards, &channels)
-        .and_then(|forwards| Ok((Pty::spawn(&request, &forwards.env)?, forwards)));
-    let (pty, _forwards) = match started {
+    let started = runner(policy, &peer, &Capability::Shell, request.user.as_deref())
+        .map_err(|e| anyhow!(e))
+        .and_then(|runner| {
+            let forwards = ServerForwards::start(&request.forwards, &channels, runner.owner())?;
+            Ok((Session::spawn(&request, &runner, &forwards.env)?, forwards))
+        });
+    let (session, _forwards) = match started {
         Ok(started) => started,
         Err(e) => {
             write_frame(&mut send, &ShellReply::Error(format!("{e:#}"))).await?;
@@ -83,50 +90,40 @@ where
         }
     };
     write_frame(&mut send, &ShellReply::Ok).await?;
-    tracing::info!(peer = %peer.fmt_short(), command = ?request.command, "shell session started");
+    tracing::info!(
+        peer = %peer.fmt_short(),
+        user = request.user.as_deref(),
+        command = ?request.command,
+        "shell session started"
+    );
 
-    let code = pty.run(recv, &mut send, &channels, channel_out).await?;
+    let code = session.run(recv, &mut send, &channels, channel_out).await?;
     tracing::info!(peer = %peer.fmt_short(), code, "shell session ended");
     Ok(())
 }
 
-struct Pty {
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
+struct Session {
+    pty: Pty,
+    child: Child,
 }
 
-impl Pty {
-    fn spawn(request: &ShellRequest, extra_env: &[(String, String)]) -> Result<Self> {
-        let pair = native_pty_system()
-            .openpty(size(request.cols, request.rows))
-            .map_err(|e| anyhow!("opening pty: {e:#}"))?;
-
-        let mut cmd = CommandBuilder::new_default_prog();
+impl Session {
+    fn spawn(
+        request: &ShellRequest,
+        runner: &Runner,
+        extra_env: &[(String, String)],
+    ) -> Result<Self> {
+        let mut cmd = runner.shell_command(request.command.is_none())?;
         if let Some(command) = &request.command {
-            cmd = CommandBuilder::new(login_shell());
             cmd.args(["-c", &command.join(" ")]);
-            if let Some(home) = std::env::var_os("HOME") {
-                cmd.cwd(home);
-            }
         }
         cmd.env("TERM", &request.term);
         for (key, value) in request.env.iter().filter(|(k, _)| is_forwarded_env(k)) {
             cmd.env(key, value);
         }
-        for (key, value) in extra_env {
-            cmd.env(key, value);
-        }
-
-        let child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| anyhow!("spawning shell: {e:#}"))?;
-        // Drop our copy of the slave so reads return EOF once the child side closes.
-        drop(pair.slave);
-        Ok(Self {
-            master: pair.master,
-            child,
-        })
+        cmd.envs(extra_env.iter().map(|(k, v)| (k, v)));
+        let (pty, child) = Pty::spawn(cmd, request.cols, request.rows, runner.owner())?;
+        Ok(Self { pty, child })
     }
 
     /// Pumps data until the child exits and returns its exit code.
@@ -141,11 +138,9 @@ impl Pty {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin,
     {
-        let Pty { master, mut child } = self;
-        let mut killer = child.clone_killer();
-
-        let mut output = spawn_reader(master.try_clone_reader().map_err(|e| anyhow!("{e:#}"))?);
-        let input = spawn_writer(master.take_writer().map_err(|e| anyhow!("{e:#}"))?);
+        let Session { pty, mut child } = self;
+        let mut output = spawn_reader(pty.file()?);
+        let input = spawn_writer(pty.file()?);
         let mut frames = spawn_frame_reader(recv);
         let mut exited = tokio::task::spawn_blocking(move || child.wait());
 
@@ -161,7 +156,7 @@ impl Pty {
                         let _ = input.send(data);
                     }
                     Some(ClientFrame::Resize { cols, rows }) => {
-                        if let Err(e) = master.resize(size(cols, rows)) {
+                        if let Err(e) = pty.resize(cols, rows) {
                             tracing::debug!("resize failed: {e:#}");
                         }
                     }
@@ -173,7 +168,7 @@ impl Pty {
                     }
                     None => {
                         // Client went away: hang up on the shell.
-                        let _ = killer.kill();
+                        pty.hang_up();
                         return Err(anyhow!("client disconnected"));
                     }
                 },
@@ -184,7 +179,7 @@ impl Pty {
                 },
                 status = &mut exited, if exit_code.is_none() => {
                     let status = status?.context("waiting for shell")?;
-                    exit_code = Some(status.exit_code() as i32);
+                    exit_code = Some(pty::exit_code(status));
                     drain.as_mut().reset(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
                 }
                 () = &mut drain => break,
@@ -197,17 +192,8 @@ impl Pty {
     }
 }
 
-fn size(cols: u16, rows: u16) -> PtySize {
-    PtySize {
-        rows,
-        cols,
-        pixel_width: 0,
-        pixel_height: 0,
-    }
-}
-
 /// Reads PTY output on a blocking thread. The channel closes on EOF or error.
-fn spawn_reader(mut reader: Box<dyn Read + Send>) -> mpsc::Receiver<Vec<u8>> {
+fn spawn_reader(mut reader: File) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel(32);
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 16 * 1024];
@@ -226,7 +212,7 @@ fn spawn_reader(mut reader: Box<dyn Read + Send>) -> mpsc::Receiver<Vec<u8>> {
 }
 
 /// Writes PTY input on a blocking thread.
-fn spawn_writer(mut writer: Box<dyn Write + Send>) -> mpsc::UnboundedSender<Vec<u8>> {
+fn spawn_writer(mut writer: File) -> mpsc::UnboundedSender<Vec<u8>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     std::thread::spawn(move || {
         while let Some(data) = rx.blocking_recv() {

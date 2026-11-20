@@ -74,7 +74,7 @@ enum Command {
         /// Forward your ssh agent (SSH_AUTH_SOCK) to the session
         #[arg(short = 'A', long)]
         forward_agent: bool,
-        /// Peer name or node id
+        /// Peer name or node id, with `user@` in front to run as that user
         peer: String,
         /// Command to run instead of an interactive shell
         #[arg(last = true)]
@@ -86,7 +86,7 @@ enum Command {
         /// Forward your ssh agent (SSH_AUTH_SOCK) to the command
         #[arg(short = 'A', long)]
         forward_agent: bool,
-        /// Peer name or node id
+        /// Peer name or node id, with `user@` in front to run as that user
         peer: String,
         /// Command and arguments, joined with spaces and run by the remote shell
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -224,7 +224,8 @@ async fn main() -> Result<()> {
             peer,
             command,
         } => {
-            let code = shell(&socket, peer, command, forward_agent).await?;
+            let (user, peer) = split_user(peer);
+            let code = shell(&socket, peer, user, command, forward_agent).await?;
             // Exit right away: tokio's stdin reader may still be blocked on a read.
             std::process::exit(code);
         }
@@ -233,7 +234,9 @@ async fn main() -> Result<()> {
             peer,
             command,
         } => {
-            let code = exec(&socket, peer, command, forward_agent, tokio::io::stdin()).await?;
+            let (user, peer) = split_user(peer);
+            let stdin = tokio::io::stdin();
+            let code = exec(&socket, peer, user, command, forward_agent, stdin).await?;
             std::process::exit(code);
         }
         Command::Forward { peer, spec } => forward(&socket, peer, spec).await,
@@ -436,6 +439,14 @@ async fn open_stream(socket: &Path, peer: String, alpn: &[u8]) -> Result<tokio::
     }
 }
 
+/// Splits `user@peer` into the user and the peer.
+fn split_user(target: String) -> (Option<String>, String) {
+    match target.split_once('@') {
+        Some((user, peer)) => (Some(user.to_string()), peer.to_string()),
+        None => (None, target),
+    }
+}
+
 /// The client side of `-A`.
 fn client_forwards(forward_agent: bool) -> Result<ClientForwards> {
     if forward_agent {
@@ -448,6 +459,7 @@ fn client_forwards(forward_agent: bool) -> Result<ClientForwards> {
 async fn shell(
     socket: &Path,
     peer: String,
+    user: Option<String>,
     command: Vec<String>,
     forward_agent: bool,
 ) -> Result<i32> {
@@ -456,12 +468,13 @@ async fn shell(
         .await?
         .into_split();
     let command = (!command.is_empty()).then_some(command);
-    tailormesh_proto_shell::client::run_terminal(recv, send, command, &forwards).await
+    tailormesh_proto_shell::client::run_terminal(recv, send, command, &forwards, user).await
 }
 
 async fn exec(
     socket: &Path,
     peer: String,
+    user: Option<String>,
     command: Vec<String>,
     forward_agent: bool,
     stdin: impl tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -472,7 +485,7 @@ async fn exec(
     exec::run(
         recv,
         send,
-        &exec::ExecRequest::new(command, forwards.forwards()),
+        &exec::ExecRequest::new(command, forwards.forwards(), user),
         &forwards,
         stdin,
         tokio::io::stdout(),
@@ -509,6 +522,7 @@ async fn ssh_mode() -> Result<()> {
     };
     let ssh_compat::Invocation::Run {
         host,
+        user,
         command,
         forward_agent,
         null_stdin,
@@ -517,9 +531,15 @@ async fn ssh_mode() -> Result<()> {
         bail!("x-ssh has no ssh config to print");
     };
     let code = match (command.is_empty(), null_stdin) {
-        (true, _) => shell(&socket, host, command, forward_agent).await?,
-        (false, true) => exec(&socket, host, command, forward_agent, tokio::io::empty()).await?,
-        (false, false) => exec(&socket, host, command, forward_agent, tokio::io::stdin()).await?,
+        (true, _) => shell(&socket, host, user, command, forward_agent).await?,
+        (false, true) => {
+            let stdin = tokio::io::empty();
+            exec(&socket, host, user, command, forward_agent, stdin).await?
+        }
+        (false, false) => {
+            let stdin = tokio::io::stdin();
+            exec(&socket, host, user, command, forward_agent, stdin).await?
+        }
     };
     // As with `x exec`: tokio's stdin reader may still be blocked on a read.
     std::process::exit(code);

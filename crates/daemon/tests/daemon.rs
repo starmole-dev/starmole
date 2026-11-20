@@ -82,6 +82,7 @@ fn shell_request(command: &str) -> ShellRequest {
         env: vec![],
         command: Some(vec![command.into()]),
         forwards: vec![],
+        user: None,
     }
 }
 
@@ -247,6 +248,7 @@ async fn exec_through_socket() {
         command: vec!["tr a-z A-Z; exit 2".into()],
         env: vec![],
         forwards: vec![],
+        user: None,
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = exec::run(

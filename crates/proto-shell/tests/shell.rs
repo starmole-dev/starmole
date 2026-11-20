@@ -62,6 +62,7 @@ impl Harness {
             ],
             command: Some(vec![command.into()]),
             forwards: vec![],
+            user: None,
         };
         let mut output = Vec::new();
         let code = session(
@@ -193,6 +194,7 @@ async fn assert_hangup_kills_shell(
         env: vec![],
         command: Some(vec!["echo pid=$$; exec sleep 60".into()]),
         forwards: vec![],
+        user: None,
     };
     write_frame(&mut send, &request).await.unwrap();
     let reply: ShellReply = read_frame(&mut recv).await.unwrap().unwrap();
@@ -262,6 +264,7 @@ async fn agent_is_forwarded_into_shell_sessions() {
         env: vec![],
         command: Some(vec!["ssh-add -l".into()]),
         forwards: forwards.forwards().to_vec(),
+        user: None,
     };
     let mut out = Vec::new();
     let code = session(

@@ -14,6 +14,8 @@ pub enum Invocation {
     /// Run `command` on `host`, or open a shell there if it is empty.
     Run {
         host: String,
+        /// From `user@host` or `-l user`.
+        user: Option<String>,
         command: Vec<String>,
         forward_agent: bool,
         /// `-n`: don't read stdin.
@@ -34,6 +36,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation> {
     let mut args = args.into_iter();
     let mut forward_agent = false;
     let mut null_stdin = false;
+    let mut login = None;
     let mut config = false;
     let host = loop {
         let Some(arg) = args.next() else {
@@ -65,8 +68,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation> {
                 } else {
                     rest.to_string()
                 };
-                if flag == 'o' {
-                    apply_option(&value, &mut forward_agent);
+                match flag {
+                    'o' => apply_option(&value, &mut forward_agent),
+                    'l' => login = Some(value),
+                    _ => {}
                 }
                 break;
             }
@@ -86,13 +91,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation> {
     if config {
         return Ok(Invocation::Config);
     }
-    // ssh logs in as `user`; x runs commands as the remote daemon's user.
-    let host = match host.rsplit_once('@') {
-        Some((_, host)) => host.to_string(),
-        None => host,
+    // As in ssh, `user@host` wins over `-l`.
+    let (user, host) = match host.rsplit_once('@') {
+        Some((user, host)) => (Some(user.to_string()), host.to_string()),
+        None => (login, host),
     };
     Ok(Invocation::Run {
         host,
+        user,
         command: args.collect(),
         forward_agent,
         null_stdin,
@@ -125,8 +131,13 @@ mod tests {
     }
 
     fn command(host: &str, command: &[&str]) -> Invocation {
+        as_user(None, host, command)
+    }
+
+    fn as_user(user: Option<&str>, host: &str, command: &[&str]) -> Invocation {
         Invocation::Run {
             host: host.into(),
+            user: user.map(String::from),
             command: command.iter().map(|c| c.to_string()).collect(),
             forward_agent: false,
             null_stdin: false,
@@ -160,14 +171,20 @@ mod tests {
                 "-vlogDtpre.iLsfxCIvu",
                 "."
             ]),
-            command(
+            as_user(
+                Some("john"),
                 "workstation",
                 &["rsync", "--server", "-vlogDtpre.iLsfxCIvu", "."]
             )
         );
         assert_eq!(
             run(&["-p22", "git@workstation", "git-upload-pack 'repo.git'"]),
-            command("workstation", &["git-upload-pack 'repo.git'"])
+            as_user(Some("git"), "workstation", &["git-upload-pack 'repo.git'"])
+        );
+        assert_eq!(
+            run(&["-ljohn", "git@workstation", "true"]),
+            as_user(Some("git"), "workstation", &["true"]),
+            "user@host wins over -l"
         );
     }
 

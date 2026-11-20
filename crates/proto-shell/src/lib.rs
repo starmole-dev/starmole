@@ -5,13 +5,18 @@
 //! [`ShellReply`]. After `Ok`, the client sends [`ClientFrame`]s and the server sends
 //! [`ServerFrame`]s, ending with [`ServerFrame::Exit`].
 
+pub mod account;
 pub mod channels;
 pub mod client;
 pub mod exec;
+mod pty;
 pub mod server;
 
+use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
+use tailormesh_core::policy::{Capability, Policy};
 
+use crate::account::{Account, Runner};
 use crate::channels::{ChannelMsg, Forward};
 
 pub const ALPN: &[u8] = b"x/shell/1";
@@ -28,9 +33,18 @@ fn forwarded_env() -> Vec<(String, String)> {
         .collect()
 }
 
-/// The user's shell: `$SHELL` if executable, else the password database entry.
-fn login_shell() -> String {
-    portable_pty::CommandBuilder::new_default_prog().get_shell()
+/// Whom `peer`'s session runs as, given the user it asked for, or why it can't run.
+fn runner(
+    policy: &dyn Policy,
+    peer: &EndpointId,
+    cap: &Capability,
+    requested: Option<&str>,
+) -> Result<Runner, String> {
+    // SAFETY: geteuid can't fail.
+    let uid = unsafe { libc::geteuid() };
+    let me = Account::current().map_or_else(|_| uid.to_string(), |a| a.name);
+    let user = account::choose(requested, &policy.users(peer, cap), &me, uid == 0)?;
+    Runner::for_user(user).map_err(|e| format!("{e:#}"))
 }
 
 /// Decodes frames on a separate task, since `read_frame` isn't cancel-safe and can't sit
@@ -73,6 +87,9 @@ pub struct ShellRequest {
     pub command: Option<Vec<String>>,
     /// Local things to make reachable from the session, like the ssh agent.
     pub forwards: Vec<Forward>,
+    /// The local user to run as. `None` for the default: the daemon's own user, or the
+    /// first `as` entry granting access when it runs as root.
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

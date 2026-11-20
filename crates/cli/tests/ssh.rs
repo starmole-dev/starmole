@@ -10,6 +10,7 @@ use iroh::address_lookup::MemoryLookup;
 use tailormesh_core::config::{Config, ConfigDir};
 use tailormesh_core::testing::{bind_with, loopback_addr};
 use tailormesh_daemon::{Daemon, bind_socket};
+use tailormesh_proto_shell::account::Account;
 use tempfile::TempDir;
 
 async fn start(key: SecretKey, toml: &str, dir: &TempDir) -> Daemon {
@@ -90,9 +91,21 @@ async fn ssh_command_lines_run_through_x() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hello from 42\n");
     assert_eq!(out.status.code(), Some(3));
 
-    // Like git: user@host and the command as one word.
-    let out = run(&x_ssh, &socket, &["-p22", "git@b", "echo one word"], "").await;
+    // Like git: user@host and the command as one word. A daemon running as a normal user
+    // runs everything as itself, and says so when asked for anyone else.
+    let me = Account::current().unwrap().name;
+    let out = run(
+        &x_ssh,
+        &socket,
+        &["-p22", &format!("{me}@b"), "echo one word"],
+        "",
+    )
+    .await;
     assert_eq!(String::from_utf8_lossy(&out.stdout), "one word\n");
+    let out = run(&x_ssh, &socket, &["git@b", "true"], "").await;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&format!("runs as {me}")), "{stderr}");
 
     // -n: the command reads nothing even when there is input.
     let out = run(&x_ssh, &socket, &["-n", "b", "cat; echo done"], "ignored\n").await;

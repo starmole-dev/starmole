@@ -92,7 +92,11 @@ where
 }
 
 /// Builds a request for the current terminal: `$TERM`, size, and locale variables.
-pub fn request_for_terminal(command: Option<Vec<String>>, forwards: &[Forward]) -> ShellRequest {
+pub fn request_for_terminal(
+    command: Option<Vec<String>>,
+    forwards: &[Forward],
+    user: Option<String>,
+) -> ShellRequest {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     ShellRequest {
         term: std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into()),
@@ -101,6 +105,7 @@ pub fn request_for_terminal(command: Option<Vec<String>>, forwards: &[Forward]) 
         env: forwarded_env(),
         command,
         forwards: forwards.to_vec(),
+        user,
     }
 }
 
@@ -111,12 +116,13 @@ pub async fn run_terminal<R, W>(
     send: W,
     command: Option<Vec<String>>,
     forwards: &ClientForwards,
+    user: Option<String>,
 ) -> Result<i32>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let request = request_for_terminal(command, forwards.forwards());
+    let request = request_for_terminal(command, forwards.forwards(), user);
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
     let (resize_tx, resize_rx) = mpsc::channel(4);

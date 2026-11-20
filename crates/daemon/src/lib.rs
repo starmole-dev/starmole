@@ -97,6 +97,25 @@ impl Policy for SharedPolicy {
                 .expect("policy lock poisoned")
                 .authorize(peer, cap)
     }
+
+    fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String> {
+        let mut users = self
+            .allowlist
+            .read()
+            .expect("policy lock poisoned")
+            .users(peer, cap);
+        let certified = self
+            .certs
+            .read()
+            .expect("policy lock poisoned")
+            .users(peer, cap);
+        for user in certified {
+            if !users.contains(&user) {
+                users.push(user);
+            }
+        }
+        users
+    }
 }
 
 /// Guards `handler` with `policy`, learning unknown peers' certificates first.

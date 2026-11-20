@@ -1,6 +1,6 @@
 //! Who may do what. Services ask a [`Policy`] before every request.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -30,6 +30,28 @@ pub trait Policy: Send + Sync + Debug + 'static {
 
     /// Whether `peer` may use `cap`. Implies [`Policy::is_member`].
     fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool;
+
+    /// The local users `peer` may use `cap` (shell or exec) as: the `as` lists of the
+    /// entries granting it, in config order, so the first is the default.
+    fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String>;
+}
+
+/// The `as` lists of the entries whose caps grant `cap`, without duplicates.
+fn users_granted<'a>(
+    entries: impl IntoIterator<Item = (&'a [CapName], &'a [String])>,
+    cap: &Capability,
+) -> Vec<String> {
+    let mut users: Vec<String> = Vec::new();
+    for (caps, listed) in entries {
+        if grants(|c| caps.contains(&c), cap, &[], &[]) {
+            for user in listed {
+                if !users.contains(user) {
+                    users.push(user.clone());
+                }
+            }
+        }
+    }
+    users
 }
 
 /// Whether holding the caps `has` grants `cap`, given what this node exposes.
@@ -53,7 +75,8 @@ fn grants(
 /// Phase 1 policy: the `[[peer]]` entries in `config.toml`, plus `[expose]` for forwards.
 #[derive(Debug, Default, Clone)]
 pub struct AllowlistPolicy {
-    peers: HashMap<EndpointId, HashSet<CapName>>,
+    /// Each peer's caps and the users it may run as.
+    peers: HashMap<EndpointId, (Vec<CapName>, Vec<String>)>,
     expose: Vec<ExposeRule>,
     routes: Vec<IpNet>,
 }
@@ -64,7 +87,7 @@ impl AllowlistPolicy {
             peers: config
                 .peers
                 .iter()
-                .map(|p| (p.node, p.caps.iter().copied().collect()))
+                .map(|p| (p.node, (p.caps.clone(), p.users.clone())))
                 .collect(),
             expose: config.expose.forward.clone(),
             routes: config.expose.routes.clone(),
@@ -78,10 +101,15 @@ impl Policy for AllowlistPolicy {
     }
 
     fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
-        let Some(caps) = self.peers.get(peer) else {
+        let Some((caps, _)) = self.peers.get(peer) else {
             return false;
         };
         grants(|c| caps.contains(&c), cap, &self.expose, &self.routes)
+    }
+
+    fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String> {
+        let entry = self.peers.get(peer);
+        users_granted(entry.map(|(caps, users)| (&caps[..], &users[..])), cap)
     }
 }
 
@@ -282,6 +310,19 @@ impl Policy for CertPolicy {
             })
             .unwrap_or(false)
     }
+
+    fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String> {
+        self.certs
+            .with_member(peer, cert::now(), |member| {
+                let matching = self
+                    .rules
+                    .iter()
+                    .filter(|rule| rule.from.iter().any(|s| s.matches(peer, member)))
+                    .map(|rule| (&rule.caps[..], &rule.users[..]));
+                users_granted(matching, cap)
+            })
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -312,6 +353,20 @@ mod tests {
 
     fn fwd() -> Capability {
         Capability::Forward("127.0.0.1:22".parse().unwrap())
+    }
+
+    #[test]
+    fn peer_entries_list_users() {
+        let (ops, other) = (node(), node());
+        let toml = format!(
+            "[[peer]]\nname = \"ops\"\nnode = \"{ops}\"\ncaps = [\"exec\"]\nas = [\"deploy\"]\n\
+             [[peer]]\nname = \"other\"\nnode = \"{other}\"\ncaps = [\"exec\"]\n"
+        );
+        let p = AllowlistPolicy::from_config(&Config::parse(&toml).unwrap());
+        assert_eq!(p.users(&ops, &Capability::Exec), ["deploy"]);
+        assert!(p.users(&ops, &Capability::Shell).is_empty(), "exec only");
+        assert!(p.users(&other, &Capability::Exec).is_empty());
+        assert!(p.users(&node(), &Capability::Exec).is_empty());
     }
 
     #[test]
@@ -602,6 +657,37 @@ mod tests {
                 !p.authorize(&peer, &fwd("127.0.0.1:23")),
                 "[expose] still applies"
             );
+        }
+
+        #[test]
+        fn users_come_from_the_rules_granting_the_cap() {
+            let net = net();
+            let admin = admit(&net, tagged(&["admin", "ci"]));
+            let ci = admit(&net, tagged(&["ci"]));
+            let p = policy(
+                &net,
+                r#"
+                [[allow]]
+                from = ["tag:admin"]
+                caps = ["shell"]
+                as = ["john", "root"]
+
+                [[allow]]
+                from = ["tag:ci"]
+                caps = ["exec"]
+                as = ["ci", "john"]
+                "#,
+            );
+            assert_eq!(p.users(&admin, &Capability::Shell), ["john", "root"]);
+            assert_eq!(
+                p.users(&admin, &Capability::Exec),
+                ["john", "root", "ci"],
+                "shell rules count for exec, in order, without repeats"
+            );
+            assert_eq!(p.users(&ci, &Capability::Exec), ["ci", "john"]);
+            assert!(p.users(&ci, &Capability::Shell).is_empty());
+            assert!(p.users(&ci, &Capability::Tun).is_empty());
+            assert!(p.users(&node(), &Capability::Exec).is_empty(), "no cert");
         }
 
         #[test]

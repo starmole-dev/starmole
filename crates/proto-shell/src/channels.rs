@@ -141,7 +141,13 @@ pub struct ServerForwards {
 }
 
 impl ServerForwards {
-    pub fn start(forwards: &[Forward], channels: &Channels) -> Result<Self> {
+    /// Listens for `forwards`. Sockets belong to `owner` when given, for a session
+    /// running as another user.
+    pub fn start(
+        forwards: &[Forward],
+        channels: &Channels,
+        owner: Option<(libc::uid_t, libc::gid_t)>,
+    ) -> Result<Self> {
         let mut this = Self {
             env: Vec::new(),
             dir: None,
@@ -154,11 +160,17 @@ impl ServerForwards {
                 Forward::Agent => {
                     let dir = match this.dir.take() {
                         Some(dir) => dir,
-                        None => agent_socket_dir()?,
+                        None => agent_socket_dir(owner.is_some())?,
                     };
                     let path = this.dir.insert(dir).path().join("agent.sock");
                     let listener = UnixListener::bind(&path)
                         .with_context(|| format!("binding {}", path.display()))?;
+                    if let Some((uid, gid)) = owner {
+                        for path in [path.as_path(), path.parent().expect("socket is in a dir")] {
+                            std::os::unix::fs::chown(path, Some(uid), Some(gid))
+                                .with_context(|| format!("handing over {}", path.display()))?;
+                        }
+                    }
                     this.env
                         .push(("SSH_AUTH_SOCK".into(), path.to_string_lossy().into_owned()));
                     this.accept_tasks.push(spawn_accept(
@@ -182,8 +194,12 @@ impl Drop for ServerForwards {
     }
 }
 
-fn agent_socket_dir() -> Result<tempfile::TempDir> {
+/// A private directory for agent sockets: in the daemon's runtime directory, or the
+/// temporary directory for a session running as another user, who can't enter the
+/// daemon's.
+fn agent_socket_dir(other_user: bool) -> Result<tempfile::TempDir> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|_| !other_user)
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     tempfile::Builder::new()

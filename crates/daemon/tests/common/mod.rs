@@ -188,6 +188,7 @@ pub async fn exec_on(from: &Node, peer: &str) -> anyhow::Result<Vec<u8>> {
         command: vec!["echo hi".into()],
         env: vec![],
         forwards: vec![],
+        user: None,
     };
     let mut out = Vec::new();
     exec::run(

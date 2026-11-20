@@ -3,7 +3,8 @@
 # with real x0 devices, an overlay ping, an IPv4 ping, a subnet route and its removal,
 # then a third node that joins by invite and gets tun from its certificate alone.
 #
-# Needs unshare/nsenter (util-linux), ip (iproute2) and ping. No root required.
+# Needs unshare/nsenter (util-linux), ip (iproute2) and ping. No root required. With a
+# subuid range for your user, it also checks sessions run as another local user.
 # TUN_CONGESTION picks the tun congestion controller (fixed, cubic or bbr). TUN_BENCH=1
 # adds iperf3 throughput and latency-under-load runs.
 #
@@ -12,7 +13,13 @@ set -euo pipefail
 
 if [[ "${TUN_TEST_INSIDE:-}" != 1 ]]; then
   x=$(realpath "${1:-target/debug/x}")
-  exec env TUN_TEST_INSIDE=1 unshare --user --map-root-user --net bash "$0" "$x"
+  users=()
+  if grep -q "^$(id -un):" /etc/subuid 2>/dev/null && command -v newuidmap >/dev/null; then
+    users=(--map-users=1:$(awk -F: -v u="$(id -un)" '$1 == u {print $2; exit}' /etc/subuid):65535
+           --map-groups=1:$(awk -F: -v u="$(id -un)" '$1 == u {print $2; exit}' /etc/subgid):65535)
+  fi
+  exec env TUN_TEST_INSIDE=1 TUN_TEST_USERS=$((${#users[@]} > 0)) \
+    unshare --user --map-root-user "${users[@]}" --net --mount bash "$0" "$x"
 fi
 x=$1
 
@@ -24,6 +31,21 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
+
+# A made-up local user for sessions on a daemon running as root (which they all are in
+# here). The empty nscd directory keeps glibc from asking the host's nscd instead.
+if [[ $TUN_TEST_USERS == 1 ]]; then
+  cp /etc/passwd "$tmp/passwd"
+  cp /etc/group "$tmp/group"
+  echo "tester:x:1500:1500::$tmp/tester:/bin/sh" >> "$tmp/passwd"
+  echo "tester:x:1500:" >> "$tmp/group"
+  mkdir "$tmp/tester" "$tmp/no-nscd"
+  chown 1500:1500 "$tmp/tester"
+  chmod 711 "$tmp"
+  mount --bind "$tmp/passwd" /etc/passwd
+  mount --bind "$tmp/group" /etc/group
+  if [[ -d /var/run/nscd ]]; then mount --bind "$tmp/no-nscd" /var/run/nscd; fi
+fi
 
 fail() { echo "FAIL: $*" >&2; for n in a b c; do echo "--- $n.log" >&2; cat "$tmp/$n.log" >&2 || true; done; exit 1; }
 pass() { echo "ok: $*"; }
@@ -244,6 +266,24 @@ wait_until "ping c's cert ipv4" ping -c 1 -W 1 100.64.0.3
 pass "ping to c's ipv4 100.64.0.3 from its certificate"
 xa status | grep -q "100.64.0.3/32 -> c" || fail "status lacks c's route by name"
 pass "status names c from its certificate"
+
+if [[ $TUN_TEST_USERS == 1 ]]; then
+  printf '\n[[allow]]\nfrom = ["tag:admin"]\ncaps = ["shell"]\nas = ["tester"]\n' >> "$tmp/c/config.toml"
+  xc reload >/dev/null 2>&1 || fail "c reload with as"
+  out=$(xa exec c 'id -un; pwd; echo "$HOME"' 2>&1) || fail "exec as tester: $out"
+  [[ $out == "tester"$'\n'"$tmp/tester"$'\n'"$tmp/tester" ]] || fail "exec ran as: $out"
+  pass "c, running as root, runs commands as the user in as"
+  if out=$(xa exec root@c id -un 2>&1); then fail "exec as root allowed: $out"; fi
+  [[ $out == *"may not run as root"* ]] || fail "exec as root: $out"
+  pass "root refused unless listed"
+  out=$(xa shell tester@c -- id -un </dev/null 2>&1) || fail "shell as tester: $out"
+  [[ $out == tester* ]] || fail "shell ran as: $out"
+  pass "shell sessions run as tester too"
+  out=$(SSH_AUTH_SOCK=/nonexistent xa exec -A c 'stat -c %u "${SSH_AUTH_SOCK%/*}" "$SSH_AUTH_SOCK"' 2>&1) ||
+    fail "agent: $out"
+  [[ $out == $'1500\n1500' ]] || fail "agent socket owner: $out"
+  pass "forwarded agent socket belongs to tester"
+fi
 
 xa revoke c >/dev/null 2>&1 || fail "revoke c"
 if ping -6 -c 1 -W 1 "$c_overlay" >/dev/null 2>&1; then fail "ping6 c still works after revoking it"; fi

@@ -3409,7 +3409,7 @@ dependencies = [
  "anyhow",
  "crossterm",
  "iroh",
- "portable-pty",
+ "libc",
  "serde",
  "serde_bytes",
  "tailormesh-core",

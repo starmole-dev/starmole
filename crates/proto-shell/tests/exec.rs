@@ -69,6 +69,7 @@ impl Harness {
                 ("EVIL".into(), "1".into()),
             ],
             forwards: forwards.forwards().to_vec(),
+            user: None,
         };
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let code = run(
@@ -191,6 +192,7 @@ async fn hangup_kills_the_command() {
         command: vec!["echo $$; exec sleep 60".into()],
         env: vec![],
         forwards: vec![],
+        user: None,
     };
     write_frame(&mut send, &request).await.unwrap();
     let reply: ShellReply = read_frame(&mut recv).await.unwrap().unwrap();
@@ -224,6 +226,7 @@ async fn connection_loss_kills_command_blocked_on_stdin() {
         command: vec!["echo $$; exec sleep 60".into()],
         env: vec![],
         forwards: vec![],
+        user: None,
     };
     write_frame(&mut send, &request).await.unwrap();
     let reply: ShellReply = read_frame(&mut recv).await.unwrap().unwrap();

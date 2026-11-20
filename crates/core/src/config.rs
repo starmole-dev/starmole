@@ -121,6 +121,8 @@ pub struct Config {
     /// Capabilities granted by certificate claims.
     #[serde(default)]
     pub allow: Vec<AllowRule>,
+    #[serde(default)]
+    pub daemon: DaemonConfig,
 }
 
 impl Config {
@@ -171,6 +173,29 @@ impl Config {
             if !listens.insert(addr) {
                 bail!("peer {peer:?}: {addr} is used by more than one forward");
             }
+        }
+        let user_lists = self
+            .peers
+            .iter()
+            .map(|p| (format!("peer {:?}", p.name), &p.caps, &p.users))
+            .chain(
+                self.allow
+                    .iter()
+                    .map(|r| ("[[allow]]".to_string(), &r.caps, &r.users)),
+            );
+        for (what, caps, users) in user_lists {
+            let runs_commands = caps
+                .iter()
+                .any(|c| matches!(c, CapName::Shell | CapName::Exec));
+            if !users.is_empty() && !runs_commands {
+                bail!("{what}: `as` only applies to the shell and exec caps");
+            }
+            for user in users {
+                check_user_name(user).with_context(|| what.clone())?;
+            }
+        }
+        for user in &self.daemon.operators {
+            check_user_name(user).context("[daemon] operators")?;
         }
         if !self.allow.is_empty() && self.network.id.is_none() {
             bail!("[[allow]] needs [network] id, which certificates are checked against");
@@ -341,6 +366,20 @@ pub struct PeerConfig {
     /// Addresses to dial this peer at directly, e.g. on a LAN without address lookup.
     #[serde(default)]
     pub addrs: Vec<SocketAddr>,
+    /// Local users this peer's shells and commands may run as, when the daemon runs as
+    /// root. The first is the default.
+    #[serde(default, rename = "as")]
+    pub users: Vec<String>,
+}
+
+/// The daemon itself.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonConfig {
+    /// Local users who may use and change the daemon, besides root and the user it runs
+    /// as. Anyone else may only ask for its status.
+    #[serde(default)]
+    pub operators: Vec<String>,
 }
 
 /// What this node lets peers with the `forward` cap reach.
@@ -390,6 +429,10 @@ pub enum CapName {
 pub struct AllowRule {
     pub from: Vec<Selector>,
     pub caps: Vec<CapName>,
+    /// Local users shells and commands may run as, when the daemon runs as root. The
+    /// first is the default.
+    #[serde(default, rename = "as")]
+    pub users: Vec<String>,
 }
 
 /// Matches certificate claims: `tag:server`, `group:ops`, `user:alice@corp`,
@@ -437,6 +480,19 @@ impl<'de> Deserialize<'de> for Selector {
             .parse()
             .map_err(serde::de::Error::custom)
     }
+}
+
+/// Fails unless `name` looks like a local user name.
+fn check_user_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !valid {
+        bail!("{name:?} isn't a user name");
+    }
+    Ok(())
 }
 
 /// `config` with `[network] id` and `issuer` set, other content untouched. Fails if it
@@ -515,6 +571,77 @@ mod tests {
 
     fn node() -> EndpointId {
         SecretKey::generate().public()
+    }
+
+    #[test]
+    fn users_and_operators() {
+        let c = Config::parse(&format!(
+            r#"
+            [network]
+            id = "{}"
+
+            [daemon]
+            operators = ["john"]
+
+            [[allow]]
+            from = ["tag:admin"]
+            caps = ["shell"]
+            as = ["john", "root"]
+
+            [[allow]]
+            from = ["tag:server"]
+            caps = ["tun"]
+
+            [[peer]]
+            name = "ci"
+            node = "{}"
+            caps = ["exec"]
+            as = ["ci"]
+            "#,
+            node(),
+            node()
+        ))
+        .unwrap();
+        assert_eq!(c.daemon.operators, ["john"]);
+        assert_eq!(c.allow[0].users, ["john", "root"]);
+        assert!(c.allow[1].users.is_empty());
+        assert_eq!(c.peers[0].users, ["ci"]);
+    }
+
+    #[test]
+    fn rejects_bad_users() {
+        let net = node();
+        for (toml, expected) in [
+            (
+                r#"[[allow]]
+                from = ["tag:a"]
+                caps = ["tun"]
+                as = ["john"]"#,
+                "only applies",
+            ),
+            (
+                r#"[[allow]]
+                from = ["tag:a"]
+                caps = ["exec"]
+                as = [""]"#,
+                "isn't a user name",
+            ),
+            (
+                r#"[[allow]]
+                from = ["tag:a"]
+                caps = ["shell"]
+                as = ["-oops"]"#,
+                "isn't a user name",
+            ),
+            (
+                r#"[daemon]
+                operators = ["a b"]"#,
+                "operators",
+            ),
+        ] {
+            let err = Config::parse(&format!("[network]\nid = \"{net}\"\n{toml}\n")).unwrap_err();
+            assert!(format!("{err:#}").contains(expected), "{toml}: {err:#}");
+        }
     }
 
     #[test]

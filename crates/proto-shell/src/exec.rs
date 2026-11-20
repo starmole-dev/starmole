@@ -23,7 +23,7 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::channels::{ChannelMsg, Channels, ClientForwards, Forward, ServerForwards};
-use crate::{ShellReply, forwarded_env, is_forwarded_env, login_shell, spawn_frame_reader};
+use crate::{ShellReply, forwarded_env, is_forwarded_env, runner, spawn_frame_reader};
 
 pub const ALPN: &[u8] = b"x/exec/1";
 
@@ -42,15 +42,18 @@ pub struct ExecRequest {
     pub env: Vec<(String, String)>,
     /// Local things to make reachable from the command, like the ssh agent.
     pub forwards: Vec<Forward>,
+    /// The local user to run as, as in [`crate::ShellRequest::user`].
+    pub user: Option<String>,
 }
 
 impl ExecRequest {
-    /// A request for `command` with the locale variables of this process.
-    pub fn new(command: Vec<String>, forwards: &[Forward]) -> Self {
+    /// A request to run `command` as `user`, with the locale variables of this process.
+    pub fn new(command: Vec<String>, forwards: &[Forward], user: Option<String>) -> Self {
         Self {
             command,
             env: forwarded_env(),
             forwards: forwards.to_vec(),
+            user,
         }
     }
 }
@@ -123,15 +126,21 @@ where
     }
 
     let (channels, mut channel_out) = Channels::new();
-    let forwards = match ServerForwards::start(&request.forwards, &channels) {
-        Ok(forwards) => forwards,
+    let prepared = runner(policy, &peer, &Capability::Exec, request.user.as_deref())
+        .map_err(|e| anyhow!(e))
+        .and_then(|runner| {
+            let forwards = ServerForwards::start(&request.forwards, &channels, runner.owner())?;
+            Ok((runner.shell_command(false)?, forwards))
+        });
+    let (cmd, forwards) = match prepared {
+        Ok(prepared) => prepared,
         Err(e) => {
             write_frame(&mut send, &ShellReply::Error(format!("{e:#}"))).await?;
             return Err(e);
         }
     };
 
-    let mut cmd = Command::new(login_shell());
+    let mut cmd = Command::from(cmd);
     cmd.arg("-c")
         .arg(request.command.join(" "))
         .envs(
@@ -146,9 +155,6 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(home) = std::env::var_os("HOME") {
-        cmd.current_dir(home);
-    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -157,7 +163,12 @@ where
         }
     };
     write_frame(&mut send, &ShellReply::Ok).await?;
-    tracing::info!(peer = %peer.fmt_short(), command = ?request.command, "exec started");
+    tracing::info!(
+        peer = %peer.fmt_short(),
+        user = request.user.as_deref(),
+        command = ?request.command,
+        "exec started"
+    );
 
     let stdin = child.stdin.take().expect("stdin is piped");
     let stdout = child.stdout.take().expect("stdout is piped");

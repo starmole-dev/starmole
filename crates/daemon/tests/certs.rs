@@ -95,6 +95,7 @@ async fn guard_fetches_the_cert_of_a_peer_that_dialed_directly() {
         command: vec!["echo hi".into()],
         env: vec![],
         forwards: vec![],
+        user: None,
     };
     let mut out = Vec::new();
     exec::run(
