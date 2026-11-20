@@ -49,6 +49,11 @@ impl ConfigDir {
         self.0.join("identity.key")
     }
 
+    /// This node's certificate chain, as installed by `x cert install`.
+    pub fn cert_file(&self) -> PathBuf {
+        self.0.join("cert")
+    }
+
     pub fn network_key(&self) -> PathBuf {
         self.0.join("network.key")
     }

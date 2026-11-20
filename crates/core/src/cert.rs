@@ -18,9 +18,17 @@ const CERT_DOMAIN: &[u8] = b"x/cert/v1";
 const CERT_ID_DOMAIN: &[u8] = b"x/cert-id/v1";
 const REVOCATION_DOMAIN: &[u8] = b"x/revocations/v1";
 const VERSION: u8 = 1;
+const TEXT_PREFIX: &str = "xcert1:";
 
 /// Clock difference tolerated between nodes, in seconds.
 pub const MAX_SKEW: u64 = 5 * 60;
+
+/// The system clock in unix seconds, as certificates use it.
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertBody {
@@ -34,6 +42,28 @@ pub struct CertBody {
     pub not_before: u64,
     pub not_after: u64,
     pub claims: Claims,
+}
+
+impl CertBody {
+    /// A current-version body valid for `ttl` seconds from `not_before`.
+    pub fn new(
+        network: NetworkId,
+        issuer: PublicKey,
+        subject: PublicKey,
+        not_before: u64,
+        ttl: u64,
+        claims: Claims,
+    ) -> Self {
+        Self {
+            version: VERSION,
+            network,
+            issuer,
+            subject,
+            not_before,
+            not_after: not_before.saturating_add(ttl),
+            claims,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +208,29 @@ pub struct Chain {
 }
 
 impl Chain {
+    /// The chain as one line of text, for files and pasting.
+    pub fn to_text(&self) -> String {
+        let hex: String = self.to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        format!("{TEXT_PREFIX}{hex}")
+    }
+
+    pub fn from_text(text: &str) -> Result<Self, CertError> {
+        let malformed = |what: &str| CertError::Malformed(what.into());
+        let hex = text
+            .trim()
+            .strip_prefix(TEXT_PREFIX)
+            .ok_or_else(|| malformed("missing xcert1: prefix"))?;
+        if !hex.is_ascii() || hex.len() % 2 != 0 {
+            return Err(malformed("not hex"));
+        }
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+            .collect::<Result<Vec<u8>, _>>()
+            .map_err(|_| malformed("not hex"))?;
+        Self::from_bytes(&bytes)
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         postcard::to_stdvec(self).expect("chains always serialize")
     }
@@ -764,5 +817,53 @@ mod tests {
         assert!(!matches_any(&p, "cix"));
         assert!(!matches_any(&p, "server"));
         assert!(!matches_any(&[], "ci"));
+    }
+
+    #[test]
+    fn text_form_round_trips_and_rejects_junk() {
+        let (net, node) = (net(), SecretKey::generate());
+        let chain = root_signed(&net, &node, member(&["server"]));
+        let text = chain.to_text();
+        assert!(text.starts_with("xcert1:"));
+        assert_eq!(Chain::from_text(&format!("  {text}\n")).unwrap(), chain);
+        for junk in [
+            "",
+            "xcert1:",
+            "xcert1:abc",
+            "xcert1:zz",
+            "xcert1:ééé",
+            &text[7..],
+        ] {
+            assert!(
+                matches!(Chain::from_text(junk), Err(CertError::Malformed(_))),
+                "{junk:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_body_sets_version_and_lifetime() {
+        let (net, node) = (net(), SecretKey::generate());
+        let b = CertBody::new(
+            net.id,
+            net.key.public(),
+            node.public(),
+            NOW,
+            DAY,
+            Claims::Member(member(&[])),
+        );
+        assert_eq!(
+            (b.version, b.not_before, b.not_after),
+            (VERSION, NOW, NOW + DAY)
+        );
+        let forever = CertBody::new(
+            net.id,
+            net.key.public(),
+            node.public(),
+            NOW,
+            u64::MAX,
+            b.claims,
+        );
+        assert_eq!(forever.not_after, u64::MAX);
     }
 }

@@ -3336,6 +3336,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ipnet",
  "iroh",
  "portable-pty",
  "tailormesh-core",

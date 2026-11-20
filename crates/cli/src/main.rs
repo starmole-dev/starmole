@@ -1,3 +1,5 @@
+mod certs;
+
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -48,6 +50,11 @@ enum Command {
     Peer {
         #[command(subcommand)]
         command: PeerCommand,
+    },
+    /// This node's certificate
+    Cert {
+        #[command(subcommand)]
+        command: certs::CertCommand,
     },
     /// Run the daemon in the foreground
     Daemon,
@@ -120,6 +127,8 @@ enum Command {
 enum NetCommand {
     /// Generate a network keypair (once per network)
     Init,
+    /// Sign a member certificate for a node with the network key
+    Sign(certs::SignArgs),
 }
 
 #[derive(Subcommand)]
@@ -176,6 +185,10 @@ async fn main() -> Result<()> {
         Command::Net {
             command: NetCommand::Init,
         } => net_init(&dir),
+        Command::Net {
+            command: NetCommand::Sign(args),
+        } => certs::sign(&dir, args),
+        Command::Cert { command } => certs::run(&dir, command),
         Command::Peer {
             command: PeerCommand::Add { name, node, caps },
         } => peer_add(&dir, &socket, &name, node, &caps).await,
