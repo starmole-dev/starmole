@@ -167,6 +167,8 @@ struct Inner {
     conns: Mutex<HashMap<(EndpointId, Vec<u8>), Connection>>,
     /// Inbound connections, for status. Weak, so they close when their handler is done.
     accepted: Mutex<Vec<WeakConnectionHandle>>,
+    /// Unix time each peer's last connection was open, since the daemon started.
+    last_seen: Arc<Mutex<HashMap<EndpointId, u64>>>,
     forwards: Forwards,
     tun: Tun,
     /// Peer `addrs` from config.
@@ -239,6 +241,7 @@ impl Daemon {
             cert_changed: Arc::default(),
             conns: Mutex::default(),
             accepted: Mutex::default(),
+            last_seen: Arc::default(),
             forwards: Forwards::default(),
             tun,
             static_addrs,
@@ -333,6 +336,7 @@ impl Hooks for InnerHooks {
 
     fn accepted(&self, conn: &Connection) {
         if let Some(inner) = self.0.upgrade() {
+            inner.track(conn);
             let mut accepted = inner.accepted.lock().expect("accepted lock poisoned");
             accepted.retain(|weak| weak.upgrade().is_some());
             accepted.push(conn.weak_handle());
@@ -579,7 +583,25 @@ impl Inner {
             .lock()
             .expect("conns lock poisoned")
             .insert(key, conn.clone());
+        self.track(&conn);
         Ok(conn)
+    }
+
+    /// Notes `conn`'s peer as seen now and again when the connection closes.
+    fn track(&self, conn: &Connection) {
+        let peer = conn.remote_id();
+        let seen = self.last_seen.clone();
+        let mark = move || {
+            seen.lock()
+                .expect("last seen lock poisoned")
+                .insert(peer, cert::now());
+        };
+        mark();
+        let closed = conn.weak_handle().closed();
+        tokio::spawn(async move {
+            closed.await;
+            mark();
+        });
     }
 
     /// The member name in `peer`'s certificate, if this node holds a valid one.
@@ -620,29 +642,38 @@ impl Inner {
                     ))
                 });
             let (path, rtt_micros) = selected.unzip();
+            let last_seen = self
+                .last_seen
+                .lock()
+                .expect("last seen lock poisoned")
+                .get(&node)
+                .copied();
             PeerStatus {
                 name,
                 node,
                 path,
                 rtt_micros,
+                last_seen,
             }
         };
 
-        let named = config
+        // `[[peer]]` entries, then members known by certificate, then anyone else
+        // connected, each listed once.
+        let me = self.endpoint.id();
+        let mut members = self.policy.cache.members(cert::now());
+        members.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+        let mut listed = BTreeSet::new();
+        let peers = config
             .peers
             .iter()
-            .map(|p| peer_status(Some(p.name.clone()), p.node));
-        let unnamed: BTreeSet<EndpointId> = live
-            .iter()
-            .map(|conn| conn.remote_id())
-            .filter(|node| !config.peers.iter().any(|p| p.node == *node))
-            .collect();
-        let peers = named
+            .map(|p| (Some(p.name.clone()), p.node))
+            .chain(members.into_iter().map(|(node, m)| (Some(m.name), node)))
             .chain(
-                unnamed
-                    .into_iter()
-                    .map(|node| peer_status(self.cert_name(&node), node)),
+                live.iter()
+                    .map(|c| (self.cert_name(&c.remote_id()), c.remote_id())),
             )
+            .filter(|(_, node)| *node != me && listed.insert(*node))
+            .map(|(name, node)| peer_status(name, node))
             .collect();
 
         Status {

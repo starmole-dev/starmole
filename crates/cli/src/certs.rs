@@ -383,7 +383,7 @@ fn expiry(not_after: u64) -> String {
 }
 
 /// A duration like `29d 23h`, `5h 12m` or `40s`.
-fn human(secs: u64) -> String {
+pub(crate) fn human(secs: u64) -> String {
     let (d, h, m) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
     match (d, h, m) {
         (0, 0, 0) => format!("{secs}s"),

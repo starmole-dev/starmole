@@ -22,7 +22,8 @@ Connections go through [iroh](https://iroh.computer):
   direct paths possible behind NATs that would otherwise block them.
 
 The relay only ever sees encrypted QUIC packets. `knit status` and `knit ping` show whether a
-connection is direct or relayed.
+connection is direct or relayed. `knit status` also lists members it isn't connected to,
+and when each was last connected.
 
 ## Protocols
 

@@ -76,6 +76,8 @@ pub struct PeerStatus {
     /// Selected path of an open connection, if any.
     pub path: Option<String>,
     pub rtt_micros: Option<u64>,
+    /// Unix time a connection to it was last open, if one was since the daemon started.
+    pub last_seen: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

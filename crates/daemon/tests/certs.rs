@@ -200,3 +200,71 @@ async fn members_with_nothing_saved_learn_each_other_from_the_issuer() {
     reload(&ws, &with_issuer("")).await;
     eventually_exec(&ws, "mac").await;
 }
+
+async fn peers(node: &Node) -> Vec<meshknit_daemon::ipc::PeerStatus> {
+    match node.request(&Request::Status).await.unwrap() {
+        Response::Status(status) => status.peers,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn status_lists_known_members_and_when_they_were_last_connected() {
+    let net = Net::new();
+    let issuer = spawn(Setup {
+        config: format!("[network]\nid = \"{}\"\n", net.id),
+        cert: Some(&|k| net.sign_named(k, "home", &["admin"], 3_600)),
+        network_key: Some(&net.key),
+        ..Setup::default()
+    })
+    .await;
+    let mac = start(
+        &net,
+        Some(&|k| net.sign_named(k, "mac", &["admin"], 3_600)),
+        ADMINS_GET_EXEC,
+    )
+    .await;
+    let ws = start(
+        &net,
+        Some(&|k| net.sign_named(k, "ws", &["admin"], 3_600)),
+        "",
+    )
+    .await;
+    introduce(&mac, &issuer);
+    introduce(&ws, &issuer);
+    introduce(&issuer, &mac);
+    introduce(&ws, &mac);
+    let with_issuer = |extra: &str| {
+        format!(
+            "[network]\nid = \"{}\"\nissuer = \"{}\"\n{extra}",
+            net.id,
+            issuer.id()
+        )
+    };
+    reload(&mac, &with_issuer(ADMINS_GET_EXEC)).await;
+    eventually_exec(&issuer, "mac").await;
+    reload(&ws, &with_issuer("")).await;
+    eventually_exec(&ws, "mac").await;
+
+    // ws lists home, which it only synced with, and mac, which it just used.
+    let listed = peers(&ws).await;
+    let find = |list: &[meshknit_daemon::ipc::PeerStatus], name: &str| {
+        list.iter()
+            .find(|p| p.name.as_deref() == Some(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} not in {list:?}"))
+    };
+    find(&listed, "home");
+    assert!(find(&listed, "mac").last_seen.is_some());
+
+    // Once mac goes away, ws still lists it, with when it was last connected.
+    mac.daemon.shutdown().await.unwrap();
+    for _ in 0..50 {
+        if find(&peers(&ws).await, "mac").path.is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let gone = find(&peers(&ws).await, "mac");
+    assert!(gone.path.is_none() && gone.last_seen.is_some(), "{gone:?}");
+}

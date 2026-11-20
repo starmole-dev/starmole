@@ -583,14 +583,14 @@ async fn status(socket: &Path) -> Result<()> {
         .max()
         .unwrap_or(0)
         .max(1);
+    let now = meshknit_core::cert::now();
     for peer in &status.peers {
         let name = peer.name.as_deref().unwrap_or("-");
-        let state = match (&peer.path, peer.rtt_micros) {
-            (Some(path), Some(rtt)) => format!("{path} ({:.1?})", Duration::from_micros(rtt)),
-            (Some(path), None) => path.clone(),
-            (None, _) => "not connected".into(),
-        };
-        println!("{name:<width$}  {}  {state}", peer.node.fmt_short());
+        println!(
+            "{name:<width$}  {}  {}",
+            peer.node.fmt_short(),
+            peer_state(peer, now)
+        );
     }
     if !status.forwards.is_empty() {
         println!("forwards");
@@ -803,11 +803,52 @@ async fn listen(dir: &ConfigDir) -> Result<()> {
     Ok(())
 }
 
+/// The connection path and round trip, or when the peer was last connected.
+fn peer_state(peer: &ipc::PeerStatus, now: u64) -> String {
+    match (&peer.path, peer.rtt_micros, peer.last_seen) {
+        (Some(path), Some(rtt), _) => format!("{path} ({:.1?})", Duration::from_micros(rtt)),
+        (Some(path), None, _) => path.clone(),
+        (None, _, Some(seen)) if seen + 1 >= now => "last seen just now".into(),
+        (None, _, Some(seen)) => {
+            format!("last seen {} ago", certs::human(now.saturating_sub(seen)))
+        }
+        (None, _, None) => "not seen since start".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use iroh::SecretKey;
 
     use super::*;
+
+    #[test]
+    fn peer_states() {
+        let peer = |path: Option<&str>, rtt_micros, last_seen| ipc::PeerStatus {
+            name: None,
+            node: node(),
+            path: path.map(String::from),
+            rtt_micros,
+            last_seen,
+        };
+        assert_eq!(
+            peer_state(&peer(Some("direct 1.2.3.4:5"), Some(6_300), Some(1)), 9),
+            "direct 1.2.3.4:5 (6.3ms)"
+        );
+        assert_eq!(peer_state(&peer(Some("relay"), None, None), 9), "relay");
+        assert_eq!(
+            peer_state(&peer(None, None, Some(1_000)), 1_000),
+            "last seen just now"
+        );
+        assert_eq!(
+            peer_state(&peer(None, None, Some(1_000)), 1_300),
+            "last seen 5m ago"
+        );
+        assert_eq!(
+            peer_state(&peer(None, None, None), 9),
+            "not seen since start"
+        );
+    }
 
     fn node() -> EndpointId {
         SecretKey::generate().public()

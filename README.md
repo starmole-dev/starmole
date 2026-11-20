@@ -9,6 +9,7 @@ node    3b6f0d2e8c41a7e95d0c2f6b8e1a4d7c9f3b5e2a8d6c1f4e7b9a2d5c8e1f3a6b
 network 9a41c7f2b0e6d3a8c5f1b7e4d2a9c6f3b8e5d1a7c4f2b9e6d3a8c5f1b7e4d2a9
 workstation  51f8a2c9e3  direct 192.168.20.31:41641 (6.8ms)
 mac          c07e4b1d9a  relay https://euc1-1.relay.n0.iroh.link./ (31.2ms)
+nas          9d2e7a4f1b  last seen 2h 5m ago
 
 $ knit shell workstation
 john@workstation:~$
