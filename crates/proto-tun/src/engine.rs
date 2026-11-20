@@ -22,7 +22,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use ipnet::IpNet;
 use iroh::EndpointId;
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, ConnectionError, Side};
 use serde::{Deserialize, Serialize};
 use tailormesh_core::echo::current_path;
 use tailormesh_core::framing::{read_frame, write_frame};
@@ -36,6 +36,8 @@ use crate::routes::RouteTable;
 
 /// QUIC close code for peers without the `tun` cap.
 pub const CLOSE_NOT_ALLOWED: u32 = 0x403;
+/// QUIC close code for the second of two connections between the same peers.
+pub const CLOSE_DUPLICATE: u32 = 0x409;
 /// Packets held per peer while its connection is being dialed.
 const MAX_QUEUED: usize = 32;
 
@@ -58,6 +60,8 @@ struct Advert {
 }
 
 pub struct EngineConfig {
+    /// This node's id.
+    pub me: EndpointId,
     /// This node's overlay address.
     pub overlay: Ipv6Addr,
     pub ipv4: Option<Ipv4Addr>,
@@ -217,7 +221,7 @@ impl Engine {
             .cloned();
         match conn {
             Some(conn) => self.send(&conn, packet),
-            None => self.queue_and_dial(peer, packet),
+            None => self.queue_and_dial(peer, Some(packet)),
         }
     }
 
@@ -270,14 +274,31 @@ impl Engine {
         true
     }
 
-    fn queue_and_dial(self: &Arc<Self>, peer: EndpointId, packet: Packet) {
+    /// Dials every peer the policy lets use tun and that isn't connected yet, so the
+    /// first packet doesn't wait for a dial. A peer that comes up later dials this node.
+    pub fn connect_peers(self: &Arc<Self>) {
+        let connected = self.links();
+        for (peer, _, _) in &self.config.peers {
+            if self.config.policy.authorize(peer, &Capability::Tun)
+                && !connected.iter().any(|link| link.peer == *peer)
+            {
+                self.queue_and_dial(*peer, None);
+            }
+        }
+    }
+
+    /// Queues `packet`, if any, for `peer` and dials it unless a dial is in flight.
+    fn queue_and_dial(self: &Arc<Self>, peer: EndpointId, packet: Option<Packet>) {
         let first = {
             let mut queued = self.queued.lock().expect("queue lock");
+            let first = !queued.contains_key(&peer);
             let queue = queued.entry(peer).or_default();
-            if queue.len() < MAX_QUEUED {
+            if let Some(packet) = packet
+                && queue.len() < MAX_QUEUED
+            {
                 queue.push(packet);
             }
-            queue.len() == 1
+            first
         };
         if !first {
             return;
@@ -289,7 +310,11 @@ impl Engine {
             let queued = engine.queued.lock().expect("queue lock").remove(&peer);
             match result {
                 Ok(conn) => {
-                    engine.register(conn.clone());
+                    engine.register(conn);
+                    // The peer may have dialed too, and its connection won the tie.
+                    let Some(conn) = engine.lock_conns().get(&peer).cloned() else {
+                        return;
+                    };
                     for packet in queued.into_iter().flatten() {
                         engine.send(&conn, packet);
                     }
@@ -301,6 +326,9 @@ impl Engine {
 
     /// Starts using a connection to a peer, dialed or accepted: reads its datagrams and
     /// exchanges route adverts. Closes it if the peer lacks the `tun` cap.
+    ///
+    /// When both peers dialed, both keep the connection dialed by the peer with the
+    /// smaller id and close the other, so they agree without talking about it.
     pub fn register(self: &Arc<Self>, conn: Connection) {
         let peer = conn.remote_id();
         if !self.config.policy.authorize(&peer, &Capability::Tun) {
@@ -308,27 +336,63 @@ impl Engine {
             conn.close(CLOSE_NOT_ALLOWED.into(), b"tun not allowed");
             return;
         }
-        self.lock_conns().insert(peer, conn.clone());
+        {
+            let mut conns = self.lock_conns();
+            if let Some(existing) = conns.get(&peer).filter(|c| c.close_reason().is_none()) {
+                let duplicate = if self.preferred(existing) && !self.preferred(&conn) {
+                    &conn
+                } else {
+                    existing
+                };
+                duplicate.close(CLOSE_DUPLICATE.into(), b"duplicate tun connection");
+                if duplicate.stable_id() == conn.stable_id() {
+                    return;
+                }
+            }
+            conns.insert(peer, conn.clone());
+        }
 
         let engine = self.clone();
         let task = tokio::spawn(async move {
             let (_, routes) =
                 tokio::join!(engine.read_datagrams(&conn), engine.exchange_adverts(&conn));
+            let current = {
+                let mut conns = engine.lock_conns();
+                let current = conns
+                    .get(&peer)
+                    .is_some_and(|c| c.stable_id() == conn.stable_id());
+                if current {
+                    conns.remove(&peer);
+                }
+                current
+            };
+            // A replaced connection's routes now belong to its replacement. That includes
+            // one the peer closed as a duplicate: its replacement may still be on the way.
+            let replaced_by_peer = matches!(
+                conn.close_reason(),
+                Some(ConnectionError::ApplicationClosed(close))
+                    if close.error_code == CLOSE_DUPLICATE.into()
+            );
+            if !current || replaced_by_peer {
+                return;
+            }
             let mut table = engine.table.write().expect("table lock");
             for net in routes {
                 table.remove(net, peer);
                 (engine.config.on_route)(RouteEvent::Removed(net));
             }
-            drop(table);
-            let mut conns = engine.lock_conns();
-            if conns
-                .get(&peer)
-                .is_some_and(|c| c.stable_id() == conn.stable_id())
-            {
-                conns.remove(&peer);
-            }
         });
         self.lock_tasks().push(task);
+    }
+
+    /// Whether `conn` was dialed by whichever of the two peers has the smaller id.
+    fn preferred(&self, conn: &Connection) -> bool {
+        let peer = conn.remote_id();
+        let dialer = match conn.side() {
+            Side::Client => self.config.me,
+            Side::Server => peer,
+        };
+        dialer == self.config.me.min(peer)
     }
 
     async fn read_datagrams(&self, conn: &Connection) {

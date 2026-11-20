@@ -55,6 +55,7 @@ impl Tun {
         })?;
         let engine = Engine::start(
             EngineConfig {
+                me,
                 overlay,
                 ipv4,
                 peers: config
@@ -80,6 +81,7 @@ impl Tun {
             to_device,
         );
         self.server.set(Some(engine.clone()));
+        engine.connect_peers();
         tracing::info!(device = DEVICE_NAME, %overlay, ?ipv4, "tun up");
         *self.lock() = Some(Running {
             engine,

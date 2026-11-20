@@ -174,6 +174,7 @@ async fn pair(setup: Setup) -> (Node, Node) {
     let b = start_node(
         b_ep.clone(),
         EngineConfig {
+            me: b_id,
             overlay: overlay_addr(&net, &b_id),
             ipv4: Some(b_v4),
             peers: vec![(a_id, overlay_addr(&net, &a_id), Some(a_v4))],
@@ -196,6 +197,7 @@ async fn pair(setup: Setup) -> (Node, Node) {
     let a = start_node(
         a_ep.clone(),
         EngineConfig {
+            me: a_id,
             overlay: overlay_addr(&net, &a_id),
             ipv4: Some(a_v4),
             peers: a_peers,
@@ -428,4 +430,49 @@ async fn own_quic_traffic_is_not_sent_through_the_tunnel() {
     a.send.send(other.clone()).await.unwrap();
     b.expect(&other).await;
     assert_eq!(a.engine.counters.dropped_loop.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn connect_peers_dials_before_any_traffic() {
+    let (a, b) = pair(Setup::default()).await;
+    a.engine.connect_peers();
+    wait_for(|| a.engine.links().len() == 1 && b.engine.links().len() == 1).await;
+}
+
+#[tokio::test]
+async fn duplicate_connections_settle_on_one_and_keep_routes() {
+    let (mut a, mut b) = pair(Setup::default()).await;
+    a.engine.connect_peers();
+    let subnet: IpNet = SUBNET.parse().unwrap();
+    let has_route = |n: &Node| n.engine.routes().iter().any(|(net, _)| *net == subnet);
+    wait_for(|| has_route(&a) && b.engine.links().len() == 1).await;
+
+    // A second connection from each side in turn. Whichever peer has the smaller id,
+    // one of these replaces the current connection and the other is refused.
+    let (a_ep, b_ep) = (a.router.endpoint().clone(), b.router.endpoint().clone());
+    let from_b = b_ep.connect(loopback_addr(&a_ep), ALPN).await.unwrap();
+    b.engine.register(from_b);
+    let from_a = a_ep.connect(loopback_addr(&b_ep), ALPN).await.unwrap();
+    a.engine.register(from_a);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(a.engine.links().len(), 1);
+    assert_eq!(b.engine.links().len(), 1);
+    assert!(has_route(&a), "the route went away with a duplicate");
+    assert!(
+        !a.routes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, RouteEvent::Removed(net) if *net == subnet)),
+        "the route was reported removed"
+    );
+
+    // Both sides kept the same connection: packets get through both ways.
+    let to_lan = packet(a.ipv4.into(), subnet_host(), b"lan");
+    a.send.send(to_lan.clone()).await.unwrap();
+    b.expect(&to_lan).await;
+    let back = packet(b.overlay.into(), a.overlay.into(), b"back");
+    b.send.send(back.clone()).await.unwrap();
+    a.expect(&back).await;
 }
