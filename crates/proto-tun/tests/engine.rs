@@ -476,3 +476,35 @@ async fn duplicate_connections_settle_on_one_and_keep_routes() {
     b.send.send(back.clone()).await.unwrap();
     a.expect(&back).await;
 }
+
+#[tokio::test]
+async fn peers_can_change_while_running() {
+    let (a, mut b) = pair(Setup::default()).await;
+    let b_id = b.router.endpoint().id();
+    let b_peer = (b_id, b.overlay, Some(b.ipv4));
+    let b_v4: IpNet = "100.64.0.2/32".parse().unwrap();
+    let ping = packet(a.overlay.into(), b.overlay.into(), b"ping");
+    a.send.send(ping.clone()).await.unwrap();
+    b.expect(&ping).await;
+
+    a.engine.set_peers(vec![]);
+    assert!(!a.engine.routes().iter().any(|(_, peer)| *peer == b_id));
+    assert_eq!(
+        a.routes.lock().unwrap().last(),
+        Some(&RouteEvent::Removed(b_v4))
+    );
+    a.send.send(ping.clone()).await.unwrap();
+    b.expect_nothing().await;
+
+    a.engine.set_peers(vec![b_peer]);
+    assert_eq!(
+        a.routes.lock().unwrap().last(),
+        Some(&RouteEvent::Added(b_v4))
+    );
+    a.send.send(ping.clone()).await.unwrap();
+    b.expect(&ping).await;
+    // Setting the same peers again changes nothing.
+    let events = a.routes.lock().unwrap().len();
+    a.engine.set_peers(vec![b_peer]);
+    assert_eq!(a.routes.lock().unwrap().len(), events);
+}

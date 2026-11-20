@@ -35,7 +35,18 @@ pub struct DeviceConfig {
 pub struct Device {
     pub name: String,
     pub index: u32,
-    tasks: [JoinHandle<()>; 2],
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Device {
+    /// Stops reading and writing and waits until the device is gone, so one with the same
+    /// name can be opened right after.
+    pub async fn close(mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+    }
 }
 
 impl Drop for Device {
@@ -99,7 +110,7 @@ pub fn open(
         Device {
             name: config.name.clone(),
             index,
-            tasks: [reader, writer],
+            tasks: vec![reader, writer],
         },
         from_device,
         to_device,

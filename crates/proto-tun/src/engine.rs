@@ -59,14 +59,17 @@ struct Advert {
     routes: Vec<IpNet>,
 }
 
+/// A peer to route to: its id, overlay address and optional IPv4 address.
+pub type Peer = (EndpointId, Ipv6Addr, Option<Ipv4Addr>);
+
 pub struct EngineConfig {
     /// This node's id.
     pub me: EndpointId,
     /// This node's overlay address.
     pub overlay: Ipv6Addr,
     pub ipv4: Option<Ipv4Addr>,
-    /// Peers to route to: their overlay address and optional IPv4 address.
-    pub peers: Vec<(EndpointId, Ipv6Addr, Option<Ipv4Addr>)>,
+    /// Peers to route to at start. See [`Engine::set_peers`].
+    pub peers: Vec<Peer>,
     /// Subnets this node advertises.
     pub exposed: Vec<IpNet>,
     pub accept_routes: bool,
@@ -147,6 +150,9 @@ impl Link {
 pub struct Engine {
     config: EngineConfig,
     table: RwLock<RouteTable>,
+    peers: Mutex<Vec<Peer>>,
+    /// Host routes to peers in `table`: overlay and IPv4 addresses.
+    hosts: Mutex<Vec<(IpNet, EndpointId)>>,
     conns: Mutex<HashMap<EndpointId, Connection>>,
     queued: Mutex<HashMap<EndpointId, Vec<Packet>>>,
     fragmenter: Mutex<Fragmenter>,
@@ -166,21 +172,12 @@ impl Engine {
         mut from_device: mpsc::Receiver<Packet>,
         to_device: mpsc::Sender<Bytes>,
     ) -> Arc<Self> {
-        let mut table = RouteTable::default();
-        for (peer, overlay, ipv4) in &config.peers {
-            if config.policy.authorize(peer, &Capability::Tun) {
-                table.insert(IpNet::from(IpAddr::V6(*overlay)), *peer);
-                if let Some(ip) = ipv4 {
-                    let host = IpNet::from(IpAddr::V4(*ip));
-                    table.insert(host, *peer);
-                    // The overlay /48 is routed to the device already; IPv4 hosts aren't.
-                    (config.on_route)(RouteEvent::Added(host));
-                }
-            }
-        }
+        let peers = config.peers.clone();
         let engine = Arc::new(Self {
             config,
-            table: RwLock::new(table),
+            table: RwLock::default(),
+            peers: Mutex::default(),
+            hosts: Mutex::default(),
             conns: Mutex::default(),
             queued: Mutex::default(),
             fragmenter: Mutex::default(),
@@ -196,6 +193,7 @@ impl Engine {
             }
         });
         engine.lock_tasks().push(outbound);
+        engine.set_peers(peers);
         engine
     }
 
@@ -274,15 +272,56 @@ impl Engine {
         true
     }
 
+    /// Replaces the peers to route to, and routes to those the policy lets use tun. Closes
+    /// connections of peers that may no longer use it.
+    pub fn set_peers(&self, peers: Vec<Peer>) {
+        let policy = &self.config.policy;
+        let hosts: Vec<(IpNet, EndpointId)> = peers
+            .iter()
+            .filter(|(peer, _, _)| policy.authorize(peer, &Capability::Tun))
+            .flat_map(|&(peer, overlay, ipv4)| {
+                std::iter::once(IpAddr::V6(overlay))
+                    .chain(ipv4.map(IpAddr::V4))
+                    .map(move |ip| (IpNet::from(ip), peer))
+            })
+            .collect();
+        {
+            let mut table = self.table.write().expect("table lock");
+            let mut old = self.hosts.lock().expect("hosts lock");
+            // The overlay /48 is routed to the device already; IPv4 hosts aren't.
+            for &(net, peer) in old.iter().filter(|route| !hosts.contains(route)) {
+                table.remove(net, peer);
+                if net.addr().is_ipv4() {
+                    (self.config.on_route)(RouteEvent::Removed(net));
+                }
+            }
+            for &(net, peer) in hosts.iter().filter(|route| !old.contains(route)) {
+                table.insert(net, peer);
+                if net.addr().is_ipv4() {
+                    (self.config.on_route)(RouteEvent::Added(net));
+                }
+            }
+            *old = hosts;
+        }
+        *self.peers.lock().expect("peers lock") = peers;
+        for (peer, conn) in self.lock_conns().iter() {
+            if !policy.authorize(peer, &Capability::Tun) {
+                tracing::info!(peer = %peer.fmt_short(), "tun no longer allowed");
+                conn.close(CLOSE_NOT_ALLOWED.into(), b"tun not allowed");
+            }
+        }
+    }
+
     /// Dials every peer the policy lets use tun and that isn't connected yet, so the
     /// first packet doesn't wait for a dial. A peer that comes up later dials this node.
     pub fn connect_peers(self: &Arc<Self>) {
         let connected = self.links();
-        for (peer, _, _) in &self.config.peers {
-            if self.config.policy.authorize(peer, &Capability::Tun)
-                && !connected.iter().any(|link| link.peer == *peer)
+        let peers = self.peers.lock().expect("peers lock").clone();
+        for (peer, _, _) in peers {
+            if self.config.policy.authorize(&peer, &Capability::Tun)
+                && !connected.iter().any(|link| link.peer == peer)
             {
-                self.queue_and_dial(*peer, None);
+                self.queue_and_dial(peer, None);
             }
         }
     }
@@ -504,18 +543,12 @@ impl Engine {
         for task in self.lock_tasks().drain(..) {
             task.abort();
         }
-        let overlays: Vec<IpNet> = self
-            .config
-            .peers
-            .iter()
-            .map(|(_, v6, _)| IpNet::from(IpAddr::V6(*v6)))
-            .collect();
         let table = self.table.read().expect("table lock");
-        for (net, _) in table
-            .entries()
-            .iter()
-            .filter(|(n, _)| !overlays.contains(n))
-        {
+        let hosts = self.hosts.lock().expect("hosts lock");
+        // Overlay host routes were never reported: the overlay /48 covers them.
+        let reported =
+            |route: &&(IpNet, EndpointId)| route.0.addr().is_ipv4() || !hosts.contains(route);
+        for (net, _) in table.entries().iter().filter(reported) {
             (self.config.on_route)(RouteEvent::Removed(*net));
         }
     }

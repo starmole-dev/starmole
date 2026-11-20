@@ -20,12 +20,13 @@ use iroh::endpoint::{
 };
 use iroh::protocol::{DynProtocolHandler, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
-use tailormesh_core::cert::{self, Chain, Revocations};
+use tailormesh_core::addr::overlay_addr;
+use tailormesh_core::cert::{self, Chain, Claims, Member, Revocations};
 use tailormesh_core::config::{Config, ConfigDir};
 use tailormesh_core::echo::{self, Echo};
 use tailormesh_core::enroll;
 use tailormesh_core::framing::{read_frame, write_frame};
-use tailormesh_core::guard::Guarded;
+use tailormesh_core::guard::{CLOSE_NOT_ALLOWED, Guarded};
 use tailormesh_core::membership::{self, Membership, SyncHandler, SyncTask};
 use tailormesh_core::network::NetworkId;
 use tailormesh_core::policy::{AllowlistPolicy, Capability, CertCache, CertPolicy, Policy};
@@ -39,7 +40,6 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
 use crate::accept::{Acceptor, Hooks};
-use crate::enrollment::Renewal;
 use crate::forwards::Forwards;
 use crate::ipc::{PeerStatus, Request, Response, Status};
 use crate::tun::Tun;
@@ -128,8 +128,9 @@ pub struct Daemon {
     acceptor: Acceptor,
     /// Works around iroh not mapping ports over PCP/NAT-PMP.
     _portmap: Option<PortMap>,
-    _renewal: Renewal,
+    _renewal: Task,
     _sync: SyncTask,
+    _cert_watch: Task,
 }
 
 struct Inner {
@@ -219,8 +220,13 @@ impl Daemon {
             this: this.clone(),
         });
         inner.forwards.apply(wanted, &inner.this);
-        if tun_enabled && let Err(e) = inner.tun_up() {
-            tracing::error!("tun not started: {e:#}");
+        if tun_enabled {
+            let inner = inner.clone();
+            tokio::spawn(async move {
+                if let Err(e) = inner.tun_up().await {
+                    tracing::error!("tun not started: {e:#}");
+                }
+            });
         }
 
         let acceptor = Acceptor::spawn(
@@ -229,14 +235,16 @@ impl Daemon {
             Arc::new(InnerHooks(inner.this.clone())),
         );
         let _portmap = portmap::start(inner.endpoint.clone());
-        let _renewal = Renewal::spawn(inner.this.clone());
+        let _renewal = enrollment::spawn_renewal(inner.this.clone());
         let _sync = inner.membership.spawn_sync();
+        let _cert_watch = watch_certs(inner.this.clone(), inner.policy.cache.changes());
         Self {
             inner,
             acceptor,
             _portmap,
             _renewal,
             _sync,
+            _cert_watch,
         }
     }
 
@@ -265,10 +273,29 @@ impl Daemon {
 
     pub async fn shutdown(self) -> Result<()> {
         self.inner.forwards.stop_all();
-        self.inner.tun.down();
+        self.inner.tun.down().await;
         self.acceptor.shutdown().await;
         Ok(())
     }
+}
+
+/// Aborts its task when dropped.
+pub(crate) struct Task(tokio::task::JoinHandle<()>);
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Calls [`Inner::certs_changed`] whenever the certificate cache changes.
+fn watch_certs(inner: Weak<Inner>, mut changes: tokio::sync::watch::Receiver<u64>) -> Task {
+    Task(tokio::spawn(async move {
+        while changes.changed().await.is_ok() {
+            let Some(inner) = inner.upgrade() else { return };
+            inner.certs_changed();
+        }
+    }))
 }
 
 /// The daemon's side of the acceptor. Weak, so the accept loop doesn't keep it alive.
@@ -329,15 +356,15 @@ impl Inner {
             }
             Request::Status => Ok(Response::Status(Box::new(self.status()))),
             Request::TunUp => {
-                self.tun_up()?;
+                self.tun_up().await?;
                 Ok(Response::Done)
             }
             Request::TunDown => {
-                self.tun.down();
+                self.tun.down().await;
                 Ok(Response::Done)
             }
             Request::Reload => {
-                self.reload()?;
+                self.reload().await?;
                 Ok(Response::Reloaded)
             }
             Request::Invite(spec) => self.invite(spec),
@@ -349,7 +376,7 @@ impl Inner {
     }
 
     /// Re-reads `config.toml` and the certificate, and applies them.
-    fn reload(&self) -> Result<()> {
+    async fn reload(&self) -> Result<()> {
         let config = self.dir.load_config()?;
         if let Some(lookup) = &self.static_addrs {
             let old = self.config.read().expect("config lock poisoned");
@@ -368,27 +395,61 @@ impl Inner {
         let want_tun = self.tun.is_up() || config.tun.enable;
         *self.config.write().expect("config lock poisoned") = config;
         if want_tun {
-            self.tun_up()?;
+            self.tun_up().await?;
         }
         tracing::info!("reloaded config");
         Ok(())
     }
 
-    fn tun_up(&self) -> Result<()> {
-        let config = self.config.read().expect("config lock poisoned");
-        let own_udp_ports = self
-            .endpoint
-            .bound_sockets()
-            .iter()
-            .map(|a| a.port())
-            .collect();
-        self.tun.up(
-            &config,
-            self.endpoint.id(),
-            self.policy.clone(),
-            own_udp_ports,
-            self.this.clone(),
-        )
+    async fn tun_up(&self) -> Result<()> {
+        self.tun.up(self).await
+    }
+
+    /// The claims in this node's own certificate.
+    pub(crate) fn own_member(&self) -> Option<Member> {
+        match self.membership.own()?.1.member.body.claims {
+            Claims::Member(member) => Some(member),
+            Claims::Issuer(_) => None,
+        }
+    }
+
+    /// Peers the tun device routes to: `[[peer]]` entries and members known by
+    /// certificate. The engine skips those the policy denies tun.
+    pub(crate) fn tun_peers(&self, config: &Config) -> Vec<tailormesh_proto_tun::engine::Peer> {
+        let Some(net) = config.network.id else {
+            return Vec::new();
+        };
+        let me = self.endpoint.id();
+        let configured = config.peers.iter().map(|p| (p.node, p.ipv4));
+        let certified = self
+            .policy
+            .cache
+            .members(cert::now())
+            .into_iter()
+            .filter(|(node, _)| *node != me && !config.peers.iter().any(|p| p.node == *node))
+            .map(|(node, member)| (node, member.ipv4));
+        configured
+            .chain(certified)
+            .map(|(node, ipv4)| (node, overlay_addr(&net, &node), ipv4))
+            .collect()
+    }
+
+    /// After certificates changed: routes to the members now known, and closes
+    /// connections of peers that are no longer members.
+    fn certs_changed(&self) {
+        if self.tun.is_up() {
+            let peers = self.tun_peers(&self.config.read().expect("config lock poisoned"));
+            self.tun.set_peers(peers);
+        }
+        for conn in self.live_connections() {
+            let peer = conn.remote_id();
+            // Joining nodes aren't members yet.
+            let open_to_all = [membership::ALPN, enroll::ALPN].contains(&conn.alpn());
+            if !open_to_all && !self.policy.is_member(&peer) {
+                tracing::info!(peer = %peer.fmt_short(), "closing connection: no longer a member");
+                conn.close(CLOSE_NOT_ALLOWED.into(), b"not a member");
+            }
+        }
     }
 
     /// A peer by `[[peer]]` name, node id, or the name in a certificate this node has

@@ -2,15 +2,14 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use ipnet::IpNet;
 use iroh::EndpointId;
 use tailormesh_core::addr::overlay_addr;
-use tailormesh_core::config::Config;
-use tailormesh_core::policy::Policy;
 use tailormesh_proto_tun::device::{self, Device, DeviceConfig};
-use tailormesh_proto_tun::engine::{Engine, EngineConfig};
+use tailormesh_proto_tun::engine::{Engine, EngineConfig, Peer};
 use tailormesh_proto_tun::{ALPN, TunServer};
 
 use crate::Inner;
@@ -21,33 +20,66 @@ pub(crate) const DEVICE_NAME: &str = "x0";
 struct Running {
     engine: Arc<Engine>,
     device: Device,
+    settings: Settings,
+}
+
+/// What the device and engine were started with; a change needs a restart.
+#[derive(Debug, PartialEq, Eq)]
+struct Settings {
     overlay: Ipv6Addr,
     ipv4: Option<Ipv4Addr>,
+    exposed: Vec<IpNet>,
+    accept_routes: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Tun {
     pub(crate) server: TunServer,
     running: Mutex<Option<Running>>,
+    /// Held while bringing the device up or down.
+    changing: tokio::sync::Mutex<()>,
 }
 
 impl Tun {
-    /// Brings the device up with `config`, restarting it if it's already up.
-    pub(crate) fn up(
-        &self,
-        config: &Config,
-        me: EndpointId,
-        policy: Arc<dyn Policy>,
-        own_udp_ports: Vec<u16>,
-        inner: Weak<Inner>,
-    ) -> Result<()> {
-        self.down();
-        let net = config
-            .network
-            .id
-            .context("the tun device needs [network] id in config.toml")?;
-        let overlay = overlay_addr(&net, &me);
-        let ipv4 = config.tun.ipv4;
+    /// Brings the device up with the daemon's config. If it is already up with the same
+    /// settings, only its peers are updated; otherwise it is restarted. The IPv4 address
+    /// comes from `[tun]`, or else from this node's certificate.
+    pub(crate) async fn up(&self, daemon: &Inner) -> Result<()> {
+        let _changing = self.changing.lock().await;
+        let settings = {
+            let config = daemon.config.read().expect("config lock poisoned");
+            let net = config
+                .network
+                .id
+                .context("the tun device needs [network] id in config.toml")?;
+            Settings {
+                overlay: overlay_addr(&net, &daemon.endpoint.id()),
+                ipv4: config.tun.ipv4.or_else(|| daemon.own_member()?.ipv4),
+                exposed: config.expose.routes.clone(),
+                accept_routes: config.tun.accept_routes,
+            }
+        };
+        let unchanged = self
+            .lock()
+            .as_ref()
+            .is_some_and(|running| running.settings == settings);
+        if unchanged {
+            let peers = daemon.tun_peers(&daemon.config.read().expect("config lock poisoned"));
+            self.set_peers(peers);
+            return Ok(());
+        }
+        self.stop().await;
+
+        let config = daemon.config.read().expect("config lock poisoned");
+        let me = daemon.endpoint.id();
+        let (overlay, ipv4) = (settings.overlay, settings.ipv4);
+        let own_udp_ports = daemon
+            .endpoint
+            .bound_sockets()
+            .iter()
+            .map(|a| a.port())
+            .collect();
+        let inner = daemon.this.clone();
         let (device, from_device, to_device) = device::open(&DeviceConfig {
             name: DEVICE_NAME.into(),
             overlay,
@@ -58,14 +90,10 @@ impl Tun {
                 me,
                 overlay,
                 ipv4,
-                peers: config
-                    .peers
-                    .iter()
-                    .map(|p| (p.node, overlay_addr(&net, &p.node), p.ipv4))
-                    .collect(),
-                exposed: config.expose.routes.clone(),
-                accept_routes: config.tun.accept_routes,
-                policy,
+                peers: Vec::new(),
+                exposed: settings.exposed.clone(),
+                accept_routes: settings.accept_routes,
+                policy: daemon.policy.clone(),
                 dialer: Arc::new(move |peer| {
                     let inner = inner.clone();
                     Box::pin(async move {
@@ -80,24 +108,44 @@ impl Tun {
             from_device,
             to_device,
         );
+        drop(config);
         self.server.set(Some(engine.clone()));
-        engine.connect_peers();
         tracing::info!(device = DEVICE_NAME, %overlay, ?ipv4, "tun up");
         *self.lock() = Some(Running {
             engine,
             device,
-            overlay,
-            ipv4,
+            settings,
         });
+        // Peers are set once the device counts as up, so a certificate change from here on
+        // reaches it through `set_peers` too.
+        let peers = daemon.tun_peers(&daemon.config.read().expect("config lock poisoned"));
+        self.set_peers(peers);
         Ok(())
     }
 
-    pub(crate) fn down(&self) {
-        if let Some(running) = self.lock().take() {
-            self.server.set(None);
-            running.engine.shutdown();
-            tracing::info!(device = %running.device.name, "tun down");
+    /// Replaces the peers the running device routes to, and dials new ones.
+    pub(crate) fn set_peers(&self, peers: Vec<Peer>) {
+        if let Some(running) = self.lock().as_ref() {
+            running.engine.set_peers(peers);
+            running.engine.connect_peers();
         }
+    }
+
+    pub(crate) async fn down(&self) {
+        let _changing = self.changing.lock().await;
+        self.stop().await;
+    }
+
+    /// Takes the device down and waits until it is gone.
+    async fn stop(&self) {
+        let Some(running) = self.lock().take() else {
+            return;
+        };
+        self.server.set(None);
+        running.engine.shutdown();
+        let name = running.device.name.clone();
+        running.device.close().await;
+        tracing::info!(device = %name, "tun down");
     }
 
     pub(crate) fn is_up(&self) -> bool {
@@ -120,8 +168,8 @@ impl Tun {
         .sum();
         Some(TunStatus {
             device: running.device.name.clone(),
-            overlay: running.overlay,
-            ipv4: running.ipv4,
+            overlay: running.settings.overlay,
+            ipv4: running.settings.ipv4,
             routes: running
                 .engine
                 .routes()

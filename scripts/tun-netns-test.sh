@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test of the tun device in unprivileged network namespaces: two daemons
-# with real x0 devices, an overlay ping, an IPv4 ping, a subnet route and its removal.
+# with real x0 devices, an overlay ping, an IPv4 ping, a subnet route and its removal,
+# then a third node that joins by invite and gets tun from its certificate alone.
 #
 # Needs unshare/nsenter (util-linux), ip (iproute2) and ping. No root required.
 # TUN_CONGESTION picks the tun congestion controller (fixed, cubic or bbr). TUN_BENCH=1
@@ -24,7 +25,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-fail() { echo "FAIL: $*" >&2; for n in a b; do echo "--- $n.log" >&2; cat "$tmp/$n.log" >&2 || true; done; exit 1; }
+fail() { echo "FAIL: $*" >&2; for n in a b c; do echo "--- $n.log" >&2; cat "$tmp/$n.log" >&2 || true; done; exit 1; }
 pass() { echo "ok: $*"; }
 
 # Node A lives in this namespace, node B in a nested one, joined by a veth pair.
@@ -46,6 +47,19 @@ in_b ip link set vb up
 in_b ip link add lan0 type dummy
 in_b ip addr add 192.168.77.1/24 dev lan0
 in_b ip link set lan0 up
+# Node C, which joins later by invite, behind its own veth to A.
+unshare --net sleep infinity &
+c_ns=$!
+pids+=("$c_ns")
+sleep 0.2
+in_c() { nsenter --target "$c_ns" --net -- "$@"; }
+ip link add va2 type veth peer name vc
+ip link set vc netns "$c_ns"
+ip addr add 10.201.0.1/24 dev va2
+ip link set va2 up
+in_c ip link set lo up
+in_c ip addr add 10.201.0.2/24 dev vc
+in_c ip link set vc up
 
 xa() { "$x" --config-dir "$tmp/a" --socket "$tmp/a.sock" "$@"; }
 xb() { in_b "$x" --config-dir "$tmp/b" --socket "$tmp/b.sock" "$@"; }
@@ -200,5 +214,39 @@ xb up 2>/dev/null
 wait_until "x0 on b again" in_b ip link show x0
 ping -6 -c 2 -W 2 "$b_overlay" >/dev/null || fail "ping6 after b came back"
 pass "ping6 works again after x up"
+
+# Node C joins by invite and gets tun through certificates alone: no [[peer]] entries.
+xc() { in_c "$x" --config-dir "$tmp/c" --socket "$tmp/c.sock" "$@"; }
+
+xc init >/dev/null 2>&1
+printf '[network]\nrelays = []\naddress_lookup = false\n' > "$tmp/c/config.toml"
+RUST_LOG=info xc daemon > "$tmp/c.log" 2>&1 &
+pids+=($!)
+wait_until "daemon on c" xc status
+
+# A holds the network key: it certifies itself and lets members tagged node use tun.
+xa net sign --name a --tags admin --ipv4 100.64.0.1 2>/dev/null | xa cert install - >/dev/null 2>&1
+printf '\n[[allow]]\nfrom = ["tag:node"]\ncaps = ["tun"]\n' >> "$tmp/a/config.toml"
+xa reload >/dev/null 2>&1
+token=$(xa invite --name c --tags node --ipv4 100.64.0.3 2>/dev/null)
+out=$(xc join "$token" 2>&1) || fail "c join: $out"
+printf '\n[tun]\nenable = true\n\n[[allow]]\nfrom = ["tag:admin"]\ncaps = ["tun"]\n' >> "$tmp/c/config.toml"
+xc reload >/dev/null 2>&1 || fail "c reload"
+wait_until "x0 on c" in_c ip link show x0
+pass "c joined by invite and brought x0 up"
+
+c_overlay=$(xc id | awk '/^overlay/ {print $2}')
+wait_until "ping6 c from a" ping -6 -c 1 -W 1 "$c_overlay"
+pass "ping6 a -> c's overlay address $c_overlay, no [[peer]] entries"
+in_c ping -6 -c 2 -W 2 "$(xa id | awk '/^overlay/ {print $2}')" >/dev/null || fail "ping6 c -> a"
+pass "ping6 c -> a"
+wait_until "ping c's cert ipv4" ping -c 1 -W 1 100.64.0.3
+pass "ping to c's ipv4 100.64.0.3 from its certificate"
+xa status | grep -q "100.64.0.3/32 -> c" || fail "status lacks c's route by name"
+pass "status names c from its certificate"
+
+xa revoke c >/dev/null 2>&1 || fail "revoke c"
+if ping -6 -c 1 -W 1 "$c_overlay" >/dev/null 2>&1; then fail "ping6 c still works after revoking it"; fi
+pass "c unreachable once revoked"
 
 echo "all tun checks passed"

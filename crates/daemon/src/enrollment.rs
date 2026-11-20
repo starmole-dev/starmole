@@ -9,10 +9,9 @@ use tailormesh_core::config::{Config, ConfigDir};
 use tailormesh_core::enroll::{self, Invite, InviteSpec, Issuer};
 use tailormesh_core::keyfile;
 use tailormesh_core::network::NetworkId;
-use tokio::task::JoinHandle;
 
-use crate::Inner;
 use crate::ipc::Response;
+use crate::{Inner, Task};
 
 /// Longest wait between checks of whether the certificate is due for renewal.
 const CHECK: Duration = Duration::from_secs(3_600);
@@ -38,31 +37,21 @@ pub(crate) fn load_issuer(dir: &ConfigDir, config: &Config) -> Option<Issuer> {
 }
 
 /// Renews this node's certificate when it is due, until dropped. Rechecks on reload.
-pub(crate) struct Renewal(JoinHandle<()>);
-
-impl Renewal {
-    pub(crate) fn spawn(inner: Weak<Inner>) -> Self {
-        Self(tokio::spawn(async move {
-            loop {
-                let Some(this) = inner.upgrade() else {
-                    return;
-                };
-                let wait = this.renew_if_due().await;
-                let wake = this.cert_changed.clone();
-                drop(this);
-                tokio::select! {
-                    () = tokio::time::sleep(wait) => {}
-                    () = wake.notified() => {}
-                }
+pub(crate) fn spawn_renewal(inner: Weak<Inner>) -> Task {
+    Task(tokio::spawn(async move {
+        loop {
+            let Some(this) = inner.upgrade() else {
+                return;
+            };
+            let wait = this.renew_if_due().await;
+            let wake = this.cert_changed.clone();
+            drop(this);
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = wake.notified() => {}
             }
-        }))
-    }
-}
-
-impl Drop for Renewal {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+        }
+    }))
 }
 
 impl Inner {
@@ -89,7 +78,7 @@ impl Inner {
         let chain = enroll::join(&self.endpoint, &invite).await?;
         let issuer = invite.issuer.id;
         self.dir.join_network(invite.network, issuer)?;
-        self.install(&chain)?;
+        self.install(&chain).await?;
         tracing::info!(network = %invite.network, "joined network");
 
         // The issuer knows every member; syncing with it makes their names resolve.
@@ -143,11 +132,11 @@ impl Inner {
                 enroll::renew(&self.endpoint, issuer, network, chain).await?
             }
         };
-        self.install(&chain)
+        self.install(&chain).await
     }
 
-    fn install(&self, chain: &Chain) -> Result<()> {
+    async fn install(&self, chain: &Chain) -> Result<()> {
         self.dir.save_cert(chain)?;
-        self.reload()
+        self.reload().await
     }
 }
