@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
-use tailormesh_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member};
-use tailormesh_core::config::{Config, ConfigDir};
-use tailormesh_core::keyfile;
-use tailormesh_core::network::NetworkId;
-use tailormesh_core::testing::{bind_with, loopback_addr};
-use tailormesh_daemon::ipc::{self, Request, Response};
-use tailormesh_daemon::{Daemon, bind_socket};
-use tailormesh_proto_shell::channels::ClientForwards;
-use tailormesh_proto_shell::exec::{self, ExecRequest};
+use meshknit_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member};
+use meshknit_core::config::{Config, ConfigDir};
+use meshknit_core::keyfile;
+use meshknit_core::network::NetworkId;
+use meshknit_core::testing::{bind_with, loopback_addr};
+use meshknit_daemon::ipc::{self, Request, Response};
+use meshknit_daemon::{Daemon, bind_socket};
+use meshknit_proto_shell::channels::ClientForwards;
+use meshknit_proto_shell::exec::{self, ExecRequest};
 use tempfile::TempDir;
 
 pub struct Net {

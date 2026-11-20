@@ -21,15 +21,16 @@ Connections go through [iroh](https://iroh.computer):
 - The daemon also asks the router for a port mapping over UPnP, PCP or NAT-PMP, which makes
   direct paths possible behind NATs that would otherwise block them.
 
-The relay only ever sees encrypted QUIC packets. `x status` and `x ping` show whether a
+The relay only ever sees encrypted QUIC packets. `knit status` and `knit ping` show whether a
 connection is direct or relayed.
 
 ## Protocols
 
-Each feature is a separate QUIC protocol (ALPN) on the same connection machinery: `x/shell/1`,
-`x/exec/1`, `x/fwd/1`, `x/tun/1`, plus `x/echo/0` for `x ping`. Shells, commands and
-forwards use streams. The tun device sends IP packets as QUIC datagrams, so a lost packet
-is just lost, as it would be on a normal link, and TCP inside the tunnel handles it.
+Each feature is a separate QUIC protocol (ALPN) on the same connection machinery:
+`meshknit/shell/1`, `meshknit/exec/1`, `meshknit/fwd/1`, `meshknit/tun/1`, plus
+`meshknit/echo/0` for `knit ping`. Shells, commands and forwards use streams. The tun
+device sends IP packets as QUIC datagrams, so a lost packet is just lost, as it would be
+on a normal link, and TCP inside the tunnel handles it.
 
 The CLI doesn't make connections itself. It asks the daemon over a Unix socket, and the
 daemon hands it a stream to the peer.
@@ -47,21 +48,21 @@ The network is named by the public half of its network key. A member certificate
 valid for a time window, and is signed by the network key. Any machine can check that
 against the network id in its config, without asking anyone.
 
-Certificates are small, binary, and text when you need to paste them (`xcert1:...`). The
+Certificates are small, binary, and text when you need to paste them (`knitcert1:...`). The
 network key can also sign an issuer certificate for another machine, with limits on the
 tags, groups, addresses and lifetimes it may hand out. A member certificate from that
 issuer travels with the issuer's certificate, and verifiers check both.
 
 ### Learning each other's certificates
 
-When two machines meet, they swap certificates over `x/cert/1`. The side that's asked only
+When two machines meet, they swap certificates over `meshknit/cert/1`. The side that's asked only
 answers after the asker's certificate checks out, so a stranger learns nothing.
 
-Members also keep each other up to date over `x/certsync/1`: every few minutes each
+Members also keep each other up to date over `meshknit/certsync/1`: every few minutes each
 daemon swaps everything it knows (all certificates and the revocation list) with a few
 other members. So a machine knows the names and addresses of members it has never talked
 to, and keeps knowing them across restarts, since it saves what it learned to
-`~/.config/x/peers`.
+`~/.config/meshknit/peers`.
 
 ### Access rules
 
@@ -81,7 +82,7 @@ forwarding belongs to that user.
 
 An invite token holds the network id, the issuer's node id and relay, a random secret and
 an expiry. The issuer keeps the secret's hash together with the name and tags it promised.
-`x join` connects to the issuer over `x/enroll/1` and sends the secret; the issuer checks
+`knit join` connects to the issuer over `meshknit/enroll/1` and sends the secret; the issuer checks
 it, signs a certificate for the key that connected, and forgets the secret. The private key
 of the new machine never moves, and the token can't be edited to ask for more.
 
@@ -111,8 +112,8 @@ connection comes up.
 
 ## Files
 
-Everything lives in `~/.config/x` (or `$XDG_CONFIG_HOME/x`, or `--config-dir`), or `/etc/x`
-for a daemon running as root:
+Everything lives in `~/.config/meshknit` (or `$XDG_CONFIG_HOME/meshknit`, or `--config-dir`),
+or `/etc/meshknit` for a daemon running as root:
 
 | File | What |
 |---|---|
@@ -120,12 +121,12 @@ for a daemon running as root:
 | `config.toml` | Settings and access rules. See [config.md](config.md). |
 | `cert` | This machine's certificate chain. |
 | `peers` | Certificates and the revocation list learned from other members. |
-| `network.key` | The network key, on the machine that ran `x net init`. |
+| `network.key` | The network key, on the machine that ran `knit net init`. |
 | `issuer.cert` | An issuer certificate, on a machine the network key delegated to. |
 | `issuer` | Open invites, issued names and the revocation list, on issuers. |
 
-The daemon's socket is `$XDG_RUNTIME_DIR/x/daemon.sock`, or `~/.local/state/x/daemon.sock`
-where `XDG_RUNTIME_DIR` isn't set, as on macOS. Only its user can open it. A daemon running
-as root listens on `/var/run/x/daemon.sock`, which every local user can open; it asks the
-kernel who is on the other end of each connection and lets only root and the
-`[daemon] operators` do more than look.
+The daemon's socket is `$XDG_RUNTIME_DIR/meshknit/daemon.sock`, or
+`~/.local/state/meshknit/daemon.sock` where `XDG_RUNTIME_DIR` isn't set, as on macOS. Only
+its user can open it. A daemon running as root listens on `/var/run/meshknit/daemon.sock`,
+which every local user can open; it asks the kernel who is on the other end of each connection
+and lets only root and the `[daemon] operators` do more than look.

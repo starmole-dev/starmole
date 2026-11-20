@@ -6,15 +6,15 @@ ports. The same steps work for any number of machines.
 
 ## 1. Install
 
-Build `x` from the repository (Rust 1.91 or later) and put it on your `PATH`:
+Build `knit` from the repository (Rust 1.91 or later) and put it on your `PATH`:
 
 ```bash
-cargo build --release -p tailormesh-cli
-install -m 755 target/release/x ~/.local/bin/x
+cargo build --release -p meshknit-cli
+install -m 755 target/release/knit ~/.local/bin/knit
 ```
 
 For Linux machines without Rust, build a static binary with `devenv shell -- build-static`
-and copy `target/x86_64-unknown-linux-musl/release/x` over (`scp`, or through whatever
+and copy `target/x86_64-unknown-linux-musl/release/knit` over (`scp`, or through whatever
 jump host you use today; you won't need it afterwards). On a Mac with
 Nix, `scripts/build-macos.sh` builds one that only links system libraries.
 
@@ -23,29 +23,29 @@ Nix, `scripts/build-macos.sh` builds one that only links system libraries.
 On every machine:
 
 ```bash
-x init
+knit init
 ```
 
-This writes `~/.config/x/identity.key` and prints the node id, the public half. The key never
-leaves the machine; it is the machine's address and identity. `x id` prints it again.
+This writes `~/.config/meshknit/identity.key` and prints the node id, the public half. The key never
+leaves the machine; it is the machine's address and identity. `knit id` prints it again.
 
 ## 3. Create the network
 
 On the machine that will hold the network key, home here:
 
 ```bash
-x net init
+knit net init
 ```
 
-That writes `~/.config/x/network.key` and prints the network id. The network key signs
+That writes `~/.config/meshknit/network.key` and prints the network id. The network key signs
 certificates, and whoever has it can let anything into the network, so keep it on one
 machine you trust and back it up somewhere offline. If it's lost, you start a new network.
 
 Only one machine's config directory may hold `network.key`: any daemon that finds it there
 becomes an issuer, and two would sign competing revocation lists. If you copied it around
-while experimenting, move the other copies out of `~/.config/x`.
+while experimenting, move the other copies out of `~/.config/meshknit`.
 
-Add the network id to `~/.config/x/config.toml` on home:
+Add the network id to `~/.config/meshknit/config.toml` on home:
 
 ```toml
 [network]
@@ -55,23 +55,23 @@ id = "9a41c7f2b0e6d3a8c5f1b7e4d2a9c6f3b8e5d1a7c4f2b9e6d3a8c5f1b7e4d2a9"
 ## 4. Run the daemon
 
 The daemon owns the connections; the CLI talks to it over a Unix socket. Run it in the
-foreground to try things (`x daemon`), or as a service.
+foreground to try things (`knit daemon`), or as a service.
 
 On Linux, as a systemd user service:
 
 ```bash
-cp contrib/systemd/x.service ~/.config/systemd/user/
-systemctl --user enable --now x
+cp contrib/systemd/meshknit.service ~/.config/systemd/user/
+systemctl --user enable --now meshknit
 loginctl enable-linger "$USER"     # keep it running while you're logged out
-journalctl --user -u x -f          # logs
+journalctl --user -u meshknit -f          # logs
 ```
 
 On macOS, as a launchd agent:
 
 ```bash
-sed "s|HOME|$HOME|g" contrib/launchd/x.plist > ~/Library/LaunchAgents/x.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/x.plist
-tail -f ~/Library/Logs/x.log
+sed "s|HOME|$HOME|g" contrib/launchd/dev.meshknit.plist > ~/Library/LaunchAgents/dev.meshknit.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.meshknit.plist
+tail -f ~/Library/Logs/meshknit.log
 ```
 
 On a machine you mostly reach remotely, linger matters: without it, systemd stops your user
@@ -81,7 +81,7 @@ in again. `loginctl show-user "$USER" -p Linger` tells you whether it's on.
 You can also run it as root, which lets sessions run as other local users and brings the
 tun device to macOS; see [Running the daemon as root](#running-the-daemon-as-root).
 
-`x status` shows whether it's up.
+`knit status` shows whether it's up.
 
 ## 5. Certify the first machine
 
@@ -89,8 +89,8 @@ Home needs a certificate of its own before others will talk to it. Since it hold
 network key, it can sign one directly:
 
 ```bash
-x net sign --name home --tags admin --ipv4 100.64.0.1 | x cert install -
-x reload
+knit net sign --name home --tags admin --ipv4 100.64.0.1 | knit cert install -
+knit reload
 ```
 
 `--name` is how other machines refer to it, `--tags` are what access rules match on, and
@@ -102,21 +102,21 @@ x reload
 On home:
 
 ```console
-$ x invite --name workstation --tags server --ipv4 100.64.0.2
+$ knit invite --name workstation --tags server --ipv4 100.64.0.2
 invite for workstation, valid 1h 0m; on the new node run:
-  x join x1:4ba8edda0c...
+  knit join knit1:4ba8edda0c...
 ```
 
 On the workstation, with its daemon running and nothing in its config yet:
 
 ```console
-$ x join x1:4ba8edda0c...
+$ knit join knit1:4ba8edda0c...
 joined network 9a41c7f2b0... as workstation
 ```
 
 The invite holds home's node id and relay, so the workstation finds home without any
 address. It works once, within the hour (`--expires` changes that), and the name and tags
-stay with home: editing the token can't get you more. `x join` writes the certificate,
+stay with home: editing the token can't get you more. `knit join` writes the certificate,
 sets `[network] id` and `issuer` in `config.toml` (keeping whatever else is in there), and
 reloads the daemon.
 
@@ -144,13 +144,13 @@ caps = ["shell", "exec", "forward"]
 forward = ["127.0.0.1:80", "192.168.1.0/24"]
 ```
 
-Then `x reload`. From home:
+Then `knit reload`. From home:
 
 ```bash
-x shell workstation
-x exec workstation 'df -h /'
-x forward workstation 8080:localhost:80
-x socks workstation                       # SOCKS5 on localhost:1080
+knit shell workstation
+knit exec workstation 'df -h /'
+knit forward workstation 8080:localhost:80
+knit socks workstation                       # SOCKS5 on localhost:1080
 ```
 
 Selectors are `tag:`, `group:`, `user:`, `name:` and `node:`. Caps are `shell`, `exec`
@@ -178,12 +178,12 @@ A daemon running as root can create the device. One running as you on Linux need
 `CAP_NET_ADMIN` on the binary:
 
 ```bash
-sudo setcap cap_net_admin+ep ~/.local/bin/x
-systemctl --user restart x
+sudo setcap cap_net_admin+ep ~/.local/bin/knit
+systemctl --user restart meshknit
 ```
 
-`setcap` has to be run again whenever you replace the binary. `x status` shows the device,
-its addresses, routes and per-peer links; `x id` prints this machine's overlay address.
+`setcap` has to be run again whenever you replace the binary. `knit status` shows the device,
+its addresses, routes and per-peer links; `knit id` prints this machine's overlay address.
 
 Machines only know each other's IPv4 addresses from their certificates, so for IPv4 between
 two machines, both need `--ipv4` in their certificates (or `ipv4` in `[tun]` plus a
@@ -202,27 +202,27 @@ off under the launchd agent above, which runs as you. Run the daemon as root to 
 ## Programs that run ssh
 
 Some programs start ssh themselves and talk to the remote side over its stdin and stdout:
-rsync, git, greed. Link `x` as `x-ssh` and point them at it:
+rsync, git, greed. Link `knit` as `knit-ssh` and point them at it:
 
 ```bash
-ln -s ~/.local/bin/x ~/.local/bin/x-ssh
+ln -s ~/.local/bin/knit ~/.local/bin/knit-ssh
 
-rsync -av -e x-ssh ./notes/ workstation:notes/
-GIT_SSH=x-ssh git clone workstation:src/repo.git
-GREED_SSH=x-ssh greed ssh workstation
+rsync -av -e knit-ssh ./notes/ workstation:notes/
+GIT_SSH=knit-ssh git clone workstation:src/repo.git
+GREED_SSH=knit-ssh greed ssh workstation
 ```
 
-`x-ssh` reads ssh's command line, runs the command through `x exec`, or opens a shell when
+`knit-ssh` reads ssh's command line, runs the command through `knit exec`, or opens a shell when
 there is none. Options that only tune ssh's connection (`-p`, `-i`, `-o ConnectTimeout=...`,
 `-T`) are ignored; `-A` and `-o ForwardAgent=yes` forward your agent. A user, as in
 `deploy@workstation` or `-l deploy`, is passed on: a daemon running as root starts the
 session as that user if a rule allows it, and one running as a normal user refuses anyone
 but itself. Port forwarding options (`-L`, `-R`, `-D`) are refused: forwards come from
-`config.toml` or `x forward`, as below.
+`config.toml` or `knit forward`, as below.
 
 ## Always-on forwards
 
-`x forward` lasts until you stop it. For forwards that should always be there, such as the
+`knit forward` lasts until you stop it. For forwards that should always be there, such as the
 ports a login flow calls back on, add a `[[peer]]` entry for the target machine on the
 machine that wants the ports, with an empty `caps` so it grants nothing:
 
@@ -239,13 +239,13 @@ forward = [
 socks = "1080"             # like ssh -D 1080
 ```
 
-`x id` on the target prints its node id. The target has to allow `forward` for this
+`knit id` on the target prints its node id. The target has to allow `forward` for this
 machine and expose the destinations; for a SOCKS proxy that reaches anything the target
 can, that's `forward = ["0.0.0.0/0", "::/0"]` in its `[expose]`.
 
-If an ssh session already holds those ports (`LocalForward` lines), `x status` lists the
+If an ssh session already holds those ports (`LocalForward` lines), `knit status` lists the
 forwards as not listening. Close the session, or drop the lines from your ssh config, and
-run `x reload`.
+run `knit reload`.
 
 ## Running the daemon as root
 
@@ -254,25 +254,26 @@ after every upgrade. Running it as root, it starts sessions as whichever local u
 allow, and the tun device works on macOS too. Sessions never run as root unless a rule
 lists `root`.
 
-Its config directory is `/etc/x`. To move a machine over, keeping its node id:
+Its config directory is `/etc/meshknit`. To move a machine over, keeping its node id:
 
 ```bash
-systemctl --user disable --now x
-sudo mkdir -p /etc/x
-sudo cp -a ~/.config/x/. /etc/x/
-sudo chown -R root:root /etc/x
-mv ~/.config/x ~/.config/x.moved      # so nothing uses the old copy by mistake
-sudo install -m 755 ~/.local/bin/x /usr/local/bin/x
-sudo cp contrib/systemd/x-root.service /etc/systemd/system/x.service
-sudo systemctl enable --now x
-journalctl -u x -f                    # logs
+systemctl --user disable --now meshknit
+sudo mkdir -p /etc/meshknit
+sudo cp -a ~/.config/meshknit/. /etc/meshknit/
+sudo chown -R root:root /etc/meshknit
+mv ~/.config/meshknit ~/.config/meshknit.moved      # so nothing uses the old copy by mistake
+sudo install -m 755 ~/.local/bin/knit /usr/local/bin/knit
+sudo cp contrib/systemd/meshknit-root.service /etc/systemd/system/meshknit.service
+sudo systemctl enable --now meshknit
+journalctl -u meshknit -f                    # logs
 ```
 
-On a Mac, unload the agent (`launchctl bootout gui/$(id -u)/x`) and load
-`contrib/launchd/x-root.plist` instead; its comment says how. Logs go to `/var/log/x.log`.
+On a Mac, unload the agent (`launchctl bootout gui/$(id -u)/dev.meshknit`) and load
+`contrib/launchd/dev.meshknit-root.plist` instead; its comment says how. Logs go to
+`/var/log/meshknit.log`.
 
 Then say who sessions run as, and let yourself use the daemon without `sudo`, in
-`/etc/x/config.toml`:
+`/etc/meshknit/config.toml`:
 
 ```toml
 [daemon]
@@ -284,27 +285,27 @@ caps = ["shell", "exec", "forward", "tun"]
 as = ["john"]
 ```
 
-and `sudo x reload`. Now `x shell workstation` opens a shell as john there. With
-`as = ["john", "deploy"]`, `x shell deploy@workstation` gets you deploy instead, and
-`x-ssh` passes on `deploy@workstation` and `-l deploy` the same way. A rule without `as`
+and `sudo knit reload`. Now `knit shell workstation` opens a shell as john there. With
+`as = ["john", "deploy"]`, `knit shell deploy@workstation` gets you deploy instead, and
+`knit-ssh` passes on `deploy@workstation` and `-l deploy` the same way. A rule without `as`
 grants no sessions on a root daemon.
 
-The CLI finds the root daemon at `/var/run/x/daemon.sock` when you don't run one of your
-own. Everyone on the machine can run `x status` and `x ping`; everything else is for root and
-the operators. Commands that read the config directory themselves (`x cert install`,
-`x net sign`) need `sudo` there.
+The CLI finds the root daemon at `/var/run/meshknit/daemon.sock` when you don't run one of your
+own. Everyone on the machine can run `knit status` and `knit ping`; everything else is for root and
+the operators. Commands that read the config directory themselves (`knit cert install`,
+`knit net sign`) need `sudo` there.
 
 On NixOS, `/etc/systemd/system` belongs to Nix, so declare the service instead:
 
 ```nix
-systemd.services.x = {
-  description = "x peer-to-peer daemon";
+systemd.services.meshknit = {
+  description = "meshknit daemon";
   wantedBy = [ "multi-user.target" ];
   wants = [ "network-online.target" ];
   after = [ "network-online.target" ];
   path = [ "/run/wrappers" "/run/current-system/sw" ];
   serviceConfig = {
-    ExecStart = "/usr/local/bin/x daemon";
+    ExecStart = "/usr/local/bin/knit daemon";
     Restart = "on-failure";
     RestartSec = 2;
   };
@@ -321,7 +322,7 @@ Neither side needs inbound ports. If a host firewall drops traffic on the tun de
 allow it there. With ufw on the workstation:
 
 ```bash
-sudo ufw allow in on x0
+sudo ufw allow in on knit0
 ```
 
 ## Removing a machine
@@ -329,7 +330,7 @@ sudo ufw allow in on x0
 On home:
 
 ```bash
-x revoke workstation
+knit revoke workstation
 ```
 
 Home signs a new revocation list and sends it to a few members right away, and each one
@@ -347,19 +348,19 @@ If one machine shouldn't be the only one that can invite, give another one an is
 certificate. On home:
 
 ```bash
-x net sign-issuer 51f8a2c9e3... --tags 'server-*' --max-ttl 7d
+knit net sign-issuer 51f8a2c9e3... --tags 'server-*' --max-ttl 7d
 ```
 
-Install the printed `xissuer1:` text on that machine with `x cert install` and `x reload`.
-It can then `x invite` and renew machines, but only with tags matching `server-*` and
-certificates of at most 7 days. It can't revoke; `x revoke` stays with the network key.
+Install the printed `knitissuer1:` text on that machine with `knit cert install` and `knit reload`.
+It can then `knit invite` and renew machines, but only with tags matching `server-*` and
+certificates of at most 7 days. It can't revoke; `knit revoke` stays with the network key.
 
 ## Moving from `[[peer]]` entries
 
 Older configs list each peer with its node id and caps. Those keep working next to
 certificates, and a peer gets whatever either grants. Once every machine has a certificate
 and your `[[allow]]` rules cover what the `[[peer]]` entries granted, delete the entries and
-`x reload`.
+`knit reload`.
 
 ## Using your own relay and lookup servers
 
@@ -376,12 +377,12 @@ All machines in a network need the same settings to find each other.
 
 ## When something doesn't work
 
-- `x status` on both machines: is the peer connected, and over which path?
-- `x ping workstation` shows the round trip and whether it's direct or relayed.
-- `x netcheck` reports the NAT type, public addresses and relay latency.
+- `knit status` on both machines: is the peer connected, and over which path?
+- `knit ping workstation` shows the round trip and whether it's direct or relayed.
+- `knit netcheck` reports the NAT type, public addresses and relay latency.
 - A pair of machines that stays on `relay` usually has a hard NAT on one side and no port
   mapping on the other. It still works, only slower; turning on UPnP, PCP or NAT-PMP on
   either router usually gets it direct.
 - The daemon logs say why a connection was refused: unknown peer, no certificate, a cert
   for another network, or no rule granting the cap.
-- `x cert show` prints this machine's certificate and whether it's valid.
+- `knit cert show` prints this machine's certificate and whether it's valid.

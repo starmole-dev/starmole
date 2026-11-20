@@ -1,15 +1,15 @@
-//! Invites, joins and certificate renewal: the daemon's side of `x/enroll/1`.
+//! Invites, joins and certificate renewal: the daemon's side of `meshknit/enroll/1`.
 
 use std::sync::Weak;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use tailormesh_core::SecretKey;
-use tailormesh_core::cert::{self, Cert, Chain};
-use tailormesh_core::config::{Config, ConfigDir};
-use tailormesh_core::enroll::{self, Invite, InviteSpec, Issuer};
-use tailormesh_core::keyfile;
-use tailormesh_core::network::NetworkId;
+use meshknit_core::SecretKey;
+use meshknit_core::cert::{self, Cert, Chain};
+use meshknit_core::config::{Config, ConfigDir};
+use meshknit_core::enroll::{self, Invite, InviteSpec, Issuer};
+use meshknit_core::keyfile;
+use meshknit_core::network::NetworkId;
 
 use crate::ipc::Response;
 use crate::{Inner, Task};

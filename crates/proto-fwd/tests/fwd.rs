@@ -4,11 +4,11 @@ use std::sync::Arc;
 use iroh::SecretKey;
 use iroh::endpoint::Connection;
 use iroh::protocol::Router;
-use tailormesh_core::config::Config;
-use tailormesh_core::policy::AllowlistPolicy;
-use tailormesh_core::testing::{bind, bind_with, loopback_addr};
-use tailormesh_proto_fwd::socks::{self, Reply};
-use tailormesh_proto_fwd::{ALPN, ConnectError, ForwardServer, connect_through};
+use meshknit_core::config::Config;
+use meshknit_core::policy::AllowlistPolicy;
+use meshknit_core::testing::{bind, bind_with, loopback_addr};
+use meshknit_proto_fwd::socks::{self, Reply};
+use meshknit_proto_fwd::{ALPN, ConnectError, ForwardServer, connect_through};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Join};
 use tokio::net::{TcpListener, TcpStream};
 

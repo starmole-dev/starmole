@@ -1,22 +1,22 @@
-`x` connects your machines to each other directly, wherever they are, by public key. Shells,
+meshknit connects your machines to each other directly, wherever they are, by public key. Shells,
 commands, port forwards, a SOCKS proxy and an optional tun device, between machines behind
 NAT, without opening ports or running a VPN server. I built it to reach my workstation
 from home and the other way around.
 
 ```console
-$ x status
+$ knit status
 node    3b6f0d2e8c41a7e95d0c2f6b8e1a4d7c9f3b5e2a8d6c1f4e7b9a2d5c8e1f3a6b
 network 9a41c7f2b0e6d3a8c5f1b7e4d2a9c6f3b8e5d1a7c4f2b9e6d3a8c5f1b7e4d2a9
 workstation  51f8a2c9e3  direct 192.168.20.31:41641 (6.8ms)
 mac          c07e4b1d9a  relay https://euc1-1.relay.n0.iroh.link./ (31.2ms)
 
-$ x shell workstation
+$ knit shell workstation
 john@workstation:~$
 
-$ x exec workstation uptime
+$ knit exec workstation uptime
  09:41:02 up 12 days,  3:14,  2 users,  load average: 0.31, 0.40, 0.38
 
-$ rsync -av -e "x exec" ./notes/ workstation:notes/
+$ rsync -av -e "knit exec" ./notes/ workstation:notes/
 ```
 
 Each machine has a key, and that key is its address. Connections are QUIC over
@@ -26,17 +26,17 @@ network's key signs, so adding a machine doesn't mean editing every other machin
 
 ## What it does
 
-- `x shell` and `x exec`: an interactive shell or a single command on another machine, with
-  ssh agent forwarding (`-A`). `x exec` works anywhere ssh's exec mode does: rsync, git, scp.
-  Run the daemon as root and sessions run as the local users you allow (`x shell deploy@nas`).
-- `x-ssh`: `x` linked under that name takes ssh's command line, for programs that run ssh
-  themselves: `GREED_SSH=x-ssh`, `rsync -e x-ssh`, `GIT_SSH=x-ssh`.
-- `x forward` and `x socks`: local port forwards and a SOCKS5 proxy through a peer, one-off
+- `knit shell` and `knit exec`: an interactive shell or a single command on another machine, with
+  ssh agent forwarding (`-A`). `knit exec` works anywhere ssh's exec mode does: rsync, git, scp.
+  Run the daemon as root and sessions run as the local users you allow (`knit shell deploy@nas`).
+- `knit-ssh`: `knit` linked under that name takes ssh's command line, for programs that run ssh
+  themselves: `GREED_SSH=knit-ssh`, `rsync -e knit-ssh`, `GIT_SSH=knit-ssh`.
+- `knit forward` and `knit socks`: local port forwards and a SOCKS5 proxy through a peer, one-off
   or always on.
-- `x up`: a tun device with an IPv6 address per machine (and IPv4 if you want), so normal
+- `knit up`: a tun device with an IPv6 address per machine (and IPv4 if you want), so normal
   programs can reach peers. Peers can expose subnets behind them.
-- Invites: `x invite` on one machine, `x join` on the new one. Certificates renew
-  themselves, and `x revoke` cuts a machine off everywhere within seconds.
+- Invites: `knit invite` on one machine, `knit join` on the new one. Certificates renew
+  themselves, and `knit revoke` cuts a machine off everywhere within seconds.
 - Access rules by tag, group, user or name: `[[allow]] from = ["tag:admin"] caps = ["shell"]`.
 
 ## Install
@@ -44,8 +44,8 @@ network's key signs, so adding a machine doesn't mean editing every other machin
 There are no releases yet; build it from this repository with Rust 1.91 or later:
 
 ```bash
-cargo build --release -p tailormesh-cli
-install -m 755 target/release/x ~/.local/bin/x
+cargo build --release -p meshknit-cli
+install -m 755 target/release/knit ~/.local/bin/knit
 ```
 
 The repo has a [devenv](https://devenv.sh) environment. In it, `build-static` builds a
@@ -59,34 +59,35 @@ everything else runs as your user.
 On the first machine, which will hold the network key:
 
 ```bash
-x init                                   # this machine's key
-x net init                               # the network's key; prints the network id
+knit init                                   # this machine's key
+knit net init                               # the network's key; prints the network id
 ```
 
-Put the network id in `~/.config/x/config.toml`:
+Put the network id in `~/.config/meshknit/config.toml`:
 
 ```toml
 [network]
 id = "9a41c7f2b0..."
 ```
 
-Start the daemon (or use the [systemd](contrib/systemd/x.service) or
-[launchd](contrib/launchd/x.plist) files), give this machine a certificate, and invite another:
+Start the daemon (or use the [systemd](contrib/systemd/meshknit.service) or
+[launchd](contrib/launchd/dev.meshknit.plist) files), give this machine a certificate, and
+invite another:
 
 ```bash
-x daemon &
-x net sign --name home --tags admin | x cert install -
-x reload
-x invite --name workstation --tags server
+knit daemon &
+knit net sign --name home --tags admin | knit cert install -
+knit reload
+knit invite --name workstation --tags server
 ```
 
-On the other machine, after `x init` and starting its daemon:
+On the other machine, after `knit init` and starting its daemon:
 
 ```bash
-x join x1:4ba8edda...
+knit join knit1:4ba8edda...
 ```
 
-Then let admins in on the workstation by adding to its `config.toml` and running `x reload`:
+Then let admins in on the workstation by adding to its `config.toml` and running `knit reload`:
 
 ```toml
 [[allow]]
@@ -94,7 +95,7 @@ from = ["tag:admin"]
 caps = ["shell", "exec", "forward"]
 ```
 
-`x shell workstation` from home now works. [docs/setup.md](docs/setup.md) walks through a
+`knit shell workstation` from home now works. [docs/setup.md](docs/setup.md) walks through a
 full setup, including the tun device, macOS and taking over from `[[peer]]` entries.
 
 ## Docs

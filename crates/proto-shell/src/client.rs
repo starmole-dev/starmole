@@ -1,7 +1,7 @@
 use std::io::IsTerminal;
 
 use anyhow::{Context, Result, bail};
-use tailormesh_core::framing::{read_frame, write_frame};
+use meshknit_core::framing::{read_frame, write_frame};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 

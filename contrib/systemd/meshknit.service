@@ -1,14 +1,14 @@
 # User service. Install with:
-#   cp contrib/systemd/x.service ~/.config/systemd/user/
-#   systemctl --user enable --now x
+#   cp contrib/systemd/meshknit.service ~/.config/systemd/user/
+#   systemctl --user enable --now meshknit
 #   loginctl enable-linger "$USER"    # keep running while logged out
 [Unit]
-Description=x peer-to-peer daemon
+Description=meshknit daemon
 Wants=network-online.target
 After=network-online.target
 
 [Service]
-ExecStart=%h/.local/bin/x daemon
+ExecStart=%h/.local/bin/knit daemon
 Restart=on-failure
 RestartSec=2
 

@@ -20,22 +20,22 @@ use iroh::endpoint::{
 };
 use iroh::protocol::{DynProtocolHandler, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
-use tailormesh_core::addr::overlay_addr;
-use tailormesh_core::cert::{self, Chain, Claims, Member, Revocations};
-use tailormesh_core::config::{Config, ConfigDir};
-use tailormesh_core::echo::{self, Echo};
-use tailormesh_core::enroll;
-use tailormesh_core::framing::{read_frame, write_frame};
-use tailormesh_core::guard::{CLOSE_NOT_ALLOWED, Guarded};
-use tailormesh_core::membership::{self, Membership, SyncHandler, SyncTask};
-use tailormesh_core::network::NetworkId;
-use tailormesh_core::policy::{AllowlistPolicy, Capability, CertCache, CertPolicy, Policy};
-use tailormesh_core::portmap::{self, PortMap};
-use tailormesh_core::{endpoint, keyfile};
-use tailormesh_proto_fwd::ForwardServer;
-use tailormesh_proto_shell::account::Account;
-use tailormesh_proto_shell::exec::ExecServer;
-use tailormesh_proto_shell::server::ShellServer;
+use meshknit_core::addr::overlay_addr;
+use meshknit_core::cert::{self, Chain, Claims, Member, Revocations};
+use meshknit_core::config::{Config, ConfigDir};
+use meshknit_core::echo::{self, Echo};
+use meshknit_core::enroll;
+use meshknit_core::framing::{read_frame, write_frame};
+use meshknit_core::guard::{CLOSE_NOT_ALLOWED, Guarded};
+use meshknit_core::membership::{self, Membership, SyncHandler, SyncTask};
+use meshknit_core::network::NetworkId;
+use meshknit_core::policy::{AllowlistPolicy, Capability, CertCache, CertPolicy, Policy};
+use meshknit_core::portmap::{self, PortMap};
+use meshknit_core::{endpoint, keyfile};
+use meshknit_proto_fwd::ForwardServer;
+use meshknit_proto_shell::account::Account;
+use meshknit_proto_shell::exec::ExecServer;
+use meshknit_proto_shell::server::ShellServer;
 use tokio::io::{AsyncWriteExt, Join};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
@@ -159,7 +159,7 @@ struct Inner {
     config: RwLock<Config>,
     policy: Arc<SharedPolicy>,
     membership: Membership,
-    /// Serves `x/enroll/1` when this node holds the network key.
+    /// Serves `meshknit/enroll/1` when this node holds the network key.
     issuer: enroll::Service,
     /// Wakes certificate renewal after a reload.
     cert_changed: Arc<Notify>,
@@ -201,19 +201,19 @@ impl Daemon {
         let handlers: accept::Handlers = vec![
             (echo::ALPN, guarded(Echo, &shared, &membership)),
             (
-                tailormesh_proto_shell::ALPN,
+                meshknit_proto_shell::ALPN,
                 guarded(ShellServer::new(shared.clone()), &shared, &membership),
             ),
             (
-                tailormesh_proto_shell::exec::ALPN,
+                meshknit_proto_shell::exec::ALPN,
                 guarded(ExecServer::new(shared.clone()), &shared, &membership),
             ),
             (
-                tailormesh_proto_fwd::ALPN,
+                meshknit_proto_fwd::ALPN,
                 guarded(ForwardServer::new(shared.clone()), &shared, &membership),
             ),
             (
-                tailormesh_proto_tun::ALPN,
+                meshknit_proto_tun::ALPN,
                 guarded(tun.server.clone(), &shared, &membership),
             ),
             (
@@ -354,7 +354,7 @@ impl Inner {
             .daemon
             .operators
             .clone();
-        if !permitted(&request, uid, tailormesh_core::euid(), &operators) {
+        if !permitted(&request, uid, meshknit_core::euid(), &operators) {
             tracing::warn!(uid, "refused a request from a local user");
             let refusal = "only root, the daemon's own user and [daemon] operators may do that";
             write_frame(&mut stream, &Response::Error(refusal.into())).await?;
@@ -458,7 +458,7 @@ impl Inner {
 
     /// Peers the tun device routes to: `[[peer]]` entries and members known by
     /// certificate. The engine skips those the policy denies tun.
-    pub(crate) fn tun_peers(&self, config: &Config) -> Vec<tailormesh_proto_tun::engine::Peer> {
+    pub(crate) fn tun_peers(&self, config: &Config) -> Vec<meshknit_proto_tun::engine::Peer> {
         let Some(net) = config.network.id else {
             return Vec::new();
         };
@@ -528,9 +528,9 @@ impl Inner {
         Ok(conn.open_bi().await?)
     }
 
-    /// A new `x/fwd/1` stream to `peer`.
+    /// A new `meshknit/fwd/1` stream to `peer`.
     async fn open_forward_stream(&self, peer: EndpointId) -> Result<Join<RecvStream, SendStream>> {
-        let conn = self.connection(peer, tailormesh_proto_fwd::ALPN).await?;
+        let conn = self.connection(peer, meshknit_proto_fwd::ALPN).await?;
         let (send, recv) = conn.open_bi().await?;
         Ok(tokio::io::join(recv, send))
     }
@@ -538,7 +538,7 @@ impl Inner {
     /// Transport settings for connections on `alpn`, dialed or accepted, when they differ
     /// from the endpoint's: tun connections use the configured congestion control.
     fn transport_for(&self, alpn: &[u8]) -> Option<QuicTransportConfig> {
-        (alpn == tailormesh_proto_tun::ALPN).then(|| {
+        (alpn == meshknit_proto_tun::ALPN).then(|| {
             let config = self.config.read().expect("config lock poisoned");
             config.tun.congestion.transport_config()
         })
@@ -688,7 +688,7 @@ async fn splice(
 /// the daemon's user, or, for a daemon running as root, open to every local user, who
 /// may each do what [`permitted`] allows.
 pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
-    let shared = tailormesh_core::is_root();
+    let shared = meshknit_core::is_root();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let mode = if shared { 0o755 } else { 0o700 };
@@ -732,7 +732,10 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
 pub async fn run(dir: ConfigDir, socket: PathBuf) -> Result<()> {
     let key_path = dir.identity_key();
     if !key_path.exists() {
-        anyhow::bail!("no identity at {}, run `x init` first", key_path.display());
+        anyhow::bail!(
+            "no identity at {}, run `knit init` first",
+            key_path.display()
+        );
     }
     let key = keyfile::read(&key_path)?;
     let config = dir.load_config()?;
@@ -768,7 +771,7 @@ mod tests {
         };
         let open = Request::OpenStream {
             peer: "home".into(),
-            alpn: b"x/shell/1".to_vec(),
+            alpn: b"meshknit/shell/1".to_vec(),
         };
         for looks in [&Request::Status, &ping] {
             assert!(permitted(looks, stranger, daemon, &[]), "anyone may look");

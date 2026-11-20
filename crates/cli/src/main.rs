@@ -9,29 +9,29 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use iroh::protocol::Router;
-use tailormesh_core::config::{Config, ConfigDir};
-use tailormesh_core::echo::{self, Echo};
-use tailormesh_core::forward::{LocalForward, SocksListen};
-use tailormesh_core::network::NetworkId;
-use tailormesh_core::{EndpointId, addr, endpoint, keyfile};
-use tailormesh_daemon::ipc::{self, Request, Response};
-use tailormesh_proto_fwd::{forward_connection, socks};
-use tailormesh_proto_shell::channels::ClientForwards;
+use meshknit_core::config::{Config, ConfigDir};
+use meshknit_core::echo::{self, Echo};
+use meshknit_core::forward::{LocalForward, SocksListen};
+use meshknit_core::network::NetworkId;
+use meshknit_core::{EndpointId, addr, endpoint, keyfile};
+use meshknit_daemon::ipc::{self, Request, Response};
+use meshknit_proto_fwd::{forward_connection, socks};
+use meshknit_proto_shell::channels::ClientForwards;
 use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Parser)]
 #[command(
-    name = "x",
+    name = "knit",
     about = "Peer-to-peer connectivity addressed by public key"
 )]
 struct Cli {
-    /// Config directory [default: $XDG_CONFIG_HOME/x, or /etc/x for root]
-    #[arg(long, global = true, env = "X_CONFIG_DIR")]
+    /// Config directory [default: $XDG_CONFIG_HOME/meshknit, or /etc/meshknit for root]
+    #[arg(long, global = true, env = "KNIT_CONFIG_DIR")]
     config_dir: Option<PathBuf>,
 
-    /// Daemon socket [default: your own daemon's in $XDG_RUNTIME_DIR/x or ~/.local/state/x,
-    /// else the system daemon's in /var/run/x]
-    #[arg(long, global = true, env = "X_SOCKET")]
+    /// Daemon socket [default: your own daemon's in $XDG_RUNTIME_DIR/meshknit or ~/.local/state/meshknit,
+    /// else the system daemon's in /var/run/meshknit]
+    #[arg(long, global = true, env = "KNIT_SOCKET")]
     socket: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -59,7 +59,7 @@ enum Command {
     /// Revoke a node's certificates, by name or node id (on the node holding the network
     /// key)
     Revoke { node: String },
-    /// Join a network with an invite from `x invite`
+    /// Join a network with an invite from `knit invite`
     Join {
         /// The invite, or - for stdin
         token: String,
@@ -83,7 +83,7 @@ enum Command {
         command: Vec<String>,
     },
     /// Run a command on a peer without a PTY, like `ssh host cmd`. Works as
-    /// `rsync -e "x exec"` or `GIT_SSH_COMMAND="x exec"`.
+    /// `rsync -e "knit exec"` or `GIT_SSH_COMMAND="knit exec"`.
     Exec {
         /// Forward your ssh agent (SSH_AUTH_SOCK) to the command
         #[arg(short = 'A', long)]
@@ -111,7 +111,7 @@ enum Command {
         #[arg(long, default_value = "1080")]
         listen: SocksListen,
     },
-    /// Bring up the tun device (x0, or utunN on macOS) with this node's overlay address
+    /// Bring up the tun device (knit0, or utunN on macOS) with this node's overlay address
     Up,
     /// Take the tun device down
     Down,
@@ -158,7 +158,7 @@ enum PeerCommand {
     },
 }
 
-const CONFIG_TEMPLATE: &str = r#"# `x join` fills in [network] for you. See docs/config.md for everything else.
+const CONFIG_TEMPLATE: &str = r#"# `knit join` fills in [network] for you. See docs/config.md for everything else.
 # [network]
 # id = "<network id>"
 # relays = ["default"]        # or ["https://relay.example.com", "default"]; [] disables relays
@@ -231,7 +231,7 @@ async fn main() -> Result<()> {
         Command::Peer {
             command: PeerCommand::Add { name, node, caps },
         } => peer_add(&dir, &socket, &name, node, &caps).await,
-        Command::Daemon => tailormesh_daemon::run(dir, socket).await,
+        Command::Daemon => meshknit_daemon::run(dir, socket).await,
         Command::Shell {
             forward_agent,
             peer,
@@ -307,7 +307,7 @@ fn init(dir: &ConfigDir) -> Result<()> {
 fn load_identity(dir: &ConfigDir) -> Result<iroh::SecretKey> {
     let path = dir.identity_key();
     if !path.exists() {
-        bail!("no identity at {}, run `x init` first", path.display());
+        bail!("no identity at {}, run `knit init` first", path.display());
     }
     keyfile::read(&path)
 }
@@ -328,7 +328,7 @@ async fn id(dir: &ConfigDir, socket: &Path) -> Result<()> {
             println!("network {net}");
             println!("overlay {}", addr::overlay_addr(&net, &node));
         }
-        None => println!("network (none, see `x net init`)"),
+        None => println!("network (none, see `knit net init`)"),
     }
     Ok(())
 }
@@ -422,7 +422,7 @@ async fn forward(socket: &Path, peer: String, spec: LocalForward) -> Result<()> 
         let (socket, peer, host) = (socket.to_path_buf(), peer.clone(), spec.host.clone());
         let port = spec.port;
         async move {
-            let stream = open_stream(&socket, peer, tailormesh_proto_fwd::ALPN).await?;
+            let stream = open_stream(&socket, peer, meshknit_proto_fwd::ALPN).await?;
             forward_connection(tcp, stream, &host, port).await
         }
     })
@@ -437,10 +437,7 @@ async fn socks(socket: &Path, peer: String, listen: SocksListen) -> Result<()> {
     accept_until_interrupted(listener, |tcp| {
         let (socket, peer) = (socket.to_path_buf(), peer.clone());
         async move {
-            socks::serve_client(tcp, || {
-                open_stream(&socket, peer, tailormesh_proto_fwd::ALPN)
-            })
-            .await
+            socks::serve_client(tcp, || open_stream(&socket, peer, meshknit_proto_fwd::ALPN)).await
         }
     })
     .await
@@ -484,11 +481,11 @@ async fn shell(
     forward_agent: bool,
 ) -> Result<i32> {
     let forwards = client_forwards(forward_agent)?;
-    let (recv, send) = open_stream(socket, peer, tailormesh_proto_shell::ALPN)
+    let (recv, send) = open_stream(socket, peer, meshknit_proto_shell::ALPN)
         .await?
         .into_split();
     let command = (!command.is_empty()).then_some(command);
-    tailormesh_proto_shell::client::run_terminal(recv, send, command, &forwards, user).await
+    meshknit_proto_shell::client::run_terminal(recv, send, command, &forwards, user).await
 }
 
 async fn exec(
@@ -499,7 +496,7 @@ async fn exec(
     forward_agent: bool,
     stdin: impl tokio::io::AsyncRead + Unpin + Send + 'static,
 ) -> Result<i32> {
-    use tailormesh_proto_shell::exec;
+    use meshknit_proto_shell::exec;
     let forwards = client_forwards(forward_agent)?;
     let (recv, send) = open_stream(socket, peer, exec::ALPN).await?.into_split();
     exec::run(
@@ -514,7 +511,7 @@ async fn exec(
     .await
 }
 
-/// Lets SIGPIPE end the process, as it does other command-line tools, so `x status | head`
+/// Lets SIGPIPE end the process, as it does other command-line tools, so `knit status | head`
 /// stops quietly instead of panicking on a failed print. The daemon keeps it ignored: a
 /// client hanging up must not kill it.
 fn die_on_closed_pipe() {
@@ -525,18 +522,18 @@ fn die_on_closed_pipe() {
     }
 }
 
-/// Whether this process was started as `x-ssh`, usually through a link to `x`.
+/// Whether this process was started as `knit-ssh`, usually through a link to `knit`.
 fn invoked_as_ssh() -> bool {
     std::env::args_os().next().is_some_and(|arg0| {
         Path::new(&arg0)
             .file_name()
-            .is_some_and(|name| name == "x-ssh")
+            .is_some_and(|name| name == "knit-ssh")
     })
 }
 
 /// Runs a command or shell from an ssh command line; see [`ssh_compat`].
 async fn ssh_mode() -> Result<()> {
-    let socket = match std::env::var_os("X_SOCKET") {
+    let socket = match std::env::var_os("KNIT_SOCKET") {
         Some(socket) => PathBuf::from(socket),
         None => ipc::default_socket_path()?,
     };
@@ -548,7 +545,7 @@ async fn ssh_mode() -> Result<()> {
         null_stdin,
     } = ssh_compat::parse(std::env::args().skip(1))?
     else {
-        bail!("x-ssh has no ssh config to print");
+        bail!("knit-ssh has no ssh config to print");
     };
     let code = match (command.is_empty(), null_stdin) {
         (true, _) => shell(&socket, host, user, command, forward_agent).await?,
@@ -561,7 +558,7 @@ async fn ssh_mode() -> Result<()> {
             exec(&socket, host, user, command, forward_agent, stdin).await?
         }
     };
-    // As with `x exec`: tokio's stdin reader may still be blocked on a read.
+    // As with `knit exec`: tokio's stdin reader may still be blocked on a read.
     std::process::exit(code);
 }
 

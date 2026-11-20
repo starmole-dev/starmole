@@ -1,8 +1,8 @@
-//! Membership by certificate: peers swap chains on first contact (`x/cert/1`), and
+//! Membership by certificate: peers swap chains on first contact (`meshknit/cert/1`), and
 //! members keep each other up to date on every chain and the revocation list
-//! (`x/certsync/1`). What a node knows is saved, so names and access survive restarts.
+//! (`meshknit/certsync/1`). What a node knows is saved, so names and access survive restarts.
 //!
-//! In `x/cert/1` the asker sends its network id and chain. The responder verifies the
+//! In `meshknit/cert/1` the asker sends its network id and chain. The responder verifies the
 //! chain against the connection's peer, remembers it, and answers with its own chain. A
 //! node without a valid chain learns nothing about the responder.
 
@@ -29,9 +29,9 @@ use crate::keyfile;
 use crate::network::NetworkId;
 use crate::policy::CertCache;
 
-pub const ALPN: &[u8] = b"x/cert/1";
+pub const ALPN: &[u8] = b"meshknit/cert/1";
 /// Members swapping every chain they hold and their revocation list.
-pub const SYNC_ALPN: &[u8] = b"x/certsync/1";
+pub const SYNC_ALPN: &[u8] = b"meshknit/certsync/1";
 
 /// Limit for a whole exchange, dial included.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -495,7 +495,7 @@ impl ProtocolHandler for Membership {
     }
 }
 
-/// Serves `x/certsync/1`. Guard it: only members should sync.
+/// Serves `meshknit/certsync/1`. Guard it: only members should sync.
 #[derive(Debug, Clone)]
 pub struct SyncHandler(pub Membership);
 

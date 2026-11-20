@@ -1,4 +1,4 @@
-//! `x net sign`, `x net sign-issuer`, `x invite`, `x join`, `x revoke`, `x cert install` and `x cert show`.
+//! `knit net sign`, `knit net sign-issuer`, `knit invite`, `knit join`, `knit revoke`, `knit cert install` and `knit cert show`.
 
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -7,14 +7,12 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use ipnet::IpNet;
-use tailormesh_core::cert::{
-    self, Cert, CertBody, Chain, Claims, IssuerLimits, Member, Revocations,
-};
-use tailormesh_core::config::ConfigDir;
-use tailormesh_core::enroll::InviteSpec;
-use tailormesh_core::network::NetworkId;
-use tailormesh_core::{EndpointId, SecretKey, keyfile};
-use tailormesh_daemon::ipc::{self, Request, Response};
+use meshknit_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member, Revocations};
+use meshknit_core::config::ConfigDir;
+use meshknit_core::enroll::InviteSpec;
+use meshknit_core::network::NetworkId;
+use meshknit_core::{EndpointId, SecretKey, keyfile};
+use meshknit_daemon::ipc::{self, Request, Response};
 
 /// What a member certificate says about a node.
 #[derive(Args)]
@@ -89,7 +87,7 @@ pub struct SignIssuerArgs {
     ttl: u64,
 }
 
-/// An invite for a new node, redeemed with `x join`.
+/// An invite for a new node, redeemed with `knit join`.
 #[derive(Args)]
 pub struct InviteArgs {
     #[command(flatten)]
@@ -109,7 +107,7 @@ pub struct InviteArgs {
 pub enum CertCommand {
     /// Verify a certificate for this node and install it
     Install {
-        /// The certificate text from `x net sign`, or - for stdin
+        /// The certificate text from `knit net sign`, or - for stdin
         cert: String,
     },
     /// Show the installed certificate, or the one given
@@ -119,12 +117,12 @@ pub enum CertCommand {
     },
 }
 
-/// The network key, which only the machine that ran `x net init` has.
+/// The network key, which only the machine that ran `knit net init` has.
 fn network_key(dir: &ConfigDir) -> Result<SecretKey> {
     let path = dir.network_key();
     if !path.exists() {
         bail!(
-            "no network key at {}; sign on the machine that ran `x net init`",
+            "no network key at {}; sign on the machine that ran `knit net init`",
             path.display()
         );
     }
@@ -151,7 +149,7 @@ pub fn sign(dir: &ConfigDir, args: SignArgs) -> Result<()> {
         issuer: None,
     };
     eprint!("{}", describe(&chain));
-    eprintln!("install on the node with: x cert install <text>");
+    eprintln!("install on the node with: knit cert install <text>");
     println!("{}", chain.to_text());
     Ok(())
 }
@@ -171,7 +169,7 @@ pub async fn invite(socket: &Path, args: InviteArgs) -> Result<()> {
                 "invite for {name}, valid {}; on the new node run:",
                 human(args.expires)
             );
-            eprint!("  x join ");
+            eprint!("  knit join ");
             println!("{token}");
             Ok(())
         }
@@ -199,7 +197,7 @@ pub async fn join(socket: &Path, token: &str) -> Result<()> {
     match ipc::request(socket, &request).await? {
         Response::Joined { network, name } => {
             println!("joined network {network} as {name}");
-            eprintln!("let peers in with [[allow]] rules in config.toml, then `x reload`");
+            eprintln!("let peers in with [[allow]] rules in config.toml, then `knit reload`");
             Ok(())
         }
         other => bail!("unexpected response: {other:?}"),
@@ -226,7 +224,7 @@ pub fn sign_issuer(dir: &ConfigDir, args: SignIssuerArgs) -> Result<()> {
     );
     let cert = Cert::sign(body, &key)?;
     eprint!("{}", describe_issuer(&cert));
-    eprintln!("install on the issuer with: x cert install <text>");
+    eprintln!("install on the issuer with: knit cert install <text>");
     println!("{}", cert.to_issuer_text());
     Ok(())
 }
@@ -255,7 +253,7 @@ fn install(dir: &ConfigDir, text: &str) -> Result<()> {
             .with_context(|| format!("writing {}", path.display()))?;
         print!("{}", describe_issuer(&cert));
         eprintln!(
-            "installed {}; run `x reload` if the daemon is running",
+            "installed {}; run `knit reload` if the daemon is running",
             path.display()
         );
         return Ok(());
@@ -267,7 +265,7 @@ fn install(dir: &ConfigDir, text: &str) -> Result<()> {
     dir.save_cert(&chain)?;
     print!("{}", describe(&chain));
     eprintln!(
-        "installed {}; run `x reload` if the daemon is running",
+        "installed {}; run `knit reload` if the daemon is running",
         dir.cert_file().display()
     );
     Ok(())
@@ -279,7 +277,10 @@ fn show(dir: &ConfigDir, text: Option<&str>) -> Result<()> {
         None => {
             let path = dir.cert_file();
             std::fs::read_to_string(&path).with_context(|| {
-                format!("no certificate at {}; see `x cert install`", path.display())
+                format!(
+                    "no certificate at {}; see `knit cert install`",
+                    path.display()
+                )
             })?
         }
     };

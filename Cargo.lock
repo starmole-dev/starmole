@@ -1891,6 +1891,112 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshknit-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ipnet",
+ "iroh",
+ "libc",
+ "meshknit-core",
+ "meshknit-daemon",
+ "meshknit-proto-fwd",
+ "meshknit-proto-shell",
+ "portable-pty",
+ "tempfile",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "meshknit-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "getrandom 0.3.4",
+ "ipnet",
+ "iroh",
+ "libc",
+ "meshknit-core",
+ "noq-proto",
+ "portmapper",
+ "postcard",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "toml_edit",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "meshknit-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ipnet",
+ "iroh",
+ "meshknit-core",
+ "meshknit-proto-fwd",
+ "meshknit-proto-shell",
+ "meshknit-proto-tun",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meshknit-proto-fwd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "iroh",
+ "meshknit-core",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meshknit-proto-shell"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossterm",
+ "iroh",
+ "libc",
+ "meshknit-core",
+ "serde",
+ "serde_bytes",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "meshknit-proto-tun"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "ipnet",
+ "iroh",
+ "meshknit-core",
+ "rtnetlink",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tun-rs",
+]
+
+[[package]]
 name = "mio"
 version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3328,112 +3434,6 @@ checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
 dependencies = [
  "core-foundation-sys",
  "libc",
-]
-
-[[package]]
-name = "tailormesh-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "ipnet",
- "iroh",
- "libc",
- "portable-pty",
- "tailormesh-core",
- "tailormesh-daemon",
- "tailormesh-proto-fwd",
- "tailormesh-proto-shell",
- "tempfile",
- "tokio",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "tailormesh-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "getrandom 0.3.4",
- "ipnet",
- "iroh",
- "libc",
- "noq-proto",
- "portmapper",
- "postcard",
- "serde",
- "tailormesh-core",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "toml",
- "toml_edit",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "tailormesh-daemon"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ipnet",
- "iroh",
- "serde",
- "tailormesh-core",
- "tailormesh-proto-fwd",
- "tailormesh-proto-shell",
- "tailormesh-proto-tun",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "tailormesh-proto-fwd"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "iroh",
- "serde",
- "tailormesh-core",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "tailormesh-proto-shell"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "crossterm",
- "iroh",
- "libc",
- "serde",
- "serde_bytes",
- "tailormesh-core",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "tailormesh-proto-tun"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytes",
- "ipnet",
- "iroh",
- "rtnetlink",
- "serde",
- "tailormesh-core",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tun-rs",
 ]
 
 [[package]]

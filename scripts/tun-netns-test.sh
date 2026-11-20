@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end test of the tun device in unprivileged network namespaces: two daemons
-# with real x0 devices, an overlay ping, an IPv4 ping, a subnet route and its removal,
+# with real knit0 devices, an overlay ping, an IPv4 ping, a subnet route and its removal,
 # then a third node that joins by invite and gets tun from its certificate alone.
 #
 # Needs unshare/nsenter (util-linux), ip (iproute2) and ping. No root required. With a
@@ -8,20 +8,20 @@
 # TUN_CONGESTION picks the tun congestion controller (fixed, cubic or bbr). TUN_BENCH=1
 # adds iperf3 throughput and latency-under-load runs.
 #
-#   scripts/tun-netns-test.sh [path/to/x]
+#   scripts/tun-netns-test.sh [path/to/knit]
 set -euo pipefail
 
 if [[ "${TUN_TEST_INSIDE:-}" != 1 ]]; then
-  x=$(realpath "${1:-target/debug/x}")
+  knit=$(realpath "${1:-target/debug/knit}")
   users=()
   if grep -q "^$(id -un):" /etc/subuid 2>/dev/null && command -v newuidmap >/dev/null; then
     users=(--map-users=1:$(awk -F: -v u="$(id -un)" '$1 == u {print $2; exit}' /etc/subuid):65535
            --map-groups=1:$(awk -F: -v u="$(id -un)" '$1 == u {print $2; exit}' /etc/subgid):65535)
   fi
   exec env TUN_TEST_INSIDE=1 TUN_TEST_USERS=$((${#users[@]} > 0)) \
-    unshare --user --map-root-user "${users[@]}" --net --mount bash "$0" "$x"
+    unshare --user --map-root-user "${users[@]}" --net --mount bash "$0" "$knit"
 fi
-x=$1
+knit=$1
 
 tmp=$(mktemp -d)
 pids=()
@@ -87,8 +87,8 @@ in_c ip link set lo up
 in_c ip addr add 10.201.0.2/24 dev vc
 in_c ip link set vc up
 
-xa() { "$x" --config-dir "$tmp/a" --socket "$tmp/a.sock" "$@"; }
-xb() { in_b "$x" --config-dir "$tmp/b" --socket "$tmp/b.sock" "$@"; }
+xa() { "$knit" --config-dir "$tmp/a" --socket "$tmp/a.sock" "$@"; }
+xb() { in_b "$knit" --config-dir "$tmp/b" --socket "$tmp/b.sock" "$@"; }
 
 a_id=$(xa init 2>/dev/null)
 b_id=$(xb init 2>/dev/null)
@@ -143,13 +143,13 @@ wait_until() {
   for _ in $(seq 50); do "$@" >/dev/null 2>&1 && return 0; sleep 0.1; done
   fail "timed out waiting for $what"
 }
-wait_until "x0 on a" ip link show x0
-wait_until "x0 on b" in_b ip link show x0
+wait_until "knit0 on a" ip link show knit0
+wait_until "knit0 on b" in_b ip link show knit0
 
 b_overlay=$(xb id | awk '/^overlay/ {print $2}')
-[[ $(ip -br link show x0 | awk '{print $1}') == x0 ]] || fail "no x0"
-ip -6 addr show dev x0 | grep -q "$(xa id | awk '/^overlay/ {print $2}')" || fail "overlay address not on x0"
-pass "x0 up on both nodes, overlay address assigned"
+[[ $(ip -br link show knit0 | awk '{print $1}') == knit0 ]] || fail "no knit0"
+ip -6 addr show dev knit0 | grep -q "$(xa id | awk '/^overlay/ {print $2}')" || fail "overlay address not on knit0"
+pass "knit0 up on both nodes, overlay address assigned"
 
 ping -6 -c 3 -W 2 "$b_overlay" >/dev/null || fail "ping6 $b_overlay"
 pass "ping6 to b's overlay address $b_overlay"
@@ -157,7 +157,7 @@ pass "ping6 to b's overlay address $b_overlay"
 ping -c 3 -W 2 100.64.0.2 >/dev/null || fail "ping 100.64.0.2"
 pass "ping to b's tun ipv4 100.64.0.2"
 
-wait_until "route to 192.168.77.0/24" sh -c 'ip route show 192.168.77.0/24 | grep -q "dev x0"'
+wait_until "route to 192.168.77.0/24" sh -c 'ip route show 192.168.77.0/24 | grep -q "dev knit0"'
 ip route show 192.168.77.0/24 | grep -q "src 100.64.0.1" || fail "subnet route lacks src"
 pass "subnet route installed: $(ip route show 192.168.77.0/24)"
 
@@ -230,19 +230,19 @@ if [[ "${TUN_BENCH:-}" == 1 ]]; then
 fi
 
 xb down 2>/dev/null
-wait_until "route removal" sh -c '! ip route show 192.168.77.0/24 | grep -q x0'
+wait_until "route removal" sh -c '! ip route show 192.168.77.0/24 | grep -q knit0'
 pass "route removed when b goes down"
 
 if ping -6 -c 1 -W 1 "$b_overlay" >/dev/null 2>&1; then fail "ping6 still works with b down"; fi
 pass "overlay unreachable with b down"
 
 xb up 2>/dev/null
-wait_until "x0 on b again" in_b ip link show x0
+wait_until "knit0 on b again" in_b ip link show knit0
 ping -6 -c 2 -W 2 "$b_overlay" >/dev/null || fail "ping6 after b came back"
-pass "ping6 works again after x up"
+pass "ping6 works again after knit up"
 
 # Node C joins by invite and gets tun through certificates alone: no [[peer]] entries.
-xc() { in_c "$x" --config-dir "$tmp/c" --socket "$tmp/c.sock" "$@"; }
+xc() { in_c "$knit" --config-dir "$tmp/c" --socket "$tmp/c.sock" "$@"; }
 
 xc init >/dev/null 2>&1
 printf '[network]\nrelays = []\naddress_lookup = false\n' > "$tmp/c/config.toml"
@@ -258,8 +258,8 @@ token=$(xa invite --name c --tags node --ipv4 100.64.0.3 2>/dev/null)
 out=$(xc join "$token" 2>&1) || fail "c join: $out"
 printf '\n[tun]\nenable = true\n\n[[allow]]\nfrom = ["tag:admin"]\ncaps = ["tun"]\n' >> "$tmp/c/config.toml"
 xc reload >/dev/null 2>&1 || fail "c reload"
-wait_until "x0 on c" in_c ip link show x0
-pass "c joined by invite and brought x0 up"
+wait_until "knit0 on c" in_c ip link show knit0
+pass "c joined by invite and brought knit0 up"
 
 c_overlay=$(xc id | awk '/^overlay/ {print $2}')
 wait_until "ping6 c from a" ping -6 -c 1 -W 1 "$c_overlay"
@@ -295,8 +295,8 @@ if [[ $TUN_TEST_USERS == 1 ]]; then
   [[ $out == $'1500\n1500' ]] || fail "agent socket owner: $out"
   pass "forwarded agent socket belongs to tester"
 
-  cp "$x" "$tmp/x-for-tester" # tester can't reach the build directory
-  as_tester() { setpriv --reuid=1500 --regid=1500 --clear-groups "$tmp/x-for-tester" --socket "$tmp/a.sock" "$@"; }
+  cp "$knit" "$tmp/knit-for-tester" # tester can't reach the build directory
+  as_tester() { setpriv --reuid=1500 --regid=1500 --clear-groups "$tmp/knit-for-tester" --socket "$tmp/a.sock" "$@"; }
   as_tester status >/dev/null 2>&1 || fail "status as tester"
   if out=$(as_tester reload 2>&1); then fail "tester could reload a"; fi
   [[ $out == *"only root"* ]] || fail "reload as tester: $out"

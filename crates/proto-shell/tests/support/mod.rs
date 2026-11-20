@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const KEY_COMMENT: &str = "x-forwarding-test-key";
+pub const KEY_COMMENT: &str = "knit-forwarding-test-key";
 
 pub struct TestAgent {
     socket: PathBuf,

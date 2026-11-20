@@ -13,8 +13,8 @@ use ipnet::Ipv6Net;
 
 use crate::{EndpointId, network::NetworkId};
 
-const NET_PREFIX_DOMAIN: &[u8] = b"x/net-prefix/v1";
-const NODE_ADDR_DOMAIN: &[u8] = b"x/node-addr/v1";
+const NET_PREFIX_DOMAIN: &[u8] = b"meshknit/net-prefix/v1";
+const NODE_ADDR_DOMAIN: &[u8] = b"meshknit/node-addr/v1";
 
 /// The network's `/48` in ULA space.
 pub fn network_prefix(net: &NetworkId) -> Ipv6Net {
@@ -51,20 +51,20 @@ mod tests {
     #[test]
     fn frozen_vectors() {
         let net = NetworkId::new(key(1));
-        assert_eq!(network_prefix(&net).to_string(), "fdfa:7f9d:e940::/48");
+        assert_eq!(network_prefix(&net).to_string(), "fdc5:5c26:6199::/48");
         assert_eq!(
             overlay_addr(&net, &key(2)).to_string(),
-            "fdfa:7f9d:e940:81ce:8215:7fc3:5702:6055"
+            "fdc5:5c26:6199:32d1:be58:7608:d414:2b25"
         );
         assert_eq!(
             overlay_addr(&net, &key(3)).to_string(),
-            "fdfa:7f9d:e940:8453:d1a3:b652:261:9eb7"
+            "fdc5:5c26:6199:aec5:619d:192b:74a:e07d"
         );
 
         let other = NetworkId::new(key(4));
         assert_eq!(
             overlay_addr(&other, &key(2)).to_string(),
-            "fd52:3452:9e41:81ce:8215:7fc3:5702:6055"
+            "fde5:8c18:1d14:32d1:be58:7608:d414:2b25"
         );
     }
 

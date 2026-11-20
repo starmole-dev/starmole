@@ -15,13 +15,13 @@ use serde::{Deserialize, Serialize};
 use crate::hex;
 use crate::network::NetworkId;
 
-const CERT_DOMAIN: &[u8] = b"x/cert/v1";
-const CERT_ID_DOMAIN: &[u8] = b"x/cert-id/v1";
-const REVOCATION_DOMAIN: &[u8] = b"x/revocations/v1";
+const CERT_DOMAIN: &[u8] = b"meshknit/cert/v1";
+const CERT_ID_DOMAIN: &[u8] = b"meshknit/cert-id/v1";
+const REVOCATION_DOMAIN: &[u8] = b"meshknit/revocations/v1";
 const VERSION: u8 = 1;
-const TEXT_PREFIX: &str = "xcert1:";
+const TEXT_PREFIX: &str = "knitcert1:";
 /// Starts the text form of an issuer cert, telling it apart from a chain's.
-pub const ISSUER_TEXT_PREFIX: &str = "xissuer1:";
+pub const ISSUER_TEXT_PREFIX: &str = "knitissuer1:";
 
 /// Clock difference tolerated between nodes, in seconds.
 pub const MAX_SKEW: u64 = 5 * 60;
@@ -867,14 +867,14 @@ mod tests {
         let (net, node) = (net(), SecretKey::generate());
         let chain = root_signed(&net, &node, member(&["server"]));
         let text = chain.to_text();
-        assert!(text.starts_with("xcert1:"));
+        assert!(text.starts_with("knitcert1:"));
         assert_eq!(Chain::from_text(&format!("  {text}\n")).unwrap(), chain);
         for junk in [
             "",
-            "xcert1:",
-            "xcert1:abc",
-            "xcert1:zz",
-            "xcert1:ééé",
+            "knitcert1:",
+            "knitcert1:abc",
+            "knitcert1:zz",
+            "knitcert1:ééé",
             &text[7..],
         ] {
             assert!(
@@ -918,14 +918,14 @@ mod tests {
             .issuer
             .unwrap();
         let text = cert.to_issuer_text();
-        assert!(text.starts_with("xissuer1:"));
+        assert!(text.starts_with("knitissuer1:"));
         let parsed = Cert::from_issuer_text(&text).unwrap();
         assert_eq!(parsed, cert);
         assert_eq!(
             parsed.verify_issuer(&net.id, &issuer.public(), NOW),
             Ok(&limits())
         );
-        assert!(Cert::from_issuer_text("xcert1:00").is_err());
+        assert!(Cert::from_issuer_text("knitcert1:00").is_err());
 
         let wrong = |r: Result<&IssuerLimits, CertError>| r.unwrap_err();
         assert_eq!(

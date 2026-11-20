@@ -33,15 +33,15 @@
 
   scripts.build-static.exec = ''
     cargo build --release --target x86_64-unknown-linux-musl --bins "$@"
-    ls -lh target/x86_64-unknown-linux-musl/release/x
+    ls -lh target/x86_64-unknown-linux-musl/release/knit target/x86_64-unknown-linux-musl/release/knit-ssh
   '';
 
   scripts.test-tun.exec = ''
-    cargo build -p tailormesh-cli && scripts/tun-netns-test.sh target/debug/x
+    cargo build -p meshknit-cli && scripts/tun-netns-test.sh target/debug/knit
   '';
 
   scripts.bench-tun.exec = ''
-    cargo build --release -p tailormesh-cli && TUN_BENCH=1 scripts/tun-netns-test.sh target/release/x
+    cargo build --release -p meshknit-cli && TUN_BENCH=1 scripts/tun-netns-test.sh target/release/knit
   '';
 
   git-hooks.hooks = {

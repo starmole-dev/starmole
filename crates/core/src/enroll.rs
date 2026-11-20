@@ -1,4 +1,4 @@
-//! `x/enroll/1`: nodes get certificates from the network's issuer, by redeeming an
+//! `meshknit/enroll/1`: nodes get certificates from the network's issuer, by redeeming an
 //! invite or by renewing a certificate that is still valid.
 //!
 //! The issuer holds the network key. An invite is a one-time secret it remembers along
@@ -25,16 +25,16 @@ use crate::membership::Membership;
 use crate::network::NetworkId;
 use crate::{hex, keyfile};
 
-pub const ALPN: &[u8] = b"x/enroll/1";
+pub const ALPN: &[u8] = b"meshknit/enroll/1";
 
-const TOKEN_PREFIX: &str = "x1:";
+const TOKEN_PREFIX: &str = "knit1:";
 /// Limit for a whole request, dial included.
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a revocation of a node with no record here lasts: longer than any cert
 /// for it should.
 const UNRECORDED_REVOCATION: u64 = 366 * 24 * 60 * 60;
 
-/// The token `x invite` prints and `x join` takes.
+/// The token `knit invite` prints and `knit join` takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invite {
     pub network: NetworkId,
@@ -56,7 +56,7 @@ impl Invite {
             .trim()
             .strip_prefix(TOKEN_PREFIX)
             .and_then(hex::decode)
-            .context("not an invite: expected x1: and hex")?;
+            .context("not an invite: expected knit1: and hex")?;
         postcard::from_bytes(&bytes).context("not an invite")
     }
 }
@@ -402,7 +402,7 @@ impl Issuer {
     /// working everywhere once the new list spreads. Returns the node.
     pub fn revoke(&self, name_or_node: &str, now: u64) -> Result<EndpointId> {
         if self.issuer_cert.is_some() {
-            bail!("revoking needs the network key: run `x revoke` on the node that holds it");
+            bail!("revoking needs the network key: run `knit revoke` on the node that holds it");
         }
         let mut state = self.lock();
         let name = state
@@ -520,7 +520,7 @@ impl Issuer {
     }
 }
 
-/// Serves `x/enroll/1` for this node's issuer, while it has one, and hands the issuer's
+/// Serves `meshknit/enroll/1` for this node's issuer, while it has one, and hands the issuer's
 /// revocation list to this node's membership so it spreads.
 #[derive(Debug, Clone)]
 pub struct Service {
@@ -683,8 +683,8 @@ mod tests {
             expires: 42,
         };
         assert_eq!(Invite::from_text(&invite.to_text()).unwrap(), invite);
-        assert!(Invite::from_text("x1:zz").is_err());
-        assert!(Invite::from_text("xcert1:00").is_err());
+        assert!(Invite::from_text("knit1:zz").is_err());
+        assert!(Invite::from_text("knitcert1:00").is_err());
     }
 
     #[test]

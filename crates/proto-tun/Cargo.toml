@@ -1,5 +1,5 @@
 [package]
-name = "tailormesh-proto-tun"
+name = "meshknit-proto-tun"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ bytes.workspace = true
 ipnet.workspace = true
 iroh.workspace = true
 serde.workspace = true
-tailormesh-core.workspace = true
+meshknit-core.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -20,4 +20,4 @@ tun-rs.workspace = true
 rtnetlink.workspace = true
 
 [dev-dependencies]
-tailormesh-core = { workspace = true, features = ["test-support"] }
+meshknit-core = { workspace = true, features = ["test-support"] }

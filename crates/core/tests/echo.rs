@@ -1,6 +1,6 @@
 use iroh::protocol::Router;
-use tailormesh_core::echo::{self, Echo, PathKind};
-use tailormesh_core::testing::{bind, loopback_addr};
+use meshknit_core::echo::{self, Echo, PathKind};
+use meshknit_core::testing::{bind, loopback_addr};
 
 #[tokio::test]
 async fn ping_over_direct_path() {
@@ -32,7 +32,12 @@ async fn connecting_with_unknown_alpn_fails() {
     let router = Router::builder(server).accept(echo::ALPN, Echo).spawn();
 
     let client = bind().await;
-    assert!(client.connect(server_addr, b"x/nope/0").await.is_err());
+    assert!(
+        client
+            .connect(server_addr, b"meshknit/nope/0")
+            .await
+            .is_err()
+    );
 
     client.close().await;
     router.shutdown().await.unwrap();

@@ -2,13 +2,13 @@ use std::path::{Path, PathBuf};
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
-use tailormesh_core::config::{Config, ConfigDir};
-use tailormesh_core::testing::{bind_with, loopback_addr};
-use tailormesh_daemon::ipc::{self, Request, Response};
-use tailormesh_daemon::{Daemon, bind_socket};
-use tailormesh_proto_shell::ShellRequest;
-use tailormesh_proto_shell::channels::ClientForwards;
-use tailormesh_proto_shell::client::session;
+use meshknit_core::config::{Config, ConfigDir};
+use meshknit_core::testing::{bind_with, loopback_addr};
+use meshknit_daemon::ipc::{self, Request, Response};
+use meshknit_daemon::{Daemon, bind_socket};
+use meshknit_proto_shell::ShellRequest;
+use meshknit_proto_shell::channels::ClientForwards;
+use meshknit_proto_shell::client::session;
 use tempfile::TempDir;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -69,7 +69,7 @@ fn ping(peer: &str, seq: u64) -> Request {
 async fn open_shell_stream(socket: &Path) -> (Response, UnixStream) {
     let request = Request::OpenStream {
         peer: "b".into(),
-        alpn: tailormesh_proto_shell::ALPN.to_vec(),
+        alpn: meshknit_proto_shell::ALPN.to_vec(),
     };
     ipc::call(socket, &request).await.unwrap()
 }
@@ -233,7 +233,7 @@ async fn stale_socket_is_replaced() {
 
 #[tokio::test]
 async fn exec_through_socket() {
-    use tailormesh_proto_shell::exec::{self, ExecRequest};
+    use meshknit_proto_shell::exec::{self, ExecRequest};
 
     let (a, _b) = pair(r#"["shell"]"#).await;
     let request = Request::OpenStream {

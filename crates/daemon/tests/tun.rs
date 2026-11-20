@@ -2,10 +2,10 @@
 //! scripts/tun-netns-test.sh, which runs in unprivileged network namespaces.
 
 use iroh::SecretKey;
-use tailormesh_core::config::{Config, ConfigDir};
-use tailormesh_core::testing::bind_with;
-use tailormesh_daemon::ipc::{self, Request, Response};
-use tailormesh_daemon::{Daemon, bind_socket};
+use meshknit_core::config::{Config, ConfigDir};
+use meshknit_core::testing::bind_with;
+use meshknit_daemon::ipc::{self, Request, Response};
+use meshknit_daemon::{Daemon, bind_socket};
 use tempfile::TempDir;
 
 async fn start(toml: &str) -> (Daemon, TempDir) {

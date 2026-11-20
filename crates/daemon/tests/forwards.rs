@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
-use tailormesh_core::config::{Config, ConfigDir};
-use tailormesh_core::testing::{bind_with, loopback_addr};
-use tailormesh_daemon::ipc::{self, ForwardStatus, Request, Response};
-use tailormesh_daemon::{Daemon, bind_socket};
+use meshknit_core::config::{Config, ConfigDir};
+use meshknit_core::testing::{bind_with, loopback_addr};
+use meshknit_daemon::ipc::{self, ForwardStatus, Request, Response};
+use meshknit_daemon::{Daemon, bind_socket};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

@@ -8,8 +8,8 @@ use anyhow::{Context, Result, anyhow};
 use iroh::EndpointId;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use tailormesh_core::framing::{read_frame, write_frame};
-use tailormesh_core::policy::{Capability, Policy};
+use meshknit_core::framing::{read_frame, write_frame};
+use meshknit_core::policy::{Capability, Policy};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 

@@ -4,10 +4,10 @@
 mod common;
 
 use common::{Net, exec_on, introduce, start};
-use tailormesh_core::testing::loopback_addr;
-use tailormesh_daemon::ipc::{Request, Response};
-use tailormesh_proto_shell::channels::ClientForwards;
-use tailormesh_proto_shell::exec::{self, ExecRequest};
+use meshknit_core::testing::loopback_addr;
+use meshknit_daemon::ipc::{Request, Response};
+use meshknit_proto_shell::channels::ClientForwards;
+use meshknit_proto_shell::exec::{self, ExecRequest};
 
 const SERVER_ALLOWS_LAPTOPS: &str = "[[allow]]\nfrom = [\"tag:laptop\"]\ncaps = [\"exec\"]\n";
 

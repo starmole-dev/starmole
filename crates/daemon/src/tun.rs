@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use ipnet::IpNet;
 use iroh::EndpointId;
-use tailormesh_core::addr::overlay_addr;
-use tailormesh_proto_tun::device::{self, Device, DeviceConfig};
-use tailormesh_proto_tun::engine::{Engine, EngineConfig, Peer};
-use tailormesh_proto_tun::{ALPN, TunServer};
+use meshknit_core::addr::overlay_addr;
+use meshknit_proto_tun::device::{self, Device, DeviceConfig};
+use meshknit_proto_tun::engine::{Engine, EngineConfig, Peer};
+use meshknit_proto_tun::{ALPN, TunServer};
 
 use crate::Inner;
 use crate::ipc::{TunLink, TunRoute, TunStatus};
@@ -19,7 +19,7 @@ use crate::ipc::{TunLink, TunRoute, TunStatus};
 const DEVICE_NAME: Option<&str> = if cfg!(target_os = "macos") {
     None
 } else {
-    Some("x0")
+    Some("knit0")
 };
 
 struct Running {

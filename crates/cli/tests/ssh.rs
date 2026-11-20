@@ -1,4 +1,4 @@
-//! `x-ssh`: the real binary, linked under that name, run the way greed, rsync and git run
+//! `knit-ssh`: the real binary, linked under that name, run the way greed, rsync and git run
 //! ssh, against two in-process daemons.
 
 use std::io::Write;
@@ -7,10 +7,10 @@ use std::process::{Command, Output, Stdio};
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
-use tailormesh_core::config::{Config, ConfigDir};
-use tailormesh_core::testing::{bind_with, loopback_addr};
-use tailormesh_daemon::{Daemon, bind_socket};
-use tailormesh_proto_shell::account::Account;
+use meshknit_core::config::{Config, ConfigDir};
+use meshknit_core::testing::{bind_with, loopback_addr};
+use meshknit_daemon::{Daemon, bind_socket};
+use meshknit_proto_shell::account::Account;
 use tempfile::TempDir;
 
 async fn start(key: SecretKey, toml: &str, dir: &TempDir) -> Daemon {
@@ -25,18 +25,18 @@ async fn start(key: SecretKey, toml: &str, dir: &TempDir) -> Daemon {
     daemon
 }
 
-/// `x` linked as `x-ssh` in `dir`.
+/// `knit` linked as `knit-ssh` in `dir`.
 fn x_ssh(dir: &Path) -> PathBuf {
-    let link = dir.join("x-ssh");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_x"), &link).unwrap();
+    let link = dir.join("knit-ssh");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_knit"), &link).unwrap();
     link
 }
 
-/// Runs `x-ssh args` against the daemon on `socket`, feeding it `input`.
+/// Runs `knit-ssh args` against the daemon on `socket`, feeding it `input`.
 async fn run(x_ssh: &Path, socket: &Path, args: &[&str], input: &str) -> Output {
     let mut child = Command::new(x_ssh)
         .args(args)
-        .env("X_SOCKET", socket)
+        .env("KNIT_SOCKET", socket)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -114,7 +114,7 @@ async fn ssh_command_lines_run_through_x() {
     // What it can't do fails with a pointer to what does it.
     let out = run(&x_ssh, &socket, &["-L", "8080:localhost:80", "b"], "").await;
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("x forward"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("knit forward"));
 
     let out = run(&x_ssh, &socket, &["-G", "b"], "").await;
     assert!(!out.status.success());

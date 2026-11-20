@@ -1,0 +1,17 @@
+# System service: runs `knit daemon` as root, with its config in /etc/meshknit. Sessions run as
+# the users in each rule's `as`. Install with:
+#   sudo install -m 755 knit /usr/local/bin/knit
+#   sudo cp contrib/systemd/meshknit-root.service /etc/systemd/system/meshknit.service
+#   sudo systemctl enable --now meshknit
+[Unit]
+Description=meshknit daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/knit daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

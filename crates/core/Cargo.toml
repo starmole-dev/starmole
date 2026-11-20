@@ -1,5 +1,5 @@
 [package]
-name = "tailormesh-core"
+name = "meshknit-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,7 +24,7 @@ url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tailormesh-core = { workspace = true, features = ["test-support"] }
+meshknit-core = { workspace = true, features = ["test-support"] }
 
 [features]
 test-support = []

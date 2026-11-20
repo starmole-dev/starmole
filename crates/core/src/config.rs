@@ -18,7 +18,7 @@ use crate::forward::{ExposeRule, LocalForward, SocksListen};
 use crate::{EndpointId, network::NetworkId};
 
 /// The config directory of a daemon running as root.
-pub const SYSTEM_CONFIG_DIR: &str = "/etc/x";
+pub const SYSTEM_CONFIG_DIR: &str = "/etc/meshknit";
 
 /// Directory holding `config.toml`, `identity.key` and optionally `network.key`.
 #[derive(Debug, Clone)]
@@ -29,8 +29,8 @@ impl ConfigDir {
         Self(path.into())
     }
 
-    /// `/etc/x` for root, which is where a system daemon keeps its identity. For anyone
-    /// else `$XDG_CONFIG_HOME/x`, falling back to `~/.config/x`.
+    /// `/etc/meshknit` for root, which is where a system daemon keeps its identity. For anyone
+    /// else `$XDG_CONFIG_HOME/meshknit`, falling back to `~/.config/meshknit`.
     pub fn default_location() -> Result<Self> {
         if crate::is_root() {
             return Ok(Self(PathBuf::from(SYSTEM_CONFIG_DIR)));
@@ -43,7 +43,7 @@ impl ConfigDir {
                 PathBuf::from(home).join(".config")
             }
         };
-        Ok(Self(base.join("x")))
+        Ok(Self(base.join("meshknit")))
     }
 
     pub fn path(&self) -> &Path {
@@ -58,7 +58,7 @@ impl ConfigDir {
         self.0.join("identity.key")
     }
 
-    /// This node's certificate chain, as installed by `x cert install`.
+    /// This node's certificate chain, as installed by `knit cert install`.
     pub fn cert_file(&self) -> PathBuf {
         self.0.join("cert")
     }
@@ -72,7 +72,7 @@ impl ConfigDir {
         self.0.join("peers")
     }
 
-    /// The network key's cert making this node an issuer, from `x cert install`.
+    /// The network key's cert making this node an issuer, from `knit cert install`.
     pub fn issuer_cert(&self) -> PathBuf {
         self.0.join("issuer.cert")
     }
@@ -246,7 +246,7 @@ pub struct NetworkConfig {
     pub address_lookup: AddressLookup,
     /// UDP port to listen on, for peers that dial this node by address. Random if unset.
     pub port: Option<u16>,
-    /// The node that renews this node's certificate. `x join` sets it.
+    /// The node that renews this node's certificate. `knit join` sets it.
     pub issuer: Option<EndpointId>,
 }
 
@@ -401,7 +401,7 @@ pub struct ExposeConfig {
     pub routes: Vec<IpNet>,
 }
 
-/// The tun device (`x up`).
+/// The tun device (`knit up`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TunConfig {

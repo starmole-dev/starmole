@@ -130,9 +130,9 @@ fn offered_alpn(incoming: &Incoming, handlers: &Handlers) -> Option<Vec<u8>> {
 mod tests {
     use iroh::endpoint::Connection;
     use iroh::protocol::{AcceptError, ProtocolHandler};
-    use tailormesh_core::congestion::{Congestion, FIXED_WINDOW};
-    use tailormesh_core::echo::current_path;
-    use tailormesh_core::testing::{bind, loopback_addr};
+    use meshknit_core::congestion::{Congestion, FIXED_WINDOW};
+    use meshknit_core::echo::current_path;
+    use meshknit_core::testing::{bind, loopback_addr};
     use tokio::sync::mpsc;
 
     use super::*;

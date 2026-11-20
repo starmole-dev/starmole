@@ -1,19 +1,19 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Launch daemon: runs `x daemon` as root at boot, with its config in /etc/x and the tun
+  Launch daemon: runs `knit daemon` as root at boot, with its config in /etc/meshknit and the tun
   device available. Sessions run as the users in each rule's `as`. Install with:
-    sudo install -m 755 x /usr/local/bin/x
-    sudo cp contrib/launchd/x-root.plist /Library/LaunchDaemons/x.plist
-    sudo launchctl bootstrap system /Library/LaunchDaemons/x.plist
+    sudo install -m 755 knit /usr/local/bin/knit
+    sudo cp contrib/launchd/dev.meshknit-root.plist /Library/LaunchDaemons/dev.meshknit.plist
+    sudo launchctl bootstrap system /Library/LaunchDaemons/dev.meshknit.plist
 -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>x</string>
+  <string>dev.meshknit</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/local/bin/x</string>
+    <string>/usr/local/bin/knit</string>
     <string>daemon</string>
   </array>
   <key>RunAtLoad</key>
@@ -21,6 +21,6 @@
   <key>KeepAlive</key>
   <true/>
   <key>StandardErrorPath</key>
-  <string>/var/log/x.log</string>
+  <string>/var/log/meshknit.log</string>
 </dict>
 </plist>

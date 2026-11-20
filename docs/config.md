@@ -1,8 +1,8 @@
 # Configuration
 
-`x` reads `~/.config/x/config.toml` (or `$XDG_CONFIG_HOME/x/config.toml`, or the one in
-`--config-dir`). A daemon running as root reads `/etc/x/config.toml`. Every section is
-optional. After editing, `x reload` applies it without restarting; the tun device only
+`knit` reads `~/.config/meshknit/config.toml` (or `$XDG_CONFIG_HOME/meshknit/config.toml`, or
+the one in `--config-dir`). A daemon running as root reads `/etc/meshknit/config.toml`. Every
+section is optional. After editing, `knit reload` applies it without restarting; the tun device only
 restarts if its own settings changed.
 
 A full example:
@@ -38,8 +38,8 @@ operators = ["john"]
 
 | Key | Default | What |
 |---|---|---|
-| `id` | none | The network to be in: the id `x net init` printed. Needed for certificates, `[[allow]]` and the tun device. `x join` sets it. |
-| `issuer` | none | The node that renews this machine's certificate. `x join` sets it. |
+| `id` | none | The network to be in: the id `knit net init` printed. Needed for certificates, `[[allow]]` and the tun device. `knit join` sets it. |
+| `issuer` | none | The node that renews this machine's certificate. `knit join` sets it. |
 | `relays` | `["default"]` | Relays to use, in order: `"default"` for n0's public relays, or URLs of your own (`iroh-relay`). An empty list turns relaying off, and then machines behind NAT may not reach each other. |
 | `address_lookup` | `true` | Where machines publish and find each other's addresses. `true` uses n0's DNS service, `false` turns lookup off (peers need `addrs`), and `{ pkarr = "https://dns.example.com/pkarr", dns = "dns.example.com" }` uses your own `iroh-dns-server`. `dns` is optional. |
 | `port` | random | UDP port to listen on. Only useful when peers dial this machine by address, or for a port forward on your router; port mapping over UPnP, PCP and NAT-PMP happens either way. |
@@ -55,7 +55,7 @@ rule that matches it; nothing matches by default.
 |---|---|
 | `from` | Selectors, any of which may match: `tag:server`, `group:ops`, `user:alice@example.com`, `name:workstation`, or `node:<node id>`. |
 | `caps` | `shell`, `exec`, `forward`, `tun`. `shell` includes `exec`. |
-| `as` | Local users shells and commands may run as, when the daemon runs as root. The first is the default; `x shell deploy@host` picks another. Root is allowed only when listed, as in `as = ["root"]`. A daemon running as a normal user runs everything as itself and ignores this. |
+| `as` | Local users shells and commands may run as, when the daemon runs as root. The first is the default; `knit shell deploy@host` picks another. Root is allowed only when listed, as in `as = ["root"]`. A daemon running as a normal user runs everything as itself and ignores this. |
 
 `[[allow]]` needs `[network] id`.
 
@@ -72,13 +72,13 @@ What peers may reach through this machine.
 
 | Key | Default | What |
 |---|---|---|
-| `enable` | `false` | Bring the device up when the daemon starts. `x up` and `x down` work either way. |
+| `enable` | `false` | Bring the device up when the daemon starts. `knit up` and `knit down` work either way. |
 | `ipv4` | from certificate | This machine's IPv4 address on the device. Without it, the `ipv4` in its certificate is used, if there is one. |
 | `accept_routes` | `false` | Install routes for subnets peers expose. |
 | `congestion` | `"fixed"` | Congestion control for tun connections: `"fixed"` (a fixed 8 MiB window, best on lossy links), `"cubic"` or `"bbr"`. |
 
-The device is `x0` on Linux and a `utunN` on macOS. It needs `CAP_NET_ADMIN` on Linux
-(`sudo setcap cap_net_admin+ep $(which x)`) and root on macOS.
+The device is `knit0` on Linux and a `utunN` on macOS. It needs `CAP_NET_ADMIN` on Linux
+(`sudo setcap cap_net_admin+ep $(which knit)`) and root on macOS.
 
 ## `[[peer]]`
 
@@ -104,19 +104,19 @@ socks = "1080"
 | `as` | Local users it may run as, as in `[[allow]]`. |
 | `ipv4` | Its IPv4 address on the tun device, if it has one. |
 | `addrs` | Addresses to dial it at directly, e.g. on a LAN without address lookup. |
-| `forward` | Always-on local forwards through it: `[BIND:]LPORT:HOST:RPORT`, as in `ssh -L`. A port that's taken shows as an error in `x status` and is retried until it frees up. |
+| `forward` | Always-on local forwards through it: `[BIND:]LPORT:HOST:RPORT`, as in `ssh -L`. A port that's taken shows as an error in `knit status` and is retried until it frees up. |
 | `socks` | An always-on SOCKS5 proxy through it, on `PORT` or `ADDR:PORT`. |
 
 ## `[daemon]`
 
 | Key | What |
 |---|---|
-| `operators` | Local users who may use and change the daemon, besides root and the user it runs as. Only matters for a daemon running as root, whose socket every local user can reach: anyone else may only run `x status` and `x ping`. |
+| `operators` | Local users who may use and change the daemon, besides root and the user it runs as. Only matters for a daemon running as root, whose socket every local user can reach: anyone else may only run `knit status` and `knit ping`. |
 
 ## Environment
 
 | Variable | What |
 |---|---|
-| `X_CONFIG_DIR` | Same as `--config-dir`. |
-| `X_SOCKET` | Same as `--socket`: where the CLI finds the daemon. |
-| `RUST_LOG` | Log level for `x daemon`, e.g. `info` or `tailormesh_daemon=debug`. |
+| `KNIT_CONFIG_DIR` | Same as `--config-dir`. |
+| `KNIT_SOCKET` | Same as `--socket`: where the CLI finds the daemon. |
+| `RUST_LOG` | Log level for `knit daemon`, e.g. `info` or `meshknit_daemon=debug`. |

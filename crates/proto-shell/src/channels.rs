@@ -203,7 +203,7 @@ fn agent_socket_dir(other_user: bool) -> Result<tempfile::TempDir> {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     tempfile::Builder::new()
-        .prefix("x-agent-")
+        .prefix("knit-agent-")
         .tempdir_in(base)
         .context("creating agent socket directory")
 }

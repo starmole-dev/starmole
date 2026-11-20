@@ -7,14 +7,14 @@ use bytes::Bytes;
 use ipnet::IpNet;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use tailormesh_core::addr::overlay_addr;
-use tailormesh_core::config::Config;
-use tailormesh_core::network::NetworkId;
-use tailormesh_core::policy::AllowlistPolicy;
-use tailormesh_core::testing::{bind_with, loopback_addr};
-use tailormesh_proto_tun::engine::{Dialer, Engine, EngineConfig, RouteEvent, RouteHook};
-use tailormesh_proto_tun::frag::Packet;
-use tailormesh_proto_tun::{ALPN, TunServer};
+use meshknit_core::addr::overlay_addr;
+use meshknit_core::config::Config;
+use meshknit_core::network::NetworkId;
+use meshknit_core::policy::AllowlistPolicy;
+use meshknit_core::testing::{bind_with, loopback_addr};
+use meshknit_proto_tun::engine::{Dialer, Engine, EngineConfig, RouteEvent, RouteHook};
+use meshknit_proto_tun::frag::Packet;
+use meshknit_proto_tun::{ALPN, TunServer};
 use tokio::sync::mpsc;
 
 const SUBNET: &str = "192.168.50.0/24";
@@ -128,7 +128,7 @@ fn recorder() -> (Arc<Mutex<Vec<RouteEvent>>>, RouteHook) {
     )
 }
 
-/// Starts an engine on `ep` and accepts `x/tun/1` connections for it.
+/// Starts an engine on `ep` and accepts `meshknit/tun/1` connections for it.
 fn start_node(ep: Endpoint, config: EngineConfig, routes: Arc<Mutex<Vec<RouteEvent>>>) -> Node {
     let (send, from_device) = mpsc::channel(64);
     let (to_device, received) = mpsc::channel(64);
