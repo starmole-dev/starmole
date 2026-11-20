@@ -220,3 +220,50 @@ async fn names_resolve_after_a_restart() {
     introduce(&work, &home);
     ping(&work, "home").await.unwrap();
 }
+
+#[tokio::test]
+async fn revoked_node_is_dropped_by_every_member() {
+    let net = Net::new();
+    let home = home(&net, 3_600).await;
+    let work = spawn(Setup::default()).await;
+    let laptop = spawn(Setup::default()).await;
+    join(&work, &invite(&home, spec("work", 86_400)).await)
+        .await
+        .unwrap();
+    join(&laptop, &invite(&home, spec("laptop", 86_400)).await)
+        .await
+        .unwrap();
+    introduce(&home, &laptop);
+    introduce(&laptop, &work);
+    introduce(&work, &laptop);
+    eventually("laptop to reach work", async || {
+        ping(&laptop, "work").await.ok()
+    })
+    .await;
+
+    let revoked = home
+        .request(&Request::Revoke {
+            node: "work".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        revoked,
+        Response::Revoked {
+            node: work.key.public()
+        }
+    );
+    let unknown = |e: &anyhow::Error| e.to_string().contains("neither a known peer");
+    assert!(ping(&home, "work").await.is_err_and(|e| unknown(&e)));
+    // Home pushes the new list to members right away.
+    eventually("laptop to forget work", async || {
+        ping(&laptop, "work")
+            .await
+            .err()
+            .filter(unknown)
+            .map(|_| ())
+    })
+    .await;
+    // And work can't get back in with its revoked certificate.
+    assert!(ping(&work, &home.id()).await.is_err());
+}

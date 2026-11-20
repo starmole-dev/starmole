@@ -1,4 +1,4 @@
-//! `x net sign`, `x invite`, `x join`, `x cert install` and `x cert show`.
+//! `x net sign`, `x invite`, `x join`, `x revoke`, `x cert install` and `x cert show`.
 
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -141,6 +141,19 @@ pub async fn invite(socket: &Path, args: InviteArgs) -> Result<()> {
             );
             eprint!("  x join ");
             println!("{token}");
+            Ok(())
+        }
+        other => bail!("unexpected response: {other:?}"),
+    }
+}
+
+/// Asks the daemon, which must hold the network key, to revoke a node.
+pub async fn revoke(socket: &Path, node: &str) -> Result<()> {
+    let request = Request::Revoke { node: node.into() };
+    match ipc::request(socket, &request).await? {
+        Response::Revoked { node } => {
+            println!("revoked {node}");
+            eprintln!("members drop it as the revocation list spreads, within minutes");
             Ok(())
         }
         other => bail!("unexpected response: {other:?}"),

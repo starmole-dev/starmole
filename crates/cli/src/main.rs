@@ -53,6 +53,9 @@ enum Command {
     },
     /// Create an invite for a new node (on the node holding the network key)
     Invite(certs::InviteArgs),
+    /// Revoke a node's certificates, by name or node id (on the node holding the network
+    /// key)
+    Revoke { node: String },
     /// Join a network with an invite from `x invite`
     Join {
         /// The invite, or - for stdin
@@ -198,6 +201,7 @@ async fn main() -> Result<()> {
         Command::Cert { command } => certs::run(&dir, command),
         Command::Invite(args) => certs::invite(&socket, args).await,
         Command::Join { token } => certs::join(&socket, &token).await,
+        Command::Revoke { node } => certs::revoke(&socket, &node).await,
         Command::Peer {
             command: PeerCommand::Add { name, node, caps },
         } => peer_add(&dir, &socket, &name, node, &caps).await,

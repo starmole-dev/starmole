@@ -36,6 +36,10 @@ pub enum Request {
     TunDown,
     /// Create an invite, as the network's issuer.
     Invite(InviteSpec),
+    /// Revoke a node by name or id, as the network's issuer.
+    Revoke {
+        node: String,
+    },
     /// Redeem an invite and start using its network.
     Join {
         token: String,
@@ -51,6 +55,7 @@ pub enum Response {
     Done,
     Invite(String),
     Joined { network: NetworkId, name: String },
+    Revoked { node: EndpointId },
     Error(String),
 }
 

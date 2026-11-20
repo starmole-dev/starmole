@@ -166,7 +166,7 @@ impl Daemon {
             own_chain(&dir, &endpoint.id(), config.network.id),
         );
 
-        let issuer = enroll::Service::default();
+        let issuer = enroll::Service::new(membership.clone());
         issuer.set(enrollment::load_issuer(&dir, &config));
 
         let static_addrs = endpoint::add_static_addrs(&endpoint, &config)
@@ -342,6 +342,9 @@ impl Inner {
             }
             Request::Invite(spec) => self.invite(spec),
             Request::Join { token } => self.join(&token).await,
+            Request::Revoke { node } => Ok(Response::Revoked {
+                node: self.issuer.revoke(&node)?,
+            }),
         }
     }
 

@@ -16,8 +16,12 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
-use crate::cert::{self, Cert, CertBody, Chain, Claims, Member, Revocations};
+use crate::cert::{
+    self, Cert, CertBody, Chain, Claims, MAX_SKEW, Member, RevocationBody, RevocationList,
+    Revocations, Revoked,
+};
 use crate::framing::{read_frame, write_frame};
+use crate::membership::Membership;
 use crate::network::NetworkId;
 use crate::{hex, keyfile};
 
@@ -177,6 +181,8 @@ struct State {
     invites: HashMap<[u8; 32], Pending>,
     /// By name.
     issued: BTreeMap<String, Issued>,
+    /// The newest list this issuer signed.
+    revocations: Option<RevocationList>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -192,6 +198,8 @@ struct Issued {
     node: EndpointId,
     member: Member,
     cert_ttl: u64,
+    /// Expiry of the last cert issued for it.
+    not_after: u64,
 }
 
 impl State {
@@ -200,14 +208,26 @@ impl State {
     }
 
     /// Records `member`'s name as `node`'s, its only name.
-    fn assign(&mut self, node: EndpointId, member: Member, cert_ttl: u64) {
+    fn assign(&mut self, node: EndpointId, member: Member, cert_ttl: u64, not_after: u64) {
         self.issued.retain(|_, issued| issued.node != node);
         let issued = Issued {
             node,
             member,
             cert_ttl,
+            not_after,
         };
         self.issued.insert(issued.member.name.clone(), issued);
+    }
+
+    /// The current list, for checking certs against.
+    fn revoked(&self, network: NetworkId) -> Revocations {
+        let mut revocations = Revocations::new(network);
+        if let Some(list) = &self.revocations {
+            revocations
+                .update(list.clone())
+                .expect("the issuer signed its own list");
+        }
+        revocations
     }
 
     fn peers(&self) -> Vec<Peer> {
@@ -296,8 +316,22 @@ impl Issuer {
         {
             bail!("{name} was taken meanwhile");
         }
+        if let Some(holder) = state.issued.get(name).filter(|holder| holder.node != node) {
+            let (old, until) = (holder.node, holder.not_after);
+            self.revise(&mut state, now, |entries| {
+                entries.push((Revoked::Key(old), until));
+            })?;
+        }
+        self.revise(&mut state, now, |entries| {
+            entries.retain(|(revoked, _)| *revoked != Revoked::Key(node));
+        })?;
         let chain = self.sign(node, &pending.member, pending.cert_ttl, now)?;
-        state.assign(node, pending.member, pending.cert_ttl);
+        state.assign(
+            node,
+            pending.member,
+            pending.cert_ttl,
+            chain.member.body.not_after,
+        );
         self.save(&state)?;
         Ok(chain)
     }
@@ -305,21 +339,68 @@ impl Issuer {
     /// Re-signs a node's certificate with the claims on record for its name. A valid
     /// certificate for a name with no record (signed by hand) creates the record.
     pub fn renew(&self, node: EndpointId, chain: &Chain, now: u64) -> Result<Chain> {
-        let member = chain
-            .verify(&self.network, &node, now, &Revocations::new(self.network))?
-            .clone();
         let mut state = self.lock();
+        let member = chain
+            .verify(&self.network, &node, now, &state.revoked(self.network))?
+            .clone();
         let (member, cert_ttl) = match state.issued.get(&member.name) {
             Some(issued) if issued.node == node => (issued.member.clone(), issued.cert_ttl),
             Some(_) => bail!("{} belongs to another node now", member.name),
-            None => {
-                let cert_ttl = lifetime(chain);
-                state.assign(node, member.clone(), cert_ttl);
-                self.save(&state)?;
-                (member, cert_ttl)
-            }
+            None => (member, lifetime(chain)),
         };
-        self.sign(node, &member, cert_ttl, now)
+        let renewed = self.sign(node, &member, cert_ttl, now)?;
+        state.assign(node, member, cert_ttl, renewed.member.body.not_after);
+        self.save(&state)?;
+        Ok(renewed)
+    }
+
+    /// Takes `name_or_node` off the record and revokes its key, so its certificates stop
+    /// working everywhere once the new list spreads. Returns the node.
+    pub fn revoke(&self, name_or_node: &str, now: u64) -> Result<EndpointId> {
+        let mut state = self.lock();
+        let name = state
+            .issued
+            .iter()
+            .find(|(name, issued)| *name == name_or_node || issued.node.to_string() == name_or_node)
+            .map(|(name, _)| name.clone())
+            .with_context(|| format!("{name_or_node:?} isn't a node this issuer certified"))?;
+        let issued = state.issued.remove(&name).expect("found above");
+        self.revise(&mut state, now, |entries| {
+            entries.push((Revoked::Key(issued.node), issued.not_after));
+        })?;
+        self.save(&state)?;
+        Ok(issued.node)
+    }
+
+    /// The newest revocation list this issuer signed.
+    pub fn revocations(&self) -> Option<RevocationList> {
+        self.lock().revocations.clone()
+    }
+
+    /// Signs a new revocation list with the entries `edit` leaves, if they changed.
+    /// Entries for certs that have expired anyway are dropped.
+    fn revise(
+        &self,
+        state: &mut State,
+        now: u64,
+        edit: impl FnOnce(&mut Vec<(Revoked, u64)>),
+    ) -> Result<()> {
+        let (serial, old) = state.revocations.as_ref().map_or((0, Vec::new()), |list| {
+            (list.body.serial, list.body.entries.clone())
+        });
+        let mut entries = old.clone();
+        edit(&mut entries);
+        entries.retain(|(_, until)| until.saturating_add(MAX_SKEW) >= now);
+        if entries == old {
+            return Ok(());
+        }
+        let body = RevocationBody {
+            network: self.network,
+            serial: serial + 1,
+            entries,
+        };
+        state.revocations = Some(RevocationList::sign(body, &self.key)?);
+        Ok(())
     }
 
     fn sign(&self, node: EndpointId, member: &Member, ttl: u64, now: u64) -> Result<Chain> {
@@ -360,17 +441,48 @@ impl Issuer {
     }
 }
 
-/// Serves `x/enroll/1` for this node's issuer, while it has one.
-#[derive(Debug, Clone, Default)]
-pub struct Service(Arc<RwLock<Option<Arc<Issuer>>>>);
+/// Serves `x/enroll/1` for this node's issuer, while it has one, and hands the issuer's
+/// revocation list to this node's membership so it spreads.
+#[derive(Debug, Clone)]
+pub struct Service {
+    issuer: Arc<RwLock<Option<Arc<Issuer>>>>,
+    membership: Membership,
+}
 
 impl Service {
+    pub fn new(membership: Membership) -> Self {
+        Self {
+            issuer: Arc::default(),
+            membership,
+        }
+    }
+
     pub fn set(&self, issuer: Option<Issuer>) {
-        *self.0.write().expect("issuer lock poisoned") = issuer.map(Arc::new);
+        let issuer = issuer.map(Arc::new);
+        *self.issuer.write().expect("issuer lock poisoned") = issuer.clone();
+        if let Some(issuer) = issuer {
+            self.publish(&issuer);
+        }
     }
 
     pub fn get(&self) -> Option<Arc<Issuer>> {
-        self.0.read().expect("issuer lock poisoned").clone()
+        self.issuer.read().expect("issuer lock poisoned").clone()
+    }
+
+    /// Revokes a node through the issuer, if this node is one. See [`Issuer::revoke`].
+    pub fn revoke(&self, name_or_node: &str) -> Result<EndpointId> {
+        let issuer = self.get().context("this node isn't an issuer")?;
+        let node = issuer.revoke(name_or_node, cert::now())?;
+        self.publish(&issuer);
+        Ok(node)
+    }
+
+    fn publish(&self, issuer: &Issuer) {
+        if let Some(list) = issuer.revocations()
+            && let Err(e) = self.membership.update_revocations(list)
+        {
+            tracing::warn!("revocation list not applied: {e:#}");
+        }
     }
 
     async fn serve(&self, conn: &Connection) -> Result<()> {
@@ -381,7 +493,11 @@ impl Service {
             .context("timed out waiting for request")??
             .context("peer closed without a request")?;
         let result = match self.get() {
-            Some(issuer) => issuer.answer(node, request),
+            Some(issuer) => {
+                let result = issuer.answer(node, request);
+                self.publish(&issuer);
+                result
+            }
             None => Err(anyhow!("this node isn't an issuer")),
         };
         let reply = match result {
@@ -577,7 +693,71 @@ mod tests {
         let invite = issuer.invite(replace, addr(), DAY).unwrap();
         issuer.redeem(node(), &invite.secret, DAY).unwrap();
         let replaced = issuer.renew(n, &first, 2 * DAY).unwrap_err();
-        assert!(replaced.to_string().contains("another node"), "{replaced}");
+        assert!(replaced.to_string().contains("revoked"), "{replaced}");
+        let list = issuer.revocations().unwrap();
+        assert_eq!(list.body.entries, [(Revoked::Key(n), 30 * DAY)]);
+    }
+
+    #[test]
+    fn revoke_takes_the_name_back_and_signs_a_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let n = node();
+        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
+        let first = issuer.redeem(n, &invite.secret, 0).unwrap();
+        assert!(issuer.revocations().is_none());
+
+        assert_eq!(issuer.revoke("a", DAY).unwrap(), n);
+        let list = issuer.revocations().unwrap();
+        assert_eq!(list.body.serial, 1);
+        let mut revocations = Revocations::new(issuer.network());
+        revocations.update(list).unwrap();
+        assert!(
+            first
+                .verify(&issuer.network(), &n, DAY, &revocations)
+                .is_err()
+        );
+        assert!(issuer.renew(n, &first, DAY).is_err());
+        assert!(issuer.peers().is_empty());
+        assert!(issuer.revoke("a", DAY).is_err());
+        // The name is free again.
+        issuer.invite(spec("a"), addr(), DAY).unwrap();
+    }
+
+    #[test]
+    fn revoke_by_node_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let n = node();
+        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
+        issuer.redeem(n, &invite.secret, 0).unwrap();
+        assert_eq!(issuer.revoke(&n.to_string(), 0).unwrap(), n);
+    }
+
+    #[test]
+    fn rejoining_lifts_a_revocation_and_old_entries_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let (n, m) = (node(), node());
+        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
+        issuer.redeem(n, &invite.secret, 0).unwrap();
+        issuer.revoke("a", 0).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
+        issuer.redeem(n, &invite.secret, 0).unwrap();
+        let list = issuer.revocations().unwrap();
+        assert_eq!(list.body.serial, 2);
+        assert!(list.body.entries.is_empty());
+
+        // Once its certs have expired, a revoked key drops off the next list.
+        let invite = issuer.invite(spec("b"), addr(), 0).unwrap();
+        issuer.redeem(m, &invite.secret, 0).unwrap();
+        issuer.revoke("b", 0).unwrap();
+        let invite = issuer.invite(spec("c"), addr(), 31 * DAY).unwrap();
+        let c = node();
+        issuer.redeem(c, &invite.secret, 31 * DAY).unwrap();
+        issuer.revoke("c", 31 * DAY).unwrap();
+        let entries = issuer.revocations().unwrap().body.entries;
+        assert_eq!(entries, [(Revoked::Key(c), 61 * DAY)]);
     }
 
     #[test]
@@ -631,10 +811,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
         let network = issuer.network();
-        let service = Service::default();
+        let server = bind().await;
+        let membership = Membership::new(server.clone(), Arc::default(), None);
+        membership.configure(Some(network), None);
+        let service = Service::new(membership);
         service.set(Some(issuer));
 
-        let server = bind().await;
         let router = Router::builder(server.clone())
             .accept(ALPN, service.clone())
             .spawn();
