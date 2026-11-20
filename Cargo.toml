@@ -32,6 +32,7 @@ tempfile = "3.27.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_bytes = "0.11.19"
 tokio = { version = "1.54.1", features = ["full"] }
+libc = "0.2.191"
 toml = "1.2.1"
 toml_edit = "0.25.19"
 tracing = "0.1.44"

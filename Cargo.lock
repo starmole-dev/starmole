@@ -3338,6 +3338,7 @@ dependencies = [
  "clap",
  "ipnet",
  "iroh",
+ "libc",
  "portable-pty",
  "tailormesh-core",
  "tailormesh-daemon",

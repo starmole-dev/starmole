@@ -170,9 +170,13 @@ const CONFIG_TEMPLATE: &str = r#"# [network]
 #[tokio::main]
 async fn main() -> Result<()> {
     if invoked_as_ssh() {
+        die_on_closed_pipe();
         return ssh_mode().await;
     }
     let cli = Cli::parse();
+    if !matches!(cli.command, Command::Daemon) {
+        die_on_closed_pipe();
+    }
     let default_level = if matches!(cli.command, Command::Daemon) {
         "info"
     } else {
@@ -475,6 +479,17 @@ async fn exec(
         tokio::io::stderr(),
     )
     .await
+}
+
+/// Lets SIGPIPE end the process, as it does other command-line tools, so `x status | head`
+/// stops quietly instead of panicking on a failed print. The daemon keeps it ignored: a
+/// client hanging up must not kill it.
+fn die_on_closed_pipe() {
+    // SAFETY: only sets the process-wide disposition back to the default; nothing in the
+    // CLI relies on SIGPIPE being ignored.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
 }
 
 /// Whether this process was started as `x-ssh`, usually through a link to `x`.
