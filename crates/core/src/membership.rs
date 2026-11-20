@@ -308,6 +308,8 @@ impl Membership {
         if revoked {
             self.revalidate();
             self.save();
+            // Pass it on now, so a revocation spreads in seconds rather than sync rounds.
+            self.sync_soon();
         } else {
             self.save_if_changed();
         }
@@ -630,6 +632,37 @@ mod tests {
                 .update_revocations(net.revoke(0, &work.key))
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_revocation_list_is_passed_on_right_away() {
+        let (net, dir) = (Net::new(), tempfile::tempdir().unwrap());
+        let home = Node::start(&net, &dir, "home").await;
+        let work = Node::start(&net, &dir, "work").await;
+        let laptop = Node::start(&net, &dir, "laptop").await;
+        work.reach(&home);
+        work.reach(&laptop);
+        laptop.reach(&home);
+        laptop.membership.sync_with(home.id()).await.unwrap();
+        work.membership.sync_with(home.id()).await.unwrap();
+        assert!(work.knows(&laptop));
+
+        // Work passes home's new list to the laptop without waiting for a round.
+        let _sync = work.membership.spawn_sync();
+        // Let its first round finish; the next one is minutes away unless something wakes it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let gone = SecretKey::generate();
+        home.membership
+            .update_revocations(net.revoke(1, &gone))
+            .unwrap();
+        work.membership.sync_with(home.id()).await.unwrap();
+        for _ in 0..50 {
+            if laptop.membership.revocations().is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the laptop never got the list");
     }
 
     #[tokio::test]
