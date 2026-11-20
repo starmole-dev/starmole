@@ -1,4 +1,5 @@
 mod certs;
+mod ssh_compat;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -168,6 +169,9 @@ const CONFIG_TEMPLATE: &str = r#"# [network]
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if invoked_as_ssh() {
+        return ssh_mode().await;
+    }
     let cli = Cli::parse();
     let default_level = if matches!(cli.command, Command::Daemon) {
         "info"
@@ -225,7 +229,7 @@ async fn main() -> Result<()> {
             peer,
             command,
         } => {
-            let code = exec(&socket, peer, command, forward_agent).await?;
+            let code = exec(&socket, peer, command, forward_agent, tokio::io::stdin()).await?;
             std::process::exit(code);
         }
         Command::Forward { peer, spec } => forward(&socket, peer, spec).await,
@@ -456,6 +460,7 @@ async fn exec(
     peer: String,
     command: Vec<String>,
     forward_agent: bool,
+    stdin: impl tokio::io::AsyncRead + Unpin + Send + 'static,
 ) -> Result<i32> {
     use tailormesh_proto_shell::exec;
     let forwards = client_forwards(forward_agent)?;
@@ -465,11 +470,44 @@ async fn exec(
         send,
         &exec::ExecRequest::new(command, forwards.forwards()),
         &forwards,
-        tokio::io::stdin(),
+        stdin,
         tokio::io::stdout(),
         tokio::io::stderr(),
     )
     .await
+}
+
+/// Whether this process was started as `x-ssh`, usually through a link to `x`.
+fn invoked_as_ssh() -> bool {
+    std::env::args_os().next().is_some_and(|arg0| {
+        Path::new(&arg0)
+            .file_name()
+            .is_some_and(|name| name == "x-ssh")
+    })
+}
+
+/// Runs a command or shell from an ssh command line; see [`ssh_compat`].
+async fn ssh_mode() -> Result<()> {
+    let socket = match std::env::var_os("X_SOCKET") {
+        Some(socket) => PathBuf::from(socket),
+        None => ipc::default_socket_path()?,
+    };
+    let ssh_compat::Invocation::Run {
+        host,
+        command,
+        forward_agent,
+        null_stdin,
+    } = ssh_compat::parse(std::env::args().skip(1))?
+    else {
+        bail!("x-ssh has no ssh config to print");
+    };
+    let code = match (command.is_empty(), null_stdin) {
+        (true, _) => shell(&socket, host, command, forward_agent).await?,
+        (false, true) => exec(&socket, host, command, forward_agent, tokio::io::empty()).await?,
+        (false, false) => exec(&socket, host, command, forward_agent, tokio::io::stdin()).await?,
+    };
+    // As with `x exec`: tokio's stdin reader may still be blocked on a read.
+    std::process::exit(code);
 }
 
 async fn status(socket: &Path) -> Result<()> {

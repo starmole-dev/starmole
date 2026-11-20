@@ -196,6 +196,25 @@ launchd agent above runs as you, so the tun device stays off there. Everything e
 Running the daemon as root would give remote shells root too, so I don't recommend it until
 there's a separate privileged helper for the device.
 
+## Programs that run ssh
+
+Some programs start ssh themselves and talk to the remote side over its stdin and stdout:
+rsync, git, greed. Link `x` as `x-ssh` and point them at it:
+
+```bash
+ln -s ~/.local/bin/x ~/.local/bin/x-ssh
+
+rsync -av -e x-ssh ./notes/ workstation:notes/
+GIT_SSH=x-ssh git clone workstation:src/repo.git
+GREED_SSH=x-ssh greed ssh workstation
+```
+
+`x-ssh` reads ssh's command line, runs the command through `x exec`, or opens a shell when
+there is none. Options that only tune ssh's connection (`-p`, `-i`, `-o ConnectTimeout=...`,
+`-T`, `user@` in front of the host) are ignored; `-A` and `-o ForwardAgent=yes` forward your
+agent. Port forwarding options (`-L`, `-R`, `-D`) are refused: forwards come from
+`config.toml` or `x forward`, as below.
+
 ## Always-on forwards
 
 `x forward` lasts until you stop it. For forwards that should always be there, such as the

@@ -28,6 +28,8 @@ network's key signs, so adding a machine doesn't mean editing every other machin
 
 - `x shell` and `x exec`: an interactive shell or a single command on another machine, with
   ssh agent forwarding (`-A`). `x exec` works anywhere ssh's exec mode does: rsync, git, scp.
+- `x-ssh`: `x` linked under that name takes ssh's command line, for programs that run ssh
+  themselves: `GREED_SSH=x-ssh`, `rsync -e x-ssh`, `GIT_SSH=x-ssh`.
 - `x forward` and `x socks`: local port forwards and a SOCKS5 proxy through a peer, one-off
   or always on.
 - `x up`: a tun device with an IPv6 address per machine (and IPv4 if you want), so normal
