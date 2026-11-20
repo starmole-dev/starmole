@@ -26,7 +26,7 @@ use tailormesh_core::echo::{self, Echo};
 use tailormesh_core::enroll;
 use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::guard::Guarded;
-use tailormesh_core::membership::{self, Membership};
+use tailormesh_core::membership::{self, Membership, SyncHandler, SyncTask};
 use tailormesh_core::network::NetworkId;
 use tailormesh_core::policy::{AllowlistPolicy, Capability, CertCache, CertPolicy, Policy};
 use tailormesh_core::portmap::{self, PortMap};
@@ -129,6 +129,7 @@ pub struct Daemon {
     /// Works around iroh not mapping ports over PCP/NAT-PMP.
     _portmap: Option<PortMap>,
     _renewal: Renewal,
+    _sync: SyncTask,
 }
 
 struct Inner {
@@ -159,7 +160,7 @@ impl Daemon {
         let certs = Arc::new(CertCache::default());
         let policy = Arc::new(SharedPolicy::new(&config, certs.clone()));
         let shared: Arc<dyn Policy> = policy.clone();
-        let membership = Membership::new(endpoint.clone(), certs);
+        let membership = Membership::new(endpoint.clone(), certs, Some(dir.known_peers()));
         membership.configure(
             config.network.id,
             own_chain(&dir, &endpoint.id(), config.network.id),
@@ -189,6 +190,10 @@ impl Daemon {
             (
                 tailormesh_proto_tun::ALPN,
                 guarded(tun.server.clone(), &shared, &membership),
+            ),
+            (
+                membership::SYNC_ALPN,
+                guarded(SyncHandler(membership.clone()), &shared, &membership),
             ),
             // Unguarded: this is how unknown peers become members.
             (membership::ALPN, Box::new(membership.clone())),
@@ -225,11 +230,13 @@ impl Daemon {
         );
         let _portmap = portmap::start(inner.endpoint.clone());
         let _renewal = Renewal::spawn(inner.this.clone());
+        let _sync = inner.membership.spawn_sync();
         Self {
             inner,
             acceptor,
             _portmap,
             _renewal,
+            _sync,
         }
     }
 

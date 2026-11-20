@@ -1,4 +1,5 @@
-//! Secret keys stored on disk as a single line of lowercase hex, mode 0600.
+//! Secret keys stored on disk as a single line of lowercase hex, mode 0600, and other
+//! private files.
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -58,6 +59,22 @@ pub fn load_or_create(path: &Path) -> Result<(SecretKey, bool)> {
         }
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+/// Replaces the file at `path` with `bytes`, mode 0600, through a temporary file so a
+/// crash leaves either the old contents or the new.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
 }
 
 #[cfg(test)]

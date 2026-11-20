@@ -60,6 +60,11 @@ impl ConfigDir {
         self.0.join("network.key")
     }
 
+    /// Certificates and the revocation list learned from other members.
+    pub fn known_peers(&self) -> PathBuf {
+        self.0.join("peers")
+    }
+
     /// Invites and issued names, when this node issues certificates.
     pub fn issuer_state(&self) -> PathBuf {
         self.0.join("issuer")

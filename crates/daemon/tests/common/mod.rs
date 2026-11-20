@@ -85,6 +85,26 @@ pub struct Setup<'a> {
     pub network_key: Option<&'a SecretKey>,
 }
 
+/// Stops `node`'s daemon and starts a new one with the same key and directory.
+pub async fn restart(node: Node) -> Node {
+    let Node {
+        key, daemon, dir, ..
+    } = node;
+    daemon.shutdown().await.unwrap();
+    let socket = dir.path().join("restarted.sock");
+    let listener = bind_socket(&socket).await.unwrap();
+    let config_dir = ConfigDir::new(dir.path());
+    let config = config_dir.load_config().unwrap();
+    let daemon = Daemon::new(bind_with(key.clone()).await, config_dir, config);
+    tokio::spawn(daemon.serve(listener));
+    Node {
+        key,
+        daemon,
+        socket,
+        dir,
+    }
+}
+
 pub async fn spawn(setup: Setup<'_>) -> Node {
     let key = SecretKey::generate();
     let dir = tempfile::tempdir().unwrap();

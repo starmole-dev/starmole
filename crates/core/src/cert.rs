@@ -224,6 +224,14 @@ impl Chain {
         Self::from_bytes(&bytes)
     }
 
+    /// The member's name, or empty if the member cert has no member claims.
+    pub fn name(&self) -> &str {
+        match &self.member.body.claims {
+            Claims::Member(member) => &member.name,
+            Claims::Issuer(_) => "",
+        }
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         postcard::to_stdvec(self).expect("chains always serialize")
     }

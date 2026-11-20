@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tailormesh_core::cert::{self, Chain};
 use tailormesh_core::config::{Config, ConfigDir};
-use tailormesh_core::enroll::{self, Enrolled, Invite, InviteSpec, Issuer};
+use tailormesh_core::enroll::{self, Invite, InviteSpec, Issuer};
 use tailormesh_core::keyfile;
 use tailormesh_core::network::NetworkId;
 use tokio::task::JoinHandle;
@@ -86,24 +86,23 @@ impl Inner {
         if let Some(lookup) = &self.static_addrs {
             lookup.add_endpoint_info(invite.issuer.clone());
         }
-        let enrolled = enroll::join(&self.endpoint, &invite).await?;
+        let chain = enroll::join(&self.endpoint, &invite).await?;
         let issuer = invite.issuer.id;
         self.dir.join_network(invite.network, issuer)?;
-        self.install(&enrolled)?;
+        self.install(&chain)?;
         tracing::info!(network = %invite.network, "joined network");
 
-        // Learn the others' certificates, so their names resolve.
-        if let Some(inner) = self.this.upgrade() {
-            let peers: Vec<_> = enrolled.peers.iter().map(|p| p.node).collect();
-            tokio::spawn(async move {
-                for peer in std::iter::once(issuer).chain(peers) {
-                    inner.membership.learn_peer(peer).await;
-                }
-            });
-        }
+        // The issuer knows every member; syncing with it makes their names resolve.
+        let membership = self.membership.clone();
+        tokio::spawn(async move {
+            membership.learn_peer(issuer).await;
+            if let Err(e) = membership.sync_with(issuer).await {
+                tracing::debug!("first sync with the issuer failed: {e:#}");
+            }
+        });
         Ok(Response::Joined {
             network: invite.network,
-            name: enrolled.name().to_string(),
+            name: chain.name().to_string(),
         })
     }
 
@@ -131,7 +130,7 @@ impl Inner {
 
     async fn renew(&self, network: NetworkId, chain: Chain) -> Result<()> {
         let me = self.endpoint.id();
-        let enrolled = match self.issuer.get().filter(|i| i.network() == network) {
+        let chain = match self.issuer.get().filter(|i| i.network() == network) {
             Some(issuer) => issuer.renew(me, &chain, cert::now())?,
             None => {
                 let issuer = self
@@ -144,11 +143,11 @@ impl Inner {
                 enroll::renew(&self.endpoint, issuer, network, chain).await?
             }
         };
-        self.install(&enrolled)
+        self.install(&chain)
     }
 
-    fn install(&self, enrolled: &Enrolled) -> Result<()> {
-        self.dir.save_cert(&enrolled.chain)?;
+    fn install(&self, chain: &Chain) -> Result<()> {
+        self.dir.save_cert(chain)?;
         self.reload()
     }
 }

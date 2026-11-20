@@ -1,13 +1,17 @@
-//! `x/cert/1`: peers swap certificate chains so each can admit the other by its claims.
+//! Membership by certificate: peers swap chains on first contact (`x/cert/1`), and
+//! members keep each other up to date on every chain and the revocation list
+//! (`x/certsync/1`). What a node knows is saved, so names and access survive restarts.
 //!
-//! The asker sends its network id and chain. The responder verifies the chain against
-//! the connection's peer, remembers it, and answers with its own chain. A node without
-//! a valid chain learns nothing about the responder.
+//! In `x/cert/1` the asker sends its network id and chain. The responder verifies the
+//! chain against the connection's peer, remembers it, and answers with its own chain. A
+//! node without a valid chain learns nothing about the responder.
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -15,19 +19,30 @@ use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
-use crate::cert::{self, Chain, Revocations};
+use crate::cert::{self, Chain, RevocationList, Revocations};
 use crate::framing::{read_frame, write_frame};
 use crate::guard::Admission;
+use crate::keyfile;
 use crate::network::NetworkId;
 use crate::policy::CertCache;
 
 pub const ALPN: &[u8] = b"x/cert/1";
+/// Members swapping every chain they hold and their revocation list.
+pub const SYNC_ALPN: &[u8] = b"x/certsync/1";
 
 /// Limit for a whole exchange, dial included.
 const TIMEOUT: Duration = Duration::from_secs(3);
 /// How long to leave a peer alone after an exchange with it failed.
 const BACKOFF: Duration = Duration::from_secs(60);
+/// Time between sync rounds.
+const SYNC_INTERVAL: Duration = Duration::from_secs(300);
+/// Members synced with per round.
+const SYNC_FANOUT: usize = 3;
+/// Chains taken from one sync message; more are ignored.
+const MAX_CHAINS: usize = 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Hello {
@@ -41,7 +56,16 @@ enum Reply {
     Refused(String),
 }
 
-/// This node's side of membership: its own chain, and the chains it has learned.
+/// What a node knows about its network: sent in a sync, and saved to disk.
+#[derive(Debug, Serialize, Deserialize)]
+struct Known {
+    network: NetworkId,
+    chains: Vec<Chain>,
+    revocations: Option<RevocationList>,
+}
+
+/// This node's side of membership: its own chain, the chains it has learned and the
+/// newest revocation list.
 #[derive(Debug, Clone)]
 pub struct Membership(Arc<Inner>);
 
@@ -49,61 +73,110 @@ pub struct Membership(Arc<Inner>);
 struct Inner {
     endpoint: Endpoint,
     certs: Arc<CertCache>,
+    /// Where what this node knows is saved, if anywhere.
+    path: Option<PathBuf>,
     state: RwLock<Option<State>>,
     failed: Mutex<HashMap<EndpointId, Instant>>,
+    /// Cert cache version last saved.
+    saved: AtomicU64,
+    /// Where the next sync round starts in the sorted member list.
+    next: AtomicUsize,
+    sync_now: Arc<Notify>,
 }
 
-/// Set once the node has a network and a chain of its own.
+/// Set while the node is configured for a network.
 #[derive(Debug)]
 struct State {
     network: NetworkId,
-    own: Chain,
+    /// Without it, the node neither asks nor answers.
+    own: Option<Chain>,
     revocations: Revocations,
 }
 
+impl State {
+    fn known(&self, chains: Vec<Chain>) -> Known {
+        Known {
+            network: self.network,
+            chains,
+            revocations: self.revocations.list().cloned(),
+        }
+    }
+}
+
 impl Membership {
-    pub fn new(endpoint: Endpoint, certs: Arc<CertCache>) -> Self {
+    /// Membership for `endpoint`, saving what it learns to `path` if given.
+    pub fn new(endpoint: Endpoint, certs: Arc<CertCache>, path: Option<PathBuf>) -> Self {
         Self(Arc::new(Inner {
             endpoint,
             certs,
+            path,
             state: RwLock::default(),
             failed: Mutex::default(),
+            saved: AtomicU64::new(0),
+            next: AtomicUsize::new(0),
+            sync_now: Arc::default(),
         }))
     }
 
-    /// Sets this node's network and chain, on start and reload. Without both, it neither
-    /// asks nor answers. Learned chains that no longer verify are dropped.
+    /// Sets this node's network and chain, on start and reload. Chains and revocations
+    /// for a newly configured network are loaded from disk; learned chains that no
+    /// longer verify are dropped.
     pub fn configure(&self, network: Option<NetworkId>, own: Option<Chain>) {
-        let mut state = self.0.state.write().expect("membership lock poisoned");
-        let old = state.take();
-        *state = match network {
-            Some(network) => {
-                let revocations = old
-                    .filter(|old| old.network == network)
-                    .map_or_else(|| Revocations::new(network), |old| old.revocations);
-                self.0.certs.revalidate(&network, cert::now(), &revocations);
-                own.map(|own| State {
-                    network,
-                    own,
-                    revocations,
-                })
-            }
-            None => {
-                self.0.certs.clear();
-                None
-            }
+        let Some(network) = network else {
+            *self.0.state.write().expect("membership lock poisoned") = None;
+            self.0.certs.clear();
+            self.clear_failures();
+            return;
         };
-        self.0
-            .failed
-            .lock()
-            .expect("membership lock poisoned")
-            .clear();
+        let fresh = {
+            let mut state = self.0.state.write().expect("membership lock poisoned");
+            let kept = state.take().filter(|old| old.network == network);
+            let fresh = kept.is_none();
+            let revocations = kept.map_or_else(|| Revocations::new(network), |old| old.revocations);
+            *state = Some(State {
+                network,
+                own,
+                revocations,
+            });
+            fresh
+        };
+        if fresh {
+            self.0.certs.clear();
+            if let Some(known) = self.load() {
+                self.merge(known);
+            }
+        }
+        self.revalidate();
+        self.clear_failures();
     }
 
     /// This node's network and chain, if it has both.
     pub fn own(&self) -> Option<(NetworkId, Chain)> {
         let state = self.0.state.read().expect("membership lock poisoned");
-        state.as_ref().map(|s| (s.network, s.own.clone()))
+        let state = state.as_ref()?;
+        Some((state.network, state.own.clone()?))
+    }
+
+    /// The newest revocation list this node has.
+    pub fn revocations(&self) -> Option<RevocationList> {
+        let state = self.0.state.read().expect("membership lock poisoned");
+        state.as_ref()?.revocations.list().cloned()
+    }
+
+    /// Takes `list` if it is newer than the one held, drops what it revokes and tells
+    /// other members soon. Returns whether it was taken.
+    pub fn update_revocations(&self, list: RevocationList) -> Result<bool> {
+        let taken = {
+            let mut state = self.0.state.write().expect("membership lock poisoned");
+            let state = state.as_mut().context("no network configured")?;
+            state.revocations.update(list)?
+        };
+        if taken {
+            self.revalidate();
+            self.save();
+            self.sync_soon();
+        }
+        Ok(taken)
     }
 
     /// Swaps chains with `peer` unless that failed recently. Failures are logged; the
@@ -130,15 +203,173 @@ impl Membership {
                     .insert(peer, Instant::now());
             }
         }
+        self.save_if_changed();
+    }
+
+    /// Starts a sync round now instead of at the next interval.
+    pub fn sync_soon(&self) {
+        self.0.sync_now.notify_one();
+    }
+
+    /// Syncs with a few members every few minutes, and when asked to, until dropped.
+    pub fn spawn_sync(&self) -> SyncTask {
+        SyncTask(tokio::spawn(sync_loop(Arc::downgrade(&self.0))))
+    }
+
+    /// Swaps everything known with `peer`.
+    pub async fn sync_with(&self, peer: EndpointId) -> Result<()> {
+        let ours = self.known().context("this node has no certificate")?;
+        let swap = async {
+            let conn = self.0.endpoint.connect(peer, SYNC_ALPN).await?;
+            let (mut send, mut recv) = conn.open_bi().await?;
+            write_frame(&mut send, &ours).await?;
+            send.finish()?;
+            let theirs: Known = read_frame(&mut recv)
+                .await?
+                .context("peer closed without replying")?;
+            conn.close(0u32.into(), b"done");
+            anyhow::Ok(theirs)
+        };
+        let theirs = tokio::time::timeout(TIMEOUT, swap)
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out"))??;
+        if theirs.network != ours.network {
+            bail!("peer is in another network");
+        }
+        self.merge(theirs);
+        Ok(())
+    }
+
+    async fn sync_round(&self) {
+        if self.own().is_none() {
+            return;
+        }
+        let me = self.0.endpoint.id();
+        let mut members: Vec<EndpointId> = self
+            .0
+            .certs
+            .members(cert::now())
+            .into_iter()
+            .map(|(peer, _)| peer)
+            .filter(|peer| *peer != me)
+            .collect();
+        if members.is_empty() {
+            return;
+        }
+        members.sort();
+        let start = self.0.next.fetch_add(SYNC_FANOUT, Ordering::Relaxed);
+        for i in 0..SYNC_FANOUT.min(members.len()) {
+            let peer = members[(start + i) % members.len()];
+            if let Err(e) = self.sync_with(peer).await {
+                tracing::debug!(peer = %peer.fmt_short(), "sync failed: {e:#}");
+            }
+        }
+    }
+
+    /// Everything this node knows, own chain included, if it may share it.
+    fn known(&self) -> Option<Known> {
+        let state = self.0.state.read().expect("membership lock poisoned");
+        let state = state.as_ref()?;
+        let mut chains = self.0.certs.chains();
+        chains.push(state.own.clone()?);
+        Some(state.known(chains))
+    }
+
+    /// Takes the revocation list and chains from `known`, keeping whichever chain per
+    /// node was issued last. Chains that don't verify are skipped.
+    fn merge(&self, known: Known) {
+        let me = self.0.endpoint.id();
+        let revoked = {
+            let mut state = self.0.state.write().expect("membership lock poisoned");
+            let Some(state) = state.as_mut().filter(|s| s.network == known.network) else {
+                return;
+            };
+            let revoked = known.revocations.is_some_and(|list| {
+                state.revocations.update(list).unwrap_or_else(|e| {
+                    tracing::warn!("ignoring a revocation list from a peer: {e}");
+                    false
+                })
+            });
+            let now = cert::now();
+            for chain in known.chains.into_iter().take(MAX_CHAINS) {
+                let subject = chain.member.body.subject;
+                if subject != me {
+                    let _ = self.0.certs.insert(
+                        chain,
+                        &state.network,
+                        &subject,
+                        now,
+                        &state.revocations,
+                    );
+                }
+            }
+            revoked
+        };
+        if revoked {
+            self.revalidate();
+            self.save();
+        } else {
+            self.save_if_changed();
+        }
+    }
+
+    fn revalidate(&self) {
+        let state = self.0.state.read().expect("membership lock poisoned");
+        if let Some(state) = state.as_ref() {
+            self.0
+                .certs
+                .revalidate(&state.network, cert::now(), &state.revocations);
+        }
+    }
+
+    fn load(&self) -> Option<Known> {
+        let path = self.0.path.as_ref()?;
+        let bytes = std::fs::read(path).ok()?;
+        postcard::from_bytes(&bytes)
+            .inspect_err(|e| tracing::warn!("ignoring {}: {e}", path.display()))
+            .ok()
+    }
+
+    fn certs_version(&self) -> u64 {
+        *self.0.certs.changes().borrow()
+    }
+
+    fn save_if_changed(&self) {
+        if self.certs_version() != self.0.saved.load(Ordering::Relaxed) {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.0.path else { return };
+        let version = self.certs_version();
+        let known = {
+            let state = self.0.state.read().expect("membership lock poisoned");
+            let Some(state) = state.as_ref() else { return };
+            state.known(self.0.certs.chains())
+        };
+        let bytes = postcard::to_stdvec(&known).expect("known chains always serialize");
+        match keyfile::write_private(path, &bytes) {
+            Ok(()) => self.0.saved.store(version, Ordering::Relaxed),
+            Err(e) => tracing::warn!("saving learned certificates: {e:#}"),
+        }
+    }
+
+    fn clear_failures(&self) {
+        self.0
+            .failed
+            .lock()
+            .expect("membership lock poisoned")
+            .clear();
     }
 
     async fn exchange(&self, peer: EndpointId) -> Result<()> {
         let hello = {
             let state = self.0.state.read().expect("membership lock poisoned");
-            let state = state.as_ref().context("this node has no certificate")?;
+            let state = state.as_ref().context("no network configured")?;
             Hello {
                 network: state.network,
-                chain: state.own.clone(),
+                chain: state.own.clone().context("this node has no certificate")?,
             }
         };
         let network = hello.network;
@@ -157,7 +388,7 @@ impl Membership {
         let state = self.0.state.read().expect("membership lock poisoned");
         let revocations = &state
             .as_ref()
-            .context("certificate removed meanwhile")?
+            .context("network removed meanwhile")?
             .revocations;
         self.0
             .certs
@@ -179,12 +410,13 @@ impl Membership {
         write_frame(&mut send, &reply).await?;
         send.finish()?;
         send.stopped().await?;
+        self.save_if_changed();
         Ok(())
     }
 
     fn answer(&self, peer: EndpointId, hello: Hello) -> Reply {
         let state = self.0.state.read().expect("membership lock poisoned");
-        let Some(state) = state.as_ref() else {
+        let Some((state, own)) = state.as_ref().and_then(|s| Some((s, s.own.as_ref()?))) else {
             return Reply::Refused("no certificate here".into());
         };
         if hello.network != state.network {
@@ -197,9 +429,52 @@ impl Membership {
             cert::now(),
             &state.revocations,
         ) {
-            Ok(_) => Reply::Chain(Box::new(state.own.clone())),
+            Ok(_) => Reply::Chain(Box::new(own.clone())),
             Err(e) => Reply::Refused(e.to_string()),
         }
+    }
+
+    async fn serve_sync(&self, conn: &Connection) -> Result<()> {
+        let (mut send, mut recv) = conn.accept_bi().await?;
+        let theirs: Known = tokio::time::timeout(TIMEOUT, read_frame(&mut recv))
+            .await
+            .context("timed out waiting for sync")??
+            .context("peer closed without syncing")?;
+        let ours = self.known().context("this node has no certificate")?;
+        if theirs.network != ours.network {
+            bail!("peer is in another network");
+        }
+        write_frame(&mut send, &ours).await?;
+        send.finish()?;
+        self.merge(theirs);
+        send.stopped().await?;
+        Ok(())
+    }
+}
+
+async fn sync_loop(inner: Weak<Inner>) {
+    loop {
+        let Some(strong) = inner.upgrade() else {
+            return;
+        };
+        let membership = Membership(strong);
+        membership.sync_round().await;
+        let wake = membership.0.sync_now.clone();
+        drop(membership);
+        tokio::select! {
+            () = tokio::time::sleep(SYNC_INTERVAL) => {}
+            () = wake.notified() => {}
+        }
+    }
+}
+
+/// The background sync task; stops when dropped.
+#[derive(Debug)]
+pub struct SyncTask(JoinHandle<()>);
+
+impl Drop for SyncTask {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -215,5 +490,181 @@ impl ProtocolHandler for Membership {
             tracing::debug!(peer = %conn.remote_id().fmt_short(), "certificate exchange: {e:#}");
         }
         Ok(())
+    }
+}
+
+/// Serves `x/certsync/1`. Guard it: only members should sync.
+#[derive(Debug, Clone)]
+pub struct SyncHandler(pub Membership);
+
+impl ProtocolHandler for SyncHandler {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        if let Err(e) = self.0.serve_sync(&conn).await {
+            tracing::debug!(peer = %conn.remote_id().fmt_short(), "certificate sync: {e:#}");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::SecretKey;
+    use iroh::address_lookup::MemoryLookup;
+    use iroh::protocol::Router;
+
+    use super::*;
+    use crate::cert::{Cert, CertBody, Claims, Member, RevocationBody, Revoked};
+    use crate::testing::{bind_with, loopback_addr};
+
+    struct Net {
+        key: SecretKey,
+        id: NetworkId,
+    }
+
+    impl Net {
+        fn new() -> Self {
+            let key = SecretKey::generate();
+            Self {
+                id: NetworkId::new(key.public()),
+                key,
+            }
+        }
+
+        fn chain(&self, node: &SecretKey, name: &str) -> Chain {
+            let member = Member {
+                name: name.into(),
+                ..Member::default()
+            };
+            let body = CertBody::new(
+                self.id,
+                self.key.public(),
+                node.public(),
+                cert::now() - 60,
+                3_600,
+                Claims::Member(member),
+            );
+            Chain {
+                member: Cert::sign(body, &self.key).unwrap(),
+                issuer: None,
+            }
+        }
+
+        fn revoke(&self, serial: u64, node: &SecretKey) -> RevocationList {
+            let body = RevocationBody {
+                network: self.id,
+                serial,
+                entries: vec![(Revoked::Key(node.public()), cert::now() + 3_600)],
+            };
+            RevocationList::sign(body, &self.key).unwrap()
+        }
+    }
+
+    /// A configured member serving sync, with its state saved under `dir`.
+    struct Node {
+        key: SecretKey,
+        membership: Membership,
+        router: Router,
+    }
+
+    impl Node {
+        async fn start(net: &Net, dir: &tempfile::TempDir, name: &str) -> Self {
+            let key = SecretKey::generate();
+            let endpoint = bind_with(key.clone()).await;
+            let membership = Membership::new(
+                endpoint.clone(),
+                Arc::default(),
+                Some(dir.path().join(name)),
+            );
+            membership.configure(Some(net.id), Some(net.chain(&key, name)));
+            let router = Router::builder(endpoint)
+                .accept(SYNC_ALPN, SyncHandler(membership.clone()))
+                .spawn();
+            Self {
+                key,
+                membership,
+                router,
+            }
+        }
+
+        fn id(&self) -> EndpointId {
+            self.key.public()
+        }
+
+        fn knows(&self, other: &Node) -> bool {
+            self.membership.0.certs.chain(&other.id()).is_some()
+        }
+
+        fn reach(&self, other: &Node) {
+            let lookup = MemoryLookup::new();
+            lookup.add_endpoint_info(loopback_addr(other.router.endpoint()));
+            self.router.endpoint().address_lookup().unwrap().add(lookup);
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_spreads_chains_and_revocations() {
+        let (net, dir) = (Net::new(), tempfile::tempdir().unwrap());
+        let home = Node::start(&net, &dir, "home").await;
+        let work = Node::start(&net, &dir, "work").await;
+        let laptop = Node::start(&net, &dir, "laptop").await;
+        work.reach(&home);
+        laptop.reach(&home);
+
+        // Home learns both from their syncs; work then learns the laptop through home.
+        work.membership.sync_with(home.id()).await.unwrap();
+        laptop.membership.sync_with(home.id()).await.unwrap();
+        assert!(home.knows(&work) && home.knows(&laptop));
+        work.membership.sync_with(home.id()).await.unwrap();
+        assert!(work.knows(&laptop));
+
+        let list = net.revoke(1, &laptop.key);
+        assert!(home.membership.update_revocations(list.clone()).unwrap());
+        assert!(!home.knows(&laptop));
+        work.membership.sync_with(home.id()).await.unwrap();
+        assert!(!work.knows(&laptop));
+        assert_eq!(work.membership.revocations(), Some(list));
+        // An older list doesn't replace it.
+        assert!(
+            !home
+                .membership
+                .update_revocations(net.revoke(0, &work.key))
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_ignores_another_network() {
+        let (net, other, dir) = (Net::new(), Net::new(), tempfile::tempdir().unwrap());
+        let home = Node::start(&net, &dir, "home").await;
+        let stranger = Node::start(&other, &dir, "stranger").await;
+        stranger.reach(&home);
+        assert!(stranger.membership.sync_with(home.id()).await.is_err());
+        assert!(!home.knows(&stranger));
+    }
+
+    #[tokio::test]
+    async fn learned_chains_and_revocations_survive_a_restart() {
+        let (net, dir) = (Net::new(), tempfile::tempdir().unwrap());
+        let home = Node::start(&net, &dir, "home").await;
+        let work = Node::start(&net, &dir, "work").await;
+        let gone = SecretKey::generate();
+        let known = Known {
+            network: net.id,
+            chains: vec![net.chain(&work.key, "work"), net.chain(&gone, "gone")],
+            revocations: Some(net.revoke(1, &gone)),
+        };
+        home.membership.merge(known);
+        assert!(home.knows(&work));
+
+        let endpoint = bind_with(home.key.clone()).await;
+        let again = Membership::new(endpoint, Arc::default(), Some(dir.path().join("home")));
+        again.configure(Some(net.id), None);
+        assert!(again.0.certs.chain(&work.id()).is_some());
+        assert!(again.0.certs.chain(&gone.public()).is_none());
+        assert_eq!(again.revocations().unwrap().body.serial, 1);
+
+        // Configured for another network, nothing carries over.
+        again.configure(Some(Net::new().id), None);
+        assert!(again.0.certs.chains().is_empty());
     }
 }

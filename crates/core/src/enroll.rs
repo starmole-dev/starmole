@@ -6,9 +6,6 @@
 //! private key never leaves it: the issuer certifies the key the node connected with.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
@@ -21,8 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::cert::{self, Cert, CertBody, Chain, Claims, Member, Revocations};
 use crate::framing::{read_frame, write_frame};
-use crate::hex;
 use crate::network::NetworkId;
+use crate::{hex, keyfile};
 
 pub const ALPN: &[u8] = b"x/enroll/1";
 
@@ -69,24 +66,6 @@ pub struct InviteSpec {
     pub replace: bool,
 }
 
-/// What a node gets back from the issuer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Enrolled {
-    pub chain: Chain,
-    /// Other nodes the issuer has certified.
-    pub peers: Vec<Peer>,
-}
-
-impl Enrolled {
-    /// The member name in the certificate.
-    pub fn name(&self) -> &str {
-        match &self.chain.member.body.claims {
-            Claims::Member(member) => &member.name,
-            Claims::Issuer(_) => "",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
     pub name: String,
@@ -107,7 +86,7 @@ enum Request {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Reply {
-    Enrolled(Box<Enrolled>),
+    Enrolled(Box<Chain>),
     Refused(String),
 }
 
@@ -122,7 +101,7 @@ fn lifetime(chain: &Chain) -> u64 {
 }
 
 /// Redeems `invite` with the issuer, as this endpoint.
-pub async fn join(endpoint: &Endpoint, invite: &Invite) -> Result<Enrolled> {
+pub async fn join(endpoint: &Endpoint, invite: &Invite) -> Result<Chain> {
     if invite.expires < cert::now() {
         bail!("the invite has expired");
     }
@@ -139,7 +118,7 @@ pub async fn renew(
     issuer: EndpointId,
     network: NetworkId,
     chain: Chain,
-) -> Result<Enrolled> {
+) -> Result<Chain> {
     let request = Request::Renew {
         network,
         chain: Box::new(chain),
@@ -152,7 +131,7 @@ async fn call(
     issuer: EndpointAddr,
     network: NetworkId,
     request: &Request,
-) -> Result<Enrolled> {
+) -> Result<Chain> {
     let exchange = async {
         let conn = endpoint.connect(issuer, ALPN).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
@@ -167,12 +146,11 @@ async fn call(
     let reply = tokio::time::timeout(TIMEOUT, exchange)
         .await
         .map_err(|_| anyhow!("timed out talking to the issuer"))??;
-    let enrolled = match reply {
-        Reply::Enrolled(enrolled) => *enrolled,
+    let chain = match reply {
+        Reply::Enrolled(chain) => *chain,
         Reply::Refused(why) => bail!("the issuer refused: {why}"),
     };
-    enrolled
-        .chain
+    chain
         .verify(
             &network,
             &endpoint.id(),
@@ -180,7 +158,7 @@ async fn call(
             &Revocations::new(network),
         )
         .context("the issuer sent a certificate that doesn't verify")?;
-    Ok(enrolled)
+    Ok(chain)
 }
 
 /// Signs certificates with the network key, for invites and renewals. Its state (open
@@ -232,11 +210,9 @@ impl State {
         self.issued.insert(issued.member.name.clone(), issued);
     }
 
-    /// Everyone on record, except `node` if given.
-    fn peers(&self, except: Option<EndpointId>) -> Vec<Peer> {
+    fn peers(&self) -> Vec<Peer> {
         self.issued
             .iter()
-            .filter(|(_, issued)| Some(issued.node) != except)
             .map(|(name, issued)| Peer {
                 name: name.clone(),
                 node: issued.node,
@@ -303,10 +279,10 @@ impl Issuer {
 
     /// Names and nodes of everyone this issuer has certified.
     pub fn peers(&self) -> Vec<Peer> {
-        self.lock().peers(None)
+        self.lock().peers()
     }
 
-    fn redeem(&self, node: EndpointId, secret: &[u8; 32], now: u64) -> Result<Enrolled> {
+    fn redeem(&self, node: EndpointId, secret: &[u8; 32], now: u64) -> Result<Chain> {
         let mut state = self.lock();
         state.prune(now);
         let pending = state
@@ -322,14 +298,13 @@ impl Issuer {
         }
         let chain = self.sign(node, &pending.member, pending.cert_ttl, now)?;
         state.assign(node, pending.member, pending.cert_ttl);
-        let peers = state.peers(Some(node));
         self.save(&state)?;
-        Ok(Enrolled { chain, peers })
+        Ok(chain)
     }
 
     /// Re-signs a node's certificate with the claims on record for its name. A valid
     /// certificate for a name with no record (signed by hand) creates the record.
-    pub fn renew(&self, node: EndpointId, chain: &Chain, now: u64) -> Result<Enrolled> {
+    pub fn renew(&self, node: EndpointId, chain: &Chain, now: u64) -> Result<Chain> {
         let member = chain
             .verify(&self.network, &node, now, &Revocations::new(self.network))?
             .clone();
@@ -344,11 +319,7 @@ impl Issuer {
                 (member, cert_ttl)
             }
         };
-        let chain = self.sign(node, &member, cert_ttl, now)?;
-        Ok(Enrolled {
-            chain,
-            peers: state.peers(Some(node)),
-        })
+        self.sign(node, &member, cert_ttl, now)
     }
 
     fn sign(&self, node: EndpointId, member: &Member, ttl: u64, now: u64) -> Result<Chain> {
@@ -366,28 +337,16 @@ impl Issuer {
         })
     }
 
-    /// Writes the state through a temporary file, so a crash leaves the old one whole.
     fn save(&self, state: &State) -> Result<()> {
-        let tmp = self.path.with_extension("tmp");
         let bytes = postcard::to_stdvec(state).expect("issuer state always serializes");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, &self.path)
-            .with_context(|| format!("writing {}", self.path.display()))
+        keyfile::write_private(&self.path, &bytes)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().expect("issuer lock poisoned")
     }
 
-    fn answer(&self, node: EndpointId, request: Request) -> Result<Enrolled> {
+    fn answer(&self, node: EndpointId, request: Request) -> Result<Chain> {
         let now = cert::now();
         match request {
             Request::Join { network, .. } | Request::Renew { network, .. }
@@ -426,9 +385,9 @@ impl Service {
             None => Err(anyhow!("this node isn't an issuer")),
         };
         let reply = match result {
-            Ok(enrolled) => {
-                tracing::info!(node = %node.fmt_short(), name = enrolled.name(), "issued certificate");
-                Reply::Enrolled(Box::new(enrolled))
+            Ok(chain) => {
+                tracing::info!(node = %node.fmt_short(), name = chain.name(), "issued certificate");
+                Reply::Enrolled(Box::new(chain))
             }
             Err(e) => {
                 tracing::info!(node = %node.fmt_short(), "refused enrollment: {e:#}");
@@ -493,8 +452,8 @@ mod tests {
         }
     }
 
-    fn member(enrolled: &Enrolled) -> &Member {
-        match &enrolled.chain.member.body.claims {
+    fn member(chain: &Chain) -> &Member {
+        match &chain.member.body.claims {
             Claims::Member(member) => member,
             Claims::Issuer(_) => panic!("not a member cert"),
         }
@@ -521,13 +480,12 @@ mod tests {
         assert_eq!(invite.expires, 1_000 + 3_600);
 
         let n = node();
-        let enrolled = issuer.redeem(n, &invite.secret, 1_100).unwrap();
-        let body = &enrolled.chain.member.body;
+        let chain = issuer.redeem(n, &invite.secret, 1_100).unwrap();
+        let body = &chain.member.body;
         assert_eq!(body.subject, n);
         assert_eq!(body.not_after - body.not_before, 30 * DAY);
-        assert_eq!(member(&enrolled).tags, ["server"]);
-        enrolled
-            .chain
+        assert_eq!(member(&chain).tags, ["server"]);
+        chain
             .verify(
                 &issuer.network(),
                 &n,
@@ -570,9 +528,8 @@ mod tests {
         replace.replace = true;
         let invite = issuer.invite(replace, addr(), 0).unwrap();
         let second = node();
-        let enrolled = issuer.redeem(second, &invite.secret, 0).unwrap();
+        issuer.redeem(second, &invite.secret, 0).unwrap();
         assert_eq!(issuer.peers(), [peer("a", second)]);
-        assert!(enrolled.peers.is_empty());
     }
 
     #[test]
@@ -588,18 +545,6 @@ mod tests {
     }
 
     #[test]
-    fn redeem_lists_the_other_peers() {
-        let dir = tempfile::tempdir().unwrap();
-        let issuer = issuer(&dir);
-        let (a, b) = (node(), node());
-        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
-        issuer.redeem(a, &invite.secret, 0).unwrap();
-        let invite = issuer.invite(spec("b"), addr(), 0).unwrap();
-        let enrolled = issuer.redeem(b, &invite.secret, 0).unwrap();
-        assert_eq!(enrolled.peers, [peer("a", a)]);
-    }
-
-    #[test]
     fn renew_uses_the_claims_on_record() {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
@@ -607,8 +552,8 @@ mod tests {
         let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
         let first = issuer.redeem(n, &invite.secret, 0).unwrap();
 
-        let renewed = issuer.renew(n, &first.chain, 20 * DAY).unwrap();
-        let body = &renewed.chain.member.body;
+        let renewed = issuer.renew(n, &first, 20 * DAY).unwrap();
+        let body = &renewed.member.body;
         assert_eq!(body.not_before, 20 * DAY);
         assert_eq!(body.not_after, 50 * DAY);
         assert_eq!(member(&renewed), member(&first));
@@ -622,16 +567,16 @@ mod tests {
         let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
         let first = issuer.redeem(n, &invite.secret, 0).unwrap();
 
-        let expired = issuer.renew(n, &first.chain, 31 * DAY).unwrap_err();
+        let expired = issuer.renew(n, &first, 31 * DAY).unwrap_err();
         assert!(expired.to_string().contains("expired"), "{expired}");
         // Someone else presenting the chain.
-        assert!(issuer.renew(node(), &first.chain, DAY).is_err());
+        assert!(issuer.renew(node(), &first, DAY).is_err());
 
         let mut replace = spec("a");
         replace.replace = true;
         let invite = issuer.invite(replace, addr(), DAY).unwrap();
         issuer.redeem(node(), &invite.secret, DAY).unwrap();
-        let replaced = issuer.renew(n, &first.chain, 2 * DAY).unwrap_err();
+        let replaced = issuer.renew(n, &first, 2 * DAY).unwrap_err();
         assert!(replaced.to_string().contains("another node"), "{replaced}");
     }
 
@@ -654,7 +599,7 @@ mod tests {
             issuer: None,
         };
         let renewed = issuer.renew(n, &chain, 5 * DAY).unwrap();
-        assert_eq!(renewed.chain.member.body.not_after, 12 * DAY);
+        assert_eq!(renewed.member.body.not_after, 12 * DAY);
         assert_eq!(issuer.peers(), [peer("home", n)]);
     }
 
@@ -677,8 +622,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
         let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
-        let enrolled = issuer.redeem(node(), &invite.secret, 300).unwrap();
-        assert_eq!(renew_at(&enrolled.chain), 300 + 20 * DAY);
+        let chain = issuer.redeem(node(), &invite.secret, 300).unwrap();
+        assert_eq!(renew_at(&chain), 300 + 20 * DAY);
     }
 
     #[tokio::test]
@@ -700,17 +645,15 @@ mod tests {
             .unwrap();
 
         let client = bind().await;
-        let enrolled = join(&client, &invite).await.unwrap();
-        assert_eq!(enrolled.chain.member.body.subject, client.id());
+        let chain = join(&client, &invite).await.unwrap();
+        assert_eq!(chain.member.body.subject, client.id());
 
         // Renewal dials by id alone, so give the client the issuer's address.
         let lookup = iroh::address_lookup::MemoryLookup::new();
         lookup.add_endpoint_info(loopback_addr(&server));
         client.address_lookup().unwrap().add(lookup);
-        let renewed = renew(&client, server.id(), network, enrolled.chain)
-            .await
-            .unwrap();
-        assert_eq!(renewed.chain.member.body.subject, client.id());
+        let renewed = renew(&client, server.id(), network, chain).await.unwrap();
+        assert_eq!(renewed.member.body.subject, client.id());
 
         let err = join(&client, &invite).await.unwrap_err();
         assert!(format!("{err:#}").contains("refused"), "{err:#}");

@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Net, Node, Setup, exec_on, introduce, spawn};
+use common::{Net, Node, Setup, exec_on, introduce, restart, spawn};
 use tailormesh_core::cert::Member;
 use tailormesh_core::config::Config;
 use tailormesh_core::enroll::InviteSpec;
@@ -172,4 +172,51 @@ async fn issuer_renews_its_own_certificate() {
         (cert_text(&home) != first).then_some(())
     })
     .await;
+}
+
+async fn ping(from: &Node, peer: &str) -> anyhow::Result<Response> {
+    let ping = Request::Ping {
+        peer: peer.into(),
+        seq: 1,
+    };
+    from.request(&ping).await
+}
+
+#[tokio::test]
+async fn joined_nodes_learn_each_other_through_the_issuer() {
+    let net = Net::new();
+    let home = home(&net, 3_600).await;
+    let work = spawn(Setup::default()).await;
+    let laptop = spawn(Setup::default()).await;
+    join(&work, &invite(&home, spec("work", 86_400)).await)
+        .await
+        .unwrap();
+    join(&laptop, &invite(&home, spec("laptop", 86_400)).await)
+        .await
+        .unwrap();
+    introduce(&laptop, &work);
+    introduce(&work, &laptop);
+    // The laptop never met the workstation; it knows its name from syncing with home.
+    eventually("laptop to reach work by name", async || {
+        ping(&laptop, "work").await.ok()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn names_resolve_after_a_restart() {
+    let net = Net::new();
+    let home = home(&net, 3_600).await;
+    let work = spawn(Setup::default()).await;
+    join(&work, &invite(&home, spec("work", 86_400)).await)
+        .await
+        .unwrap();
+    eventually("work to learn home", async || {
+        ping(&work, "home").await.ok()
+    })
+    .await;
+
+    let work = restart(work).await;
+    introduce(&work, &home);
+    ping(&work, "home").await.unwrap();
 }

@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ipnet::IpNet;
+use tokio::sync::watch;
 
 use crate::EndpointId;
 use crate::cert::{self, CertError, Chain, MAX_SKEW, Member, Revocations};
@@ -92,8 +93,20 @@ struct Verified {
 }
 
 /// Peers' verified certificate chains, by node.
-#[derive(Default)]
-pub struct CertCache(RwLock<HashMap<EndpointId, Verified>>);
+pub struct CertCache {
+    held: RwLock<HashMap<EndpointId, Verified>>,
+    /// Bumped whenever the set of chains changes.
+    changed: watch::Sender<u64>,
+}
+
+impl Default for CertCache {
+    fn default() -> Self {
+        Self {
+            held: RwLock::default(),
+            changed: watch::Sender::new(0),
+        }
+    }
+}
 
 impl Debug for CertCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -104,7 +117,8 @@ impl Debug for CertCache {
 }
 
 impl CertCache {
-    /// Verifies `chain` for `peer` and remembers it. Replaces what was held for `peer`.
+    /// Verifies `chain` for `peer` and remembers it, unless the chain held for `peer` was
+    /// issued later.
     pub fn insert(
         &self,
         chain: Chain,
@@ -124,7 +138,15 @@ impl CertCache {
             member: member.clone(),
             not_after,
         };
-        self.write().insert(*peer, verified);
+        let mut held = self.write();
+        let keep_held = held.get(peer).is_some_and(|old| {
+            old.chain == verified.chain
+                || old.chain.member.body.not_before > verified.chain.member.body.not_before
+        });
+        if !keep_held {
+            held.insert(*peer, verified);
+            self.bump();
+        }
         Ok(member)
     }
 
@@ -153,28 +175,60 @@ impl CertCache {
         self.read().get(peer).map(|v| v.chain.clone())
     }
 
+    /// Every chain held, for saving and handing on.
+    pub fn chains(&self) -> Vec<Chain> {
+        self.read().values().map(|v| v.chain.clone()).collect()
+    }
+
+    /// Nodes with a chain valid at `now`, and their claims.
+    pub fn members(&self, now: u64) -> Vec<(EndpointId, Member)> {
+        self.read()
+            .iter()
+            .filter(|(_, v)| now <= v.not_after.saturating_add(MAX_SKEW))
+            .map(|(peer, v)| (*peer, v.member.clone()))
+            .collect()
+    }
+
+    /// Notified with a new version whenever chains are added, replaced or dropped.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
     /// Forgets every chain.
     pub fn clear(&self) {
-        self.write().clear();
+        let mut held = self.write();
+        if !held.is_empty() {
+            held.clear();
+            self.bump();
+        }
     }
 
     /// Drops chains that no longer verify, after a revocation list or the network
     /// changed.
     pub fn revalidate(&self, network: &NetworkId, now: u64, revocations: &Revocations) {
-        self.write().retain(|peer, verified| {
+        let mut held = self.write();
+        let before = held.len();
+        held.retain(|peer, verified| {
             verified
                 .chain
                 .verify(network, peer, now, revocations)
                 .is_ok()
         });
+        if held.len() != before {
+            self.bump();
+        }
+    }
+
+    fn bump(&self) {
+        self.changed.send_modify(|version| *version += 1);
     }
 
     fn read(&self) -> RwLockReadGuard<'_, HashMap<EndpointId, Verified>> {
-        self.0.read().expect("cert cache lock poisoned")
+        self.held.read().expect("cert cache lock poisoned")
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, HashMap<EndpointId, Verified>> {
-        self.0.write().expect("cert cache lock poisoned")
+        self.held.write().expect("cert cache lock poisoned")
     }
 }
 
@@ -428,6 +482,39 @@ mod tests {
                 tags: tags.iter().map(|t| t.to_string()).collect(),
                 ..Member::default()
             }
+        }
+
+        #[test]
+        fn the_chain_issued_last_wins_and_changes_are_announced() {
+            let net = net();
+            let key = SecretKey::generate();
+            let node = key.public();
+            let revocations = Revocations::new(net.id);
+            let now = cert::now();
+            let mut changes = net.certs.changes();
+            let named = |name: &str| Member {
+                name: name.into(),
+                ..Member::default()
+            };
+            let newer = chain(&net, node, named("new"), now - 10, 3_600);
+            let older = chain(&net, node, named("old"), now - 20, 3_600);
+
+            net.certs
+                .insert(newer.clone(), &net.id, &node, now, &revocations)
+                .unwrap();
+            assert!(changes.has_changed().unwrap());
+            changes.mark_unchanged();
+            net.certs
+                .insert(older, &net.id, &node, now, &revocations)
+                .unwrap();
+            net.certs
+                .insert(newer, &net.id, &node, now, &revocations)
+                .unwrap();
+            assert!(!changes.has_changed().unwrap());
+            assert_eq!(net.certs.find_name("new", now), Some(node));
+
+            net.certs.clear();
+            assert!(changes.has_changed().unwrap());
         }
 
         #[test]
