@@ -17,12 +17,16 @@ use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
     ConnectOptions, Connection, QuicTransportConfig, RecvStream, SendStream, WeakConnectionHandle,
 };
+use iroh::protocol::{DynProtocolHandler, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
+use tailormesh_core::cert::{self, Chain, Revocations};
 use tailormesh_core::config::{Config, ConfigDir};
 use tailormesh_core::echo::{self, Echo};
 use tailormesh_core::framing::{read_frame, write_frame};
 use tailormesh_core::guard::Guarded;
-use tailormesh_core::policy::{AllowlistPolicy, Capability, Policy};
+use tailormesh_core::membership::{self, Membership};
+use tailormesh_core::network::NetworkId;
+use tailormesh_core::policy::{AllowlistPolicy, Capability, CertCache, CertPolicy, Policy};
 use tailormesh_core::portmap::{self, PortMap};
 use tailormesh_core::{endpoint, keyfile};
 use tailormesh_proto_fwd::ForwardServer;
@@ -39,27 +43,80 @@ use crate::tun::Tun;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// An [`AllowlistPolicy`] that can be swapped on reload.
-#[derive(Debug, Default)]
-pub struct SharedPolicy(RwLock<AllowlistPolicy>);
+/// The `[[peer]]` allowlist and the `[[allow]]` certificate policy, swapped on reload.
+/// A peer gets whatever either grants.
+#[derive(Debug)]
+pub struct SharedPolicy {
+    allowlist: RwLock<AllowlistPolicy>,
+    certs: RwLock<CertPolicy>,
+    cache: Arc<CertCache>,
+}
 
 impl SharedPolicy {
-    fn set(&self, policy: AllowlistPolicy) {
-        *self.0.write().expect("policy lock poisoned") = policy;
+    fn new(config: &Config, cache: Arc<CertCache>) -> Self {
+        Self {
+            allowlist: RwLock::new(AllowlistPolicy::from_config(config)),
+            certs: RwLock::new(CertPolicy::from_config(config, cache.clone())),
+            cache,
+        }
+    }
+
+    fn set(&self, config: &Config) {
+        *self.allowlist.write().expect("policy lock poisoned") =
+            AllowlistPolicy::from_config(config);
+        *self.certs.write().expect("policy lock poisoned") =
+            CertPolicy::from_config(config, self.cache.clone());
     }
 }
 
 impl Policy for SharedPolicy {
     fn is_member(&self, peer: &EndpointId) -> bool {
-        self.0.read().expect("policy lock poisoned").is_member(peer)
+        self.allowlist
+            .read()
+            .expect("policy lock poisoned")
+            .is_member(peer)
+            || self
+                .certs
+                .read()
+                .expect("policy lock poisoned")
+                .is_member(peer)
     }
 
     fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
-        self.0
+        self.allowlist
             .read()
             .expect("policy lock poisoned")
             .authorize(peer, cap)
+            || self
+                .certs
+                .read()
+                .expect("policy lock poisoned")
+                .authorize(peer, cap)
     }
+}
+
+/// Guards `handler` with `policy`, learning unknown peers' certificates first.
+fn guarded<P: ProtocolHandler>(
+    handler: P,
+    policy: &Arc<dyn Policy>,
+    membership: &Membership,
+) -> Box<dyn DynProtocolHandler> {
+    Box::new(Guarded::new(handler, policy.clone()).with_admission(Arc::new(membership.clone())))
+}
+
+/// This node's certificate chain from `cert` in the config directory, if there is one
+/// that verifies for this node in `network`.
+fn own_chain(dir: &ConfigDir, me: &EndpointId, network: Option<NetworkId>) -> Option<Chain> {
+    let network = network?;
+    let path = dir.cert_file();
+    let text = std::fs::read_to_string(&path).ok()?;
+    Chain::from_text(&text)
+        .and_then(|chain| {
+            chain.verify(&network, me, cert::now(), &Revocations::new(network))?;
+            Ok(chain)
+        })
+        .inspect_err(|e| tracing::warn!("ignoring {}: {e}", path.display()))
+        .ok()
 }
 
 pub struct Daemon {
@@ -74,6 +131,7 @@ struct Inner {
     dir: ConfigDir,
     config: RwLock<Config>,
     policy: Arc<SharedPolicy>,
+    membership: Membership,
     /// Outbound connections, one per peer and ALPN.
     conns: Mutex<HashMap<(EndpointId, Vec<u8>), Connection>>,
     /// Inbound connections, for status. Weak, so they close when their handler is done.
@@ -89,41 +147,39 @@ struct Inner {
 impl Daemon {
     /// Starts serving protocols on an already bound endpoint.
     pub fn new(endpoint: Endpoint, dir: ConfigDir, config: Config) -> Self {
-        let policy = Arc::new(SharedPolicy::default());
-        policy.set(AllowlistPolicy::from_config(&config));
+        let certs = Arc::new(CertCache::default());
+        let policy = Arc::new(SharedPolicy::new(&config, certs.clone()));
         let shared: Arc<dyn Policy> = policy.clone();
+        let membership = Membership::new(endpoint.clone(), certs);
+        membership.configure(
+            config.network.id,
+            own_chain(&dir, &endpoint.id(), config.network.id),
+        );
 
         let static_addrs = endpoint::add_static_addrs(&endpoint, &config)
             .inspect_err(|e| tracing::warn!("static peer addresses unavailable: {e:#}"))
             .ok();
         let tun = Tun::default();
         let handlers: accept::Handlers = vec![
-            (echo::ALPN, Box::new(Guarded::new(Echo, shared.clone()))),
+            (echo::ALPN, guarded(Echo, &shared, &membership)),
             (
                 tailormesh_proto_shell::ALPN,
-                Box::new(Guarded::new(
-                    ShellServer::new(shared.clone()),
-                    shared.clone(),
-                )),
+                guarded(ShellServer::new(shared.clone()), &shared, &membership),
             ),
             (
                 tailormesh_proto_shell::exec::ALPN,
-                Box::new(Guarded::new(
-                    ExecServer::new(shared.clone()),
-                    shared.clone(),
-                )),
+                guarded(ExecServer::new(shared.clone()), &shared, &membership),
             ),
             (
                 tailormesh_proto_fwd::ALPN,
-                Box::new(Guarded::new(
-                    ForwardServer::new(shared.clone()),
-                    shared.clone(),
-                )),
+                guarded(ForwardServer::new(shared.clone()), &shared, &membership),
             ),
             (
                 tailormesh_proto_tun::ALPN,
-                Box::new(Guarded::new(tun.server.clone(), shared)),
+                guarded(tun.server.clone(), &shared, &membership),
             ),
+            // Unguarded: this is how unknown peers become members.
+            (membership::ALPN, Box::new(membership.clone())),
         ];
 
         let wanted = Forwards::wanted(&config);
@@ -133,6 +189,7 @@ impl Daemon {
             dir,
             config: RwLock::new(config),
             policy,
+            membership,
             conns: Mutex::default(),
             accepted: Mutex::default(),
             forwards: Forwards::default(),
@@ -260,7 +317,11 @@ impl Inner {
                     let old = self.config.read().expect("config lock poisoned");
                     endpoint::update_static_addrs(lookup, &old, &config);
                 }
-                self.policy.set(AllowlistPolicy::from_config(&config));
+                self.policy.set(&config);
+                self.membership.configure(
+                    config.network.id,
+                    own_chain(&self.dir, &self.endpoint.id(), config.network.id),
+                );
                 self.forwards.apply(Forwards::wanted(&config), &self.this);
                 let want_tun = self.tun.is_up() || config.tun.enable;
                 *self.config.write().expect("config lock poisoned") = config;
@@ -329,6 +390,11 @@ impl Inner {
             && conn.close_reason().is_none()
         {
             return Ok(conn.clone());
+        }
+        // Swapping certificates first lets this node admit the peer, and saves the peer
+        // dialing back to learn this node's.
+        if !self.policy.is_member(&peer) {
+            self.membership.learn_peer(peer).await;
         }
         let mut options = ConnectOptions::new();
         if let Some(transport) = self.transport_for(alpn) {
@@ -438,8 +504,10 @@ async fn splice(
         unix_write.shutdown().await?;
         anyhow::Ok(())
     };
-    let (out, inb) = tokio::join!(outbound, inbound);
-    out.and(inb)
+    // The first failure ends both directions, so a refused or lost stream closes the
+    // socket instead of waiting on a client that waits for a reply.
+    tokio::try_join!(outbound, inbound)?;
+    Ok(())
 }
 
 /// Binds the CLI socket with mode 0600, replacing a stale socket from a previous run.

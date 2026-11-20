@@ -145,6 +145,11 @@ impl CertCache {
         self.read().get(peer).map(|v| v.chain.clone())
     }
 
+    /// Forgets every chain.
+    pub fn clear(&self) {
+        self.write().clear();
+    }
+
     /// Drops chains that no longer verify, after a revocation list or the network
     /// changed.
     pub fn revalidate(&self, network: &NetworkId, now: u64, revocations: &Revocations) {
