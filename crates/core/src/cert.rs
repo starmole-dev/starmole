@@ -1,0 +1,768 @@
+//! Network certificates: claims about an endpoint key in one network, signed by the
+//! network key or by an issuer the network key signed.
+//!
+//! A node presents a [`Chain`]: its member cert, plus the issuer's cert when an issuer
+//! (not the network key itself) signed it. [`Chain::verify`] checks it against the
+//! network id, the time, the issuer's limits, revocations and the connection's peer.
+
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr};
+
+use ipnet::IpNet;
+use iroh::{EndpointId, PublicKey, SecretKey, Signature};
+use serde::{Deserialize, Serialize};
+
+use crate::network::NetworkId;
+
+const CERT_DOMAIN: &[u8] = b"x/cert/v1";
+const CERT_ID_DOMAIN: &[u8] = b"x/cert-id/v1";
+const REVOCATION_DOMAIN: &[u8] = b"x/revocations/v1";
+const VERSION: u8 = 1;
+
+/// Clock difference tolerated between nodes, in seconds.
+pub const MAX_SKEW: u64 = 5 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertBody {
+    pub version: u8,
+    pub network: NetworkId,
+    /// The key that signs this cert: the network key or an issuer key.
+    pub issuer: PublicKey,
+    /// The endpoint key of a member, or the key of an issuer.
+    pub subject: PublicKey,
+    /// Unix seconds.
+    pub not_before: u64,
+    pub not_after: u64,
+    pub claims: Claims,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Claims {
+    Member(Member),
+    Issuer(IssuerLimits),
+}
+
+/// What a member cert says about a node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub name: String,
+    /// Machine roles, e.g. `server`.
+    pub tags: Vec<String>,
+    /// The person behind the node, as the IdP names them.
+    pub user: Option<String>,
+    /// The person's groups.
+    pub groups: Vec<String>,
+    pub ipv4: Option<Ipv4Addr>,
+    /// Subnets the node may advertise.
+    pub routes: Vec<IpNet>,
+}
+
+/// What an issuer may put in the member certs it signs. Patterns match exactly, or by
+/// prefix when they end in `*`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuerLimits {
+    /// Longest member cert lifetime, in seconds.
+    pub max_ttl: u64,
+    pub tags: Vec<String>,
+    pub groups: Vec<String>,
+    /// Whether member certs may name a `user`.
+    pub users: bool,
+    /// Networks that member `ipv4` addresses and `routes` must fall within.
+    pub nets: Vec<IpNet>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cert {
+    pub body: CertBody,
+    signature: Signature,
+}
+
+/// A cert's identity: a hash of its signed body.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CertId([u8; 16]);
+
+impl fmt::Display for CertId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
+    }
+}
+
+impl fmt::Debug for CertId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CertId({self})")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CertError {
+    #[error("unsupported certificate version {0}")]
+    UnsupportedVersion(u8),
+    #[error("signing key doesn't match the certificate's issuer")]
+    WrongSigningKey,
+    #[error("bad signature")]
+    BadSignature,
+    #[error("certificate is for another network")]
+    WrongNetwork,
+    #[error("certificate isn't valid yet")]
+    NotYetValid,
+    #[error("certificate has expired")]
+    Expired,
+    #[error("issuer isn't the network key or a valid issuer of it")]
+    UntrustedIssuer,
+    #[error("expected a member certificate")]
+    NotAMember,
+    #[error("expected an issuer certificate")]
+    NotAnIssuer,
+    #[error("beyond what the issuer may grant: {0}")]
+    BeyondIssuer(String),
+    #[error("certificate {0} is revoked")]
+    Revoked(CertId),
+    #[error("key {0} is revoked")]
+    RevokedKey(PublicKey),
+    #[error("certificate is for another node")]
+    WrongSubject,
+    #[error("malformed: {0}")]
+    Malformed(String),
+}
+
+fn signed_message(domain: &[u8], body: &impl Serialize) -> Vec<u8> {
+    let mut message = domain.to_vec();
+    message.extend(postcard::to_stdvec(body).expect("bodies always serialize"));
+    message
+}
+
+impl Cert {
+    /// Signs `body` with `key`, which must be `body.issuer`.
+    pub fn sign(body: CertBody, key: &SecretKey) -> Result<Self, CertError> {
+        if key.public() != body.issuer {
+            return Err(CertError::WrongSigningKey);
+        }
+        let signature = key.sign(&signed_message(CERT_DOMAIN, &body));
+        Ok(Self { body, signature })
+    }
+
+    pub fn id(&self) -> CertId {
+        let hash = blake3::hash(&signed_message(CERT_ID_DOMAIN, &self.body));
+        let mut id = [0; 16];
+        id.copy_from_slice(&hash.as_bytes()[..16]);
+        CertId(id)
+    }
+
+    /// Checks everything about this cert alone: version, signature, network and time.
+    fn check(&self, network: &NetworkId, now: u64) -> Result<(), CertError> {
+        let body = &self.body;
+        if body.version != VERSION {
+            return Err(CertError::UnsupportedVersion(body.version));
+        }
+        body.issuer
+            .verify(&signed_message(CERT_DOMAIN, body), &self.signature)
+            .map_err(|_| CertError::BadSignature)?;
+        if body.network != *network {
+            return Err(CertError::WrongNetwork);
+        }
+        if now + MAX_SKEW < body.not_before {
+            return Err(CertError::NotYetValid);
+        }
+        if now > body.not_after + MAX_SKEW {
+            return Err(CertError::Expired);
+        }
+        Ok(())
+    }
+}
+
+/// A member cert and, unless the network key signed it, the cert of its issuer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chain {
+    pub member: Cert,
+    pub issuer: Option<Cert>,
+}
+
+impl Chain {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("chains always serialize")
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CertError> {
+        postcard::from_bytes(bytes).map_err(|e| CertError::Malformed(e.to_string()))
+    }
+
+    /// Verifies the chain for a connection from `peer` in `network` at `now` (unix
+    /// seconds), and returns the member's claims.
+    pub fn verify(
+        &self,
+        network: &NetworkId,
+        peer: &EndpointId,
+        now: u64,
+        revocations: &Revocations,
+    ) -> Result<&Member, CertError> {
+        let member_cert = &self.member;
+        member_cert.check(network, now)?;
+        let Claims::Member(member) = &member_cert.body.claims else {
+            return Err(CertError::NotAMember);
+        };
+        if member_cert.body.subject != *peer {
+            return Err(CertError::WrongSubject);
+        }
+        revocations.check(member_cert)?;
+
+        let root = network.public_key();
+        match &self.issuer {
+            None if member_cert.body.issuer == *root => {}
+            None => return Err(CertError::UntrustedIssuer),
+            Some(issuer_cert) => {
+                issuer_cert.check(network, now)?;
+                let Claims::Issuer(limits) = &issuer_cert.body.claims else {
+                    return Err(CertError::NotAnIssuer);
+                };
+                if issuer_cert.body.issuer != *root
+                    || issuer_cert.body.subject != member_cert.body.issuer
+                {
+                    return Err(CertError::UntrustedIssuer);
+                }
+                revocations.check(issuer_cert)?;
+                limits.allow(member_cert, member)?;
+            }
+        }
+        Ok(member)
+    }
+}
+
+impl IssuerLimits {
+    fn allow(&self, cert: &Cert, member: &Member) -> Result<(), CertError> {
+        let beyond = |what: String| Err(CertError::BeyondIssuer(what));
+        let ttl = cert.body.not_after.saturating_sub(cert.body.not_before);
+        if ttl > self.max_ttl {
+            return beyond(format!("lifetime {ttl}s over {}s", self.max_ttl));
+        }
+        if let Some(tag) = member.tags.iter().find(|t| !matches_any(&self.tags, t)) {
+            return beyond(format!("tag {tag}"));
+        }
+        if let Some(group) = member.groups.iter().find(|g| !matches_any(&self.groups, g)) {
+            return beyond(format!("group {group}"));
+        }
+        if member.user.is_some() && !self.users {
+            return beyond("a user".into());
+        }
+        if let Some(ip) = member.ipv4
+            && !self.nets.iter().any(|net| net.contains(&IpAddr::V4(ip)))
+        {
+            return beyond(format!("ipv4 {ip}"));
+        }
+        if let Some(route) = member
+            .routes
+            .iter()
+            .find(|route| !self.nets.iter().any(|net| net.contains(*route)))
+        {
+            return beyond(format!("route {route}"));
+        }
+        Ok(())
+    }
+}
+
+fn matches_any(patterns: &[String], value: &str) -> bool {
+    patterns.iter().any(|p| match p.strip_suffix('*') {
+        Some(prefix) => value.starts_with(prefix),
+        None => p == value,
+    })
+}
+
+/// Something a [`RevocationList`] revokes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Revoked {
+    Cert(CertId),
+    /// Every cert for this key: a lost node, or a compromised issuer.
+    Key(PublicKey),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevocationBody {
+    pub network: NetworkId,
+    /// Higher replaces lower.
+    pub serial: u64,
+    /// Each entry with the time (unix seconds) after which it can be dropped, because
+    /// what it revokes has expired anyway.
+    pub entries: Vec<(Revoked, u64)>,
+}
+
+/// Revocations, signed by the network key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevocationList {
+    pub body: RevocationBody,
+    signature: Signature,
+}
+
+impl RevocationList {
+    pub fn sign(body: RevocationBody, network_key: &SecretKey) -> Result<Self, CertError> {
+        if NetworkId::new(network_key.public()) != body.network {
+            return Err(CertError::WrongSigningKey);
+        }
+        let signature = network_key.sign(&signed_message(REVOCATION_DOMAIN, &body));
+        Ok(Self { body, signature })
+    }
+
+    fn verify(&self, network: &NetworkId) -> Result<(), CertError> {
+        if self.body.network != *network {
+            return Err(CertError::WrongNetwork);
+        }
+        network
+            .public_key()
+            .verify(
+                &signed_message(REVOCATION_DOMAIN, &self.body),
+                &self.signature,
+            )
+            .map_err(|_| CertError::BadSignature)
+    }
+}
+
+/// The newest revocation list seen for a network.
+#[derive(Debug, Clone)]
+pub struct Revocations {
+    network: NetworkId,
+    list: Option<RevocationList>,
+}
+
+impl Revocations {
+    pub fn new(network: NetworkId) -> Self {
+        Self {
+            network,
+            list: None,
+        }
+    }
+
+    /// Takes `list` if it is signed by the network key and newer than the one held.
+    /// Returns whether it was taken.
+    pub fn update(&mut self, list: RevocationList) -> Result<bool, CertError> {
+        list.verify(&self.network)?;
+        if self
+            .list
+            .as_ref()
+            .is_some_and(|held| held.body.serial >= list.body.serial)
+        {
+            return Ok(false);
+        }
+        self.list = Some(list);
+        Ok(true)
+    }
+
+    pub fn list(&self) -> Option<&RevocationList> {
+        self.list.as_ref()
+    }
+
+    fn check(&self, cert: &Cert) -> Result<(), CertError> {
+        let Some(list) = &self.list else {
+            return Ok(());
+        };
+        let id = cert.id();
+        for (revoked, _) in &list.body.entries {
+            match revoked {
+                Revoked::Cert(revoked) if *revoked == id => return Err(CertError::Revoked(id)),
+                Revoked::Key(key) if *key == cert.body.subject => {
+                    return Err(CertError::RevokedKey(*key));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+    const DAY: u64 = 24 * 60 * 60;
+
+    struct Net {
+        key: SecretKey,
+        id: NetworkId,
+    }
+
+    fn net() -> Net {
+        let key = SecretKey::generate();
+        let id = NetworkId::new(key.public());
+        Net { key, id }
+    }
+
+    fn body(net: &Net, issuer: PublicKey, subject: PublicKey, claims: Claims) -> CertBody {
+        CertBody {
+            version: VERSION,
+            network: net.id,
+            issuer,
+            subject,
+            not_before: NOW - DAY,
+            not_after: NOW + DAY,
+            claims,
+        }
+    }
+
+    fn member(tags: &[&str]) -> Member {
+        Member {
+            name: "build-01".into(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            ..Member::default()
+        }
+    }
+
+    fn limits() -> IssuerLimits {
+        IssuerLimits {
+            max_ttl: 30 * DAY,
+            tags: vec!["server-*".into(), "ci".into()],
+            groups: vec!["ops".into()],
+            users: true,
+            nets: vec!["100.64.0.0/10".parse().unwrap()],
+        }
+    }
+
+    /// A member cert for `node` signed by the network key.
+    fn root_signed(net: &Net, node: &SecretKey, m: Member) -> Chain {
+        let body = body(net, net.key.public(), node.public(), Claims::Member(m));
+        Chain {
+            member: Cert::sign(body, &net.key).unwrap(),
+            issuer: None,
+        }
+    }
+
+    /// An issuer cert for `issuer`, and a member cert for `node` it signed.
+    fn issued(
+        net: &Net,
+        issuer: &SecretKey,
+        node: &SecretKey,
+        l: IssuerLimits,
+        m: Member,
+    ) -> Chain {
+        let issuer_body = body(net, net.key.public(), issuer.public(), Claims::Issuer(l));
+        let member_body = body(net, issuer.public(), node.public(), Claims::Member(m));
+        Chain {
+            member: Cert::sign(member_body, issuer).unwrap(),
+            issuer: Some(Cert::sign(issuer_body, &net.key).unwrap()),
+        }
+    }
+
+    fn verify(chain: &Chain, net: &Net, node: &SecretKey) -> Result<Member, CertError> {
+        chain
+            .verify(&net.id, &node.public(), NOW, &Revocations::new(net.id))
+            .cloned()
+    }
+
+    #[test]
+    fn root_signed_member_verifies() {
+        let (net, node) = (net(), SecretKey::generate());
+        let chain = root_signed(&net, &node, member(&["server"]));
+        assert_eq!(verify(&chain, &net, &node).unwrap(), member(&["server"]));
+    }
+
+    #[test]
+    fn issued_member_within_limits_verifies() {
+        let (net, issuer, node) = (net(), SecretKey::generate(), SecretKey::generate());
+        let m = Member {
+            user: Some("alice@corp".into()),
+            groups: vec!["ops".into()],
+            ipv4: Some(Ipv4Addr::new(100, 64, 0, 7)),
+            routes: vec!["100.64.8.0/24".parse().unwrap()],
+            ..member(&["server-db", "ci"])
+        };
+        let chain = issued(&net, &issuer, &node, limits(), m.clone());
+        assert_eq!(verify(&chain, &net, &node).unwrap(), m);
+    }
+
+    #[test]
+    fn survives_encoding() {
+        let (net, issuer, node) = (net(), SecretKey::generate(), SecretKey::generate());
+        let chain = issued(&net, &issuer, &node, limits(), member(&["ci"]));
+        let decoded = Chain::from_bytes(&chain.to_bytes()).unwrap();
+        assert_eq!(decoded, chain);
+        assert!(verify(&decoded, &net, &node).is_ok());
+        assert!(matches!(
+            Chain::from_bytes(&[1, 2, 3]),
+            Err(CertError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn signing_needs_the_issuer_key() {
+        let (net, node) = (net(), SecretKey::generate());
+        let body = body(
+            &net,
+            net.key.public(),
+            node.public(),
+            Claims::Member(member(&[])),
+        );
+        assert_eq!(
+            Cert::sign(body, &SecretKey::generate()),
+            Err(CertError::WrongSigningKey)
+        );
+    }
+
+    #[test]
+    fn tampered_claims_fail_the_signature() {
+        let (net, node) = (net(), SecretKey::generate());
+        let mut chain = root_signed(&net, &node, member(&["server"]));
+        let Claims::Member(m) = &mut chain.member.body.claims else {
+            unreachable!()
+        };
+        m.tags.push("prod".into());
+        assert_eq!(verify(&chain, &net, &node), Err(CertError::BadSignature));
+    }
+
+    #[test]
+    fn other_network_is_refused() {
+        let (net, other, node) = (net(), net(), SecretKey::generate());
+        let chain = root_signed(&other, &node, member(&[]));
+        assert_eq!(verify(&chain, &net, &node), Err(CertError::WrongNetwork));
+    }
+
+    #[test]
+    fn signed_by_a_stranger_is_untrusted() {
+        let (net, stranger, node) = (net(), SecretKey::generate(), SecretKey::generate());
+        let body = body(
+            &net,
+            stranger.public(),
+            node.public(),
+            Claims::Member(member(&[])),
+        );
+        let chain = Chain {
+            member: Cert::sign(body, &stranger).unwrap(),
+            issuer: None,
+        };
+        assert_eq!(verify(&chain, &net, &node), Err(CertError::UntrustedIssuer));
+    }
+
+    #[test]
+    fn issuer_cert_from_a_stranger_is_untrusted() {
+        let (net, stranger, issuer, node) = (
+            net(),
+            SecretKey::generate(),
+            SecretKey::generate(),
+            SecretKey::generate(),
+        );
+        let mut chain = issued(&net, &issuer, &node, limits(), member(&["ci"]));
+        let issuer_body = body(
+            &net,
+            stranger.public(),
+            issuer.public(),
+            Claims::Issuer(limits()),
+        );
+        chain.issuer = Some(Cert::sign(issuer_body, &stranger).unwrap());
+        assert_eq!(verify(&chain, &net, &node), Err(CertError::UntrustedIssuer));
+    }
+
+    #[test]
+    fn issuer_cert_for_another_key_is_untrusted() {
+        let (net, issuer, node) = (net(), SecretKey::generate(), SecretKey::generate());
+        let other = issued(&net, &SecretKey::generate(), &node, limits(), member(&[]));
+        let mut chain = issued(&net, &issuer, &node, limits(), member(&["ci"]));
+        chain.issuer = other.issuer;
+        assert_eq!(verify(&chain, &net, &node), Err(CertError::UntrustedIssuer));
+    }
+
+    #[test]
+    fn member_cert_in_the_issuer_slot_is_refused() {
+        let (net, issuer, node) = (net(), SecretKey::generate(), SecretKey::generate());
+        let mut chain = issued(&net, &issuer, &node, limits(), member(&["ci"]));
+        chain.issuer = Some(root_signed(&net, &issuer, member(&[])).member);
+        assert_eq!(verify(&chain, &net, &node), Err(CertError::NotAnIssuer));
+    }
+
+    #[test]
+    fn issuer_cert_presented_as_member_is_refused() {
+        let (net, issuer) = (net(), SecretKey::generate());
+        let issuer_body = body(
+            &net,
+            net.key.public(),
+            issuer.public(),
+            Claims::Issuer(limits()),
+        );
+        let chain = Chain {
+            member: Cert::sign(issuer_body, &net.key).unwrap(),
+            issuer: None,
+        };
+        assert_eq!(verify(&chain, &net, &issuer), Err(CertError::NotAMember));
+    }
+
+    #[test]
+    fn cert_for_another_node_is_refused() {
+        let (net, node) = (net(), SecretKey::generate());
+        let chain = root_signed(&net, &node, member(&[]));
+        assert_eq!(
+            verify(&chain, &net, &SecretKey::generate()),
+            Err(CertError::WrongSubject)
+        );
+    }
+
+    #[test]
+    fn validity_window_allows_skew_and_no_more() {
+        let (net, node) = (net(), SecretKey::generate());
+        let chain = root_signed(&net, &node, member(&[]));
+        let at = |now| chain.verify(&net.id, &node.public(), now, &Revocations::new(net.id));
+        let (start, end) = (NOW - DAY, NOW + DAY);
+        assert!(at(start - MAX_SKEW).is_ok());
+        assert_eq!(at(start - MAX_SKEW - 1), Err(CertError::NotYetValid));
+        assert!(at(end + MAX_SKEW).is_ok());
+        assert_eq!(at(end + MAX_SKEW + 1), Err(CertError::Expired));
+    }
+
+    #[test]
+    fn expired_issuer_invalidates_its_members() {
+        let (net, issuer, node) = (net(), SecretKey::generate(), SecretKey::generate());
+        let mut chain = issued(&net, &issuer, &node, limits(), member(&["ci"]));
+        let mut issuer_body = chain.issuer.unwrap().body;
+        issuer_body.not_after = NOW - DAY;
+        chain.issuer = Some(Cert::sign(issuer_body, &net.key).unwrap());
+        assert_eq!(verify(&chain, &net, &node), Err(CertError::Expired));
+    }
+
+    #[test]
+    fn unknown_version_is_refused() {
+        let (net, node) = (net(), SecretKey::generate());
+        let mut b = body(
+            &net,
+            net.key.public(),
+            node.public(),
+            Claims::Member(member(&[])),
+        );
+        b.version = 2;
+        let chain = Chain {
+            member: Cert::sign(b, &net.key).unwrap(),
+            issuer: None,
+        };
+        assert_eq!(
+            verify(&chain, &net, &node),
+            Err(CertError::UnsupportedVersion(2))
+        );
+    }
+
+    #[test]
+    fn issuer_limits_are_enforced() {
+        let (net, issuer, node) = (net(), SecretKey::generate(), SecretKey::generate());
+        let refused = |m: Member, l: IssuerLimits| {
+            let chain = issued(&net, &issuer, &node, l, m);
+            match verify(&chain, &net, &node) {
+                Err(CertError::BeyondIssuer(what)) => what,
+                other => panic!("expected BeyondIssuer, got {other:?}"),
+            }
+        };
+        assert_eq!(refused(member(&["prod"]), limits()), "tag prod");
+        assert_eq!(refused(member(&["server"]), limits()), "tag server");
+        let admins = Member {
+            groups: vec!["admins".into()],
+            ..member(&[])
+        };
+        assert_eq!(refused(admins, limits()), "group admins");
+        let alice = Member {
+            user: Some("alice".into()),
+            ..member(&[])
+        };
+        let no_users = IssuerLimits {
+            users: false,
+            ..limits()
+        };
+        assert_eq!(refused(alice, no_users), "a user");
+        let outside = Member {
+            ipv4: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            ..member(&[])
+        };
+        assert_eq!(refused(outside, limits()), "ipv4 10.0.0.1");
+        let wide = Member {
+            routes: vec!["100.0.0.0/8".parse().unwrap()],
+            ..member(&[])
+        };
+        assert_eq!(refused(wide, limits()), "route 100.0.0.0/8");
+        let short = IssuerLimits {
+            max_ttl: DAY,
+            ..limits()
+        };
+        assert_eq!(refused(member(&[]), short), "lifetime 172800s over 86400s");
+    }
+
+    fn revocations(net: &Net, serial: u64, entries: Vec<Revoked>) -> RevocationList {
+        let body = RevocationBody {
+            network: net.id,
+            serial,
+            entries: entries.into_iter().map(|r| (r, NOW + DAY)).collect(),
+        };
+        RevocationList::sign(body, &net.key).unwrap()
+    }
+
+    #[test]
+    fn revoked_cert_key_or_issuer_is_refused() {
+        let (net, issuer, node) = (net(), SecretKey::generate(), SecretKey::generate());
+        let chain = issued(&net, &issuer, &node, limits(), member(&["ci"]));
+        let refused = |revoked: Revoked| {
+            let mut r = Revocations::new(net.id);
+            r.update(revocations(&net, 1, vec![revoked])).unwrap();
+            chain.verify(&net.id, &node.public(), NOW, &r).cloned()
+        };
+        let member_id = chain.member.id();
+        let issuer_id = chain.issuer.as_ref().unwrap().id();
+        assert_eq!(
+            refused(Revoked::Cert(member_id)),
+            Err(CertError::Revoked(member_id))
+        );
+        assert_eq!(
+            refused(Revoked::Cert(issuer_id)),
+            Err(CertError::Revoked(issuer_id))
+        );
+        assert_eq!(
+            refused(Revoked::Key(node.public())),
+            Err(CertError::RevokedKey(node.public()))
+        );
+        assert_eq!(
+            refused(Revoked::Key(issuer.public())),
+            Err(CertError::RevokedKey(issuer.public()))
+        );
+        let unrelated = Revoked::Key(SecretKey::generate().public());
+        assert!(refused(unrelated).is_ok());
+    }
+
+    #[test]
+    fn revocation_lists_only_move_forward_and_need_the_network_key() {
+        let net = net();
+        let mut r = Revocations::new(net.id);
+        assert!(r.update(revocations(&net, 2, vec![])).unwrap());
+        assert!(!r.update(revocations(&net, 1, vec![])).unwrap());
+        assert!(!r.update(revocations(&net, 2, vec![])).unwrap());
+        assert!(r.update(revocations(&net, 3, vec![])).unwrap());
+        assert_eq!(r.list().unwrap().body.serial, 3);
+
+        let other = self::net();
+        assert_eq!(
+            r.update(revocations(&other, 9, vec![])),
+            Err(CertError::WrongNetwork)
+        );
+        let mut forged = revocations(&net, 9, vec![]);
+        forged.body.serial = 10;
+        assert_eq!(r.update(forged), Err(CertError::BadSignature));
+
+        let body = RevocationBody {
+            network: net.id,
+            serial: 11,
+            entries: vec![],
+        };
+        assert_eq!(
+            RevocationList::sign(body, &SecretKey::generate()),
+            Err(CertError::WrongSigningKey)
+        );
+    }
+
+    #[test]
+    fn cert_ids_differ_by_content() {
+        let (net, node) = (net(), SecretKey::generate());
+        let a = root_signed(&net, &node, member(&["a"])).member;
+        let b = root_signed(&net, &node, member(&["b"])).member;
+        assert_ne!(a.id(), b.id());
+        assert_eq!(a.id(), a.clone().id());
+        assert_eq!(a.id().to_string().len(), 32);
+    }
+
+    #[test]
+    fn patterns() {
+        let p = vec!["server-*".to_string(), "ci".to_string()];
+        assert!(matches_any(&p, "server-db"));
+        assert!(matches_any(&p, "server-"));
+        assert!(matches_any(&p, "ci"));
+        assert!(!matches_any(&p, "cix"));
+        assert!(!matches_any(&p, "server"));
+        assert!(!matches_any(&[], "ci"));
+    }
+}
