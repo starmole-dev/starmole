@@ -29,6 +29,10 @@
     ++ lib.optionals stdenv.isLinux [
       iproute2
       nftables
+      # Baselines and profiling for scripts/bench-netns.sh.
+      wireguard-tools
+      wireguard-go
+      perf
     ];
 
   scripts.build-static.exec = ''
@@ -42,6 +46,12 @@
 
   scripts.bench-tun.exec = ''
     cargo build --release -p meshknit-cli && TUN_BENCH=1 scripts/tun-netns-test.sh target/release/knit
+  '';
+
+  # Symbols and frame pointers so BENCH_PERF=dir gives readable profiles.
+  scripts.bench-netns.exec = ''
+    RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling -p meshknit-cli --target-dir target/prof \
+      && scripts/bench-netns.sh target/prof/profiling/knit
   '';
 
   git-hooks.hooks = {
