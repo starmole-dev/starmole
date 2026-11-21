@@ -13,10 +13,10 @@ cargo build --release -p meshknit-cli
 install -m 755 target/release/knit ~/.local/bin/knit
 ```
 
-For Linux machines without Rust, build a static binary with `devenv shell -- build-static`
-and copy `target/x86_64-unknown-linux-musl/release/knit` over (`scp`, or through whatever
-jump host you use today; you won't need it afterwards). On a Mac with
-Nix, `scripts/build-macos.sh` builds one that only links system libraries.
+For Linux machines without Rust, `scripts/release.sh` builds tarballs with static x86_64
+and aarch64 binaries; copy one over (`scp`, or through whatever jump host you use today;
+you won't need it afterwards). On a Mac with Nix, `scripts/build-macos.sh` builds one that
+only links system libraries. On NixOS, use the module in [Nix](nix.md) instead.
 
 ## 2. Give each machine a key
 
@@ -295,26 +295,11 @@ own. Everyone on the machine can run `knit status` and `knit ping`; everything e
 the operators. Commands that read the config directory themselves (`knit cert install`,
 `knit net sign`) need `sudo` there.
 
-On NixOS, `/etc/systemd/system` belongs to Nix, so declare the service instead:
+On NixOS, use the module with `runAsRoot = true` (see [Nix](nix.md)).
 
-```nix
-systemd.services.meshknit = {
-  description = "meshknit daemon";
-  wantedBy = [ "multi-user.target" ];
-  wants = [ "network-online.target" ];
-  after = [ "network-online.target" ];
-  path = [ "/run/wrappers" "/run/current-system/sw" ];
-  serviceConfig = {
-    ExecStart = "/usr/local/bin/knit daemon";
-    Restart = "on-failure";
-    RestartSec = 2;
-  };
-};
-```
-
-Sessions get the daemon's `PATH`, as with sshd; `path` above gives them the system's
-programs. They also get `XDG_RUNTIME_DIR` when the user has a `/run/user` directory, so
-`systemctl --user` works. Interactive shells are login shells and set up the rest themselves.
+Sessions get the daemon's `PATH`, as with sshd. They also get `XDG_RUNTIME_DIR` when the
+user has a `/run/user` directory, so `systemctl --user` works. Interactive shells are login
+shells and set up the rest themselves.
 
 ## Firewalls
 

@@ -37,7 +37,7 @@
 
   scripts.build-static.exec = ''
     cargo build --release --target x86_64-unknown-linux-musl --bins "$@"
-    ls -lh target/x86_64-unknown-linux-musl/release/knit target/x86_64-unknown-linux-musl/release/knit-ssh
+    ls -lh target/x86_64-unknown-linux-musl/release/knit
   '';
 
   scripts.test-tun.exec = ''

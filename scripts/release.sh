@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Builds release tarballs into dist/: static x86_64 and aarch64 binaries on Linux (with
+# Nix), or a binary for this Mac on macOS. Each holds knit, the knit-ssh link, the
+# systemd and launchd units and the README. Run it on both to get all three.
+#
+#   scripts/release.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+mkdir -p dist
+
+# pack <knit binary> <platform>: dist/knit-<version>-<platform>.tar.gz
+pack() {
+  local bin=$1 platform=$2
+  local name="knit-$version-$platform"
+  local stage
+  stage=$(mktemp -d)
+  mkdir -p "$stage/$name/bin"
+  install -m 755 "$bin" "$stage/$name/bin/knit"
+  ln -s knit "$stage/$name/bin/knit-ssh"
+  cp -R contrib README.md "$stage/$name/"
+  tar -C "$stage" -czf "dist/$name.tar.gz" "$name"
+  rm -rf "$stage"
+  echo "dist/$name.tar.gz"
+}
+
+case $(uname -s) in
+  Linux)
+    for arch in x86_64 aarch64; do
+      out=$(nix build ".#static-$arch" --no-link --print-out-paths)
+      pack "$out/bin/knit" "$arch-linux"
+    done
+    ;;
+  Darwin)
+    scripts/build-macos.sh
+    pack target/release/knit "$(uname -m)-macos"
+    ;;
+  *)
+    echo "unsupported: $(uname -s)" >&2
+    exit 1
+    ;;
+esac
+
+(cd dist && shasum -a 256 knit-"$version"-*.tar.gz > "SHA256SUMS-$(uname -s | tr '[:upper:]' '[:lower:]')")

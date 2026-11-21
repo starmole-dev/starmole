@@ -42,18 +42,19 @@ network's key signs, so adding a machine doesn't mean editing every other machin
 
 ## Install
 
-There are no releases yet; build it from this repository with Rust 1.91 or later:
+There are no published releases yet. Build it from this repository with Rust 1.91 or later:
 
 ```bash
 cargo build --release -p meshknit-cli
 install -m 755 target/release/knit ~/.local/bin/knit
 ```
 
-The repo has a [devenv](https://devenv.sh) environment. In it, `build-static` builds a
-static Linux binary you can copy to any x86_64 Linux machine.
+`scripts/release.sh` builds tarballs with static Linux binaries (x86_64 and aarch64, with
+Nix) or a macOS binary, each with the systemd and launchd units. With Nix, the repository is
+a flake with modules for NixOS, home-manager and nix-darwin; see [docs/nix.md](docs/nix.md).
 
-Linux and macOS work. The tun device needs `CAP_NET_ADMIN` on Linux and root on macOS;
-everything else runs as your user.
+Linux and macOS work. Most of knit runs as your user. The tun device needs `CAP_NET_ADMIN`
+on Linux and root on macOS, and sessions as other local users need the daemon to run as root.
 
 ## Try it
 
@@ -104,6 +105,7 @@ full setup, including the tun device, macOS and taking over from `[[peer]]` entr
 - [Setting up a network](docs/setup.md): install, invites, access rules, tun, macOS.
 - [How it works](docs/how-it-works.md): keys, NAT traversal, certificates, revocation.
 - [Configuration](docs/config.md): every `config.toml` setting.
+- [Nix](docs/nix.md): the flake, static builds, and NixOS, home-manager and nix-darwin modules.
 
 ## Status
 
