@@ -22,7 +22,7 @@ use anyhow::Result;
 use bytes::Bytes;
 use ipnet::IpNet;
 use iroh::EndpointId;
-use iroh::endpoint::{Connection, ConnectionError, Side};
+use iroh::endpoint::{Connection, ConnectionError, SendDatagramError, Side};
 use meshknit_core::echo::current_path;
 use meshknit_core::framing::{read_frame, write_frame};
 use meshknit_core::policy::{Capability, Policy};
@@ -40,6 +40,8 @@ pub const CLOSE_NOT_ALLOWED: u32 = 0x403;
 pub const CLOSE_DUPLICATE: u32 = 0x409;
 /// Packets held per peer while its connection is being dialed.
 const MAX_QUEUED: usize = 32;
+/// Most packets handled in one go, each way.
+const BATCH: usize = 64;
 
 pub type DialFuture = Pin<Box<dyn Future<Output = Result<Connection>> + Send>>;
 pub type Dialer = Arc<dyn Fn(EndpointId) -> DialFuture + Send + Sync>;
@@ -165,6 +167,10 @@ fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
+fn add(counter: &AtomicU64, n: usize) {
+    counter.fetch_add(n as u64, Ordering::Relaxed);
+}
+
 impl Engine {
     /// Starts moving packets between `from_device`/`to_device` and peers.
     pub fn start(
@@ -187,9 +193,10 @@ impl Engine {
         });
         let weak = Arc::downgrade(&engine);
         let outbound = tokio::spawn(async move {
-            while let Some(packet) = from_device.recv().await {
+            let mut batch = Vec::with_capacity(BATCH);
+            while from_device.recv_many(&mut batch, BATCH).await > 0 {
                 let Some(engine) = weak.upgrade() else { return };
-                engine.outbound(packet);
+                engine.outbound(batch.drain(..));
             }
         });
         engine.lock_tasks().push(outbound);
@@ -197,79 +204,101 @@ impl Engine {
         engine
     }
 
-    /// Routes one packet read from the device.
-    fn outbound(self: &Arc<Self>, packet: Packet) {
-        let Some(addrs) = packet::addrs(&packet) else {
-            return;
-        };
-        if packet::udp_src_port(&packet)
-            .is_some_and(|port| self.config.own_udp_ports.contains(&port))
-        {
-            bump(&self.counters.dropped_loop);
-            return;
+    /// Routes packets read from the device. Consecutive packets for the same peer go out
+    /// together.
+    fn outbound(self: &Arc<Self>, packets: impl Iterator<Item = Packet>) {
+        let mut run = Vec::new();
+        let mut run_peer = None;
+        let table = self.table.read().expect("table lock");
+        for packet in packets {
+            let Some(addrs) = packet::addrs(&packet) else {
+                continue;
+            };
+            if packet::udp_src_port(&packet)
+                .is_some_and(|port| self.config.own_udp_ports.contains(&port))
+            {
+                bump(&self.counters.dropped_loop);
+                continue;
+            }
+            let Some(peer) = table.lookup(addrs.dst) else {
+                bump(&self.counters.dropped_no_route);
+                continue;
+            };
+            if run_peer != Some(peer) {
+                if let Some(prev) = run_peer {
+                    self.send_to(prev, &mut run);
+                }
+                run_peer = Some(peer);
+            }
+            run.push(packet);
         }
-        let Some(peer) = self.table.read().expect("table lock").lookup(addrs.dst) else {
-            bump(&self.counters.dropped_no_route);
-            return;
-        };
-        let conn = self
-            .lock_conns()
-            .get(&peer)
-            .filter(|c| c.close_reason().is_none())
-            .cloned();
-        match conn {
-            Some(conn) => self.send(&conn, packet),
-            None => self.queue_and_dial(peer, Some(packet)),
+        drop(table);
+        if let Some(peer) = run_peer {
+            self.send_to(peer, &mut run);
         }
     }
 
-    fn send(&self, conn: &Connection, packet: Packet) {
+    /// Sends `packets` to `peer`, or queues them and dials it.
+    fn send_to(self: &Arc<Self>, peer: EndpointId, packets: &mut Vec<Packet>) {
+        let conn = self.lock_conns().get(&peer).cloned();
+        match conn {
+            Some(conn) => self.send(&conn, packets.drain(..)),
+            None => {
+                for packet in packets.drain(..) {
+                    self.queue_and_dial(peer, Some(packet));
+                }
+            }
+        }
+    }
+
+    /// Sends packets on `conn` with one call into the connection. If the connection has
+    /// closed, the packets are dropped and the peer dialed again.
+    fn send(self: &Arc<Self>, conn: &Connection, packets: impl ExactSizeIterator<Item = Packet>) {
+        if packets.len() == 0 {
+            return;
+        }
         let Some(max) = self
             .config
             .max_datagram
             .or_else(|| conn.max_datagram_size())
         else {
-            bump(&self.counters.dropped_send);
+            add(&self.counters.dropped_send, packets.len());
             return;
         };
-        let sent = match packet.into_whole(max) {
-            Ok(datagram) => self.send_datagrams(conn, [datagram]),
-            Err(packet) => {
-                let fragments = self
-                    .fragmenter
-                    .lock()
-                    .expect("fragmenter lock")
-                    .split(&packet, max);
-                if fragments.is_empty() {
-                    false
-                } else {
+        let mut datagrams = Vec::with_capacity(packets.len());
+        let mut sent = 0;
+        for packet in packets {
+            match packet.into_whole(max) {
+                Ok(datagram) => datagrams.push(datagram),
+                Err(packet) => {
+                    let fragments = self
+                        .fragmenter
+                        .lock()
+                        .expect("fragmenter lock")
+                        .split(&packet, max);
+                    if fragments.is_empty() {
+                        bump(&self.counters.dropped_send);
+                        continue;
+                    }
                     bump(&self.counters.tx_fragmented);
-                    self.send_datagrams(conn, fragments)
+                    datagrams.extend(fragments);
                 }
             }
-        };
-        if sent {
-            bump(&self.counters.tx_packets);
-        } else {
-            bump(&self.counters.dropped_send);
+            sent += 1;
         }
-    }
-
-    /// Sends `datagrams` in order, stopping at the first that can't be sent. True if all
-    /// were sent.
-    fn send_datagrams(
-        &self,
-        conn: &Connection,
-        datagrams: impl IntoIterator<Item = Bytes>,
-    ) -> bool {
-        for datagram in datagrams {
-            if let Err(e) = conn.send_datagram(datagram) {
-                tracing::debug!("datagram not sent: {e}");
-                return false;
+        match conn.send_many_datagrams(&datagrams) {
+            Ok(queued) => {
+                add(&self.counters.tx_packets, sent);
+                add(&self.counters.tx_datagrams, queued);
             }
-            bump(&self.counters.tx_datagrams);
+            Err(e) => {
+                tracing::debug!("datagrams not sent: {e}");
+                add(&self.counters.dropped_send, sent);
+                if matches!(e, SendDatagramError::ConnectionLost(_)) {
+                    self.queue_and_dial(conn.remote_id(), None);
+                }
+            }
         }
-        true
     }
 
     /// Replaces the peers to route to, and routes to those the policy lets use tun. Closes
@@ -354,9 +383,7 @@ impl Engine {
                     let Some(conn) = engine.lock_conns().get(&peer).cloned() else {
                         return;
                     };
-                    for packet in queued.into_iter().flatten() {
-                        engine.send(&conn, packet);
-                    }
+                    engine.send(&conn, queued.unwrap_or_default().into_iter());
                 }
                 Err(e) => tracing::debug!(peer = %peer.fmt_short(), "tun dial failed: {e:#}"),
             }
@@ -437,11 +464,26 @@ impl Engine {
     async fn read_datagrams(&self, conn: &Connection) {
         let peer = conn.remote_id();
         let mut reassembler = Reassembler::default();
-        while let Ok(datagram) = conn.read_datagram().await {
-            match reassembler.push(datagram, Instant::now()) {
-                Ok(Some(packet)) => self.inbound(peer, packet).await,
-                Ok(None) => {}
-                Err(e) => tracing::debug!(peer = %peer.fmt_short(), "bad datagram: {e}"),
+        let mut datagrams = vec![Bytes::new(); BATCH];
+        let mut packets = Vec::with_capacity(BATCH);
+        while let Ok(n) = conn.read_many_datagrams(&mut datagrams).await {
+            let now = Instant::now();
+            for datagram in &mut datagrams[..n] {
+                match reassembler.push(std::mem::take(datagram), now) {
+                    Ok(Some(packet)) if self.inbound_ok(peer, &packet) => packets.push(packet),
+                    Ok(_) => {}
+                    Err(e) => tracing::debug!(peer = %peer.fmt_short(), "bad datagram: {e}"),
+                }
+            }
+            if packets.is_empty() {
+                continue;
+            }
+            add(&self.counters.rx_packets, packets.len());
+            let Ok(permits) = self.to_device.reserve_many(packets.len()).await else {
+                return;
+            };
+            for (permit, packet) in permits.zip(packets.drain(..)) {
+                permit.send(packet);
             }
         }
     }
@@ -485,9 +527,10 @@ impl Engine {
         added
     }
 
-    async fn inbound(&self, peer: EndpointId, packet: Bytes) {
-        let Some(addrs) = packet::addrs(&packet) else {
-            return;
+    /// Whether a packet from `peer` may be written to the device.
+    fn inbound_ok(&self, peer: EndpointId, packet: &[u8]) -> bool {
+        let Some(addrs) = packet::addrs(packet) else {
+            return false;
         };
         if !self
             .table
@@ -497,15 +540,14 @@ impl Engine {
         {
             tracing::debug!(peer = %peer.fmt_short(), src = %addrs.src, "dropped: source");
             bump(&self.counters.dropped_source);
-            return;
+            return false;
         }
         if !self.destination_ok(peer, addrs.dst) {
             tracing::debug!(peer = %peer.fmt_short(), dst = %addrs.dst, "dropped: destination");
             bump(&self.counters.dropped_destination);
-            return;
+            return false;
         }
-        bump(&self.counters.rx_packets);
-        let _ = self.to_device.send(packet).await;
+        true
     }
 
     fn destination_ok(&self, peer: EndpointId, dst: IpAddr) -> bool {

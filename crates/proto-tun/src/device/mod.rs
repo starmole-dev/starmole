@@ -30,6 +30,8 @@ const OVERLAY_PREFIX: u8 = 48;
 const MAX_READ: usize = MTU as usize + 64;
 /// Size of the buffers packets are read into, many packets each.
 const ARENA: usize = 256 * 1024;
+/// Most packets read or written in one go.
+const BATCH: usize = 64;
 
 pub struct DeviceConfig {
     /// Interface name; the system picks one if `None` (macOS only allows `utunN`).
@@ -93,26 +95,46 @@ pub fn open(
         let device = device.clone();
         tokio::spawn(async move {
             // Packets are read straight into a shared buffer, after HEADROOM spare bytes,
-            // and split off it; a new buffer is allocated when this one runs out.
+            // and split off it; a new buffer is allocated when this one runs out. After
+            // waiting for one packet, whatever else is ready is read too and passed on in
+            // one go.
             let mut arena = BytesMut::new();
+            let mut batch = Vec::with_capacity(BATCH);
             loop {
-                if arena.len() < HEADROOM + MAX_READ {
-                    arena = BytesMut::zeroed(ARENA);
+                while batch.len() < BATCH {
+                    if arena.len() < HEADROOM + MAX_READ {
+                        arena = BytesMut::zeroed(ARENA);
+                    }
+                    let buf = &mut arena[HEADROOM..HEADROOM + MAX_READ];
+                    let n = if batch.is_empty() {
+                        match device.recv(buf).await {
+                            Ok(n) => n,
+                            Err(_) => return,
+                        }
+                    } else {
+                        match device.try_recv(buf) {
+                            Ok(n) => n,
+                            Err(_) => break,
+                        }
+                    };
+                    batch.push(Packet::from_headroom(arena.split_to(HEADROOM + n)));
                 }
-                let Ok(n) = device.recv(&mut arena[HEADROOM..HEADROOM + MAX_READ]).await else {
-                    break;
+                let Ok(permits) = from_device_tx.reserve_many(batch.len()).await else {
+                    return;
                 };
-                let packet = Packet::from_headroom(arena.split_to(HEADROOM + n));
-                if from_device_tx.send(packet).await.is_err() {
-                    break;
+                for (permit, packet) in permits.zip(batch.drain(..)) {
+                    permit.send(packet);
                 }
             }
         })
     };
     let writer = tokio::spawn(async move {
-        while let Some(packet) = to_device_rx.recv().await {
-            if let Err(e) = device.send(&packet).await {
-                tracing::debug!("tun write failed: {e}");
+        let mut batch = Vec::with_capacity(BATCH);
+        while to_device_rx.recv_many(&mut batch, BATCH).await > 0 {
+            for packet in batch.drain(..) {
+                if let Err(e) = device.send(&packet).await {
+                    tracing::debug!("tun write failed: {e}");
+                }
             }
         }
     });
