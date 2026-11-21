@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
+use meshknit_core::audit;
 use meshknit_core::framing::{FrameError, read_frame, write_frame};
 use meshknit_core::policy::{Capability, Policy};
 use serde::{Deserialize, Serialize};
@@ -88,11 +89,19 @@ pub async fn serve(
         }
     };
     write_frame(&mut send, &ForwardReply::Ok).await?;
-    tracing::info!(peer = %peer.fmt_short(), %target, "forward opened");
+    tracing::info!(target: audit::TARGET, event = "forward.open", %peer, %target, "forward opened");
 
     let mut stream = tokio::io::join(recv, send);
     let (up, down) = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await?;
-    tracing::info!(peer = %peer.fmt_short(), %target, up, down, "forward closed");
+    tracing::info!(
+        target: audit::TARGET,
+        event = "forward.close",
+        %peer,
+        %target,
+        up,
+        down,
+        "forward closed"
+    );
     Ok(())
 }
 
@@ -112,7 +121,14 @@ async fn connect_allowed(
         .filter(|addr| policy.authorize(&peer, &Capability::Forward(*addr)))
         .collect();
     if allowed.is_empty() {
-        tracing::warn!(peer = %peer.fmt_short(), host = %request.host, ?addrs, "forward denied");
+        tracing::warn!(
+            target: audit::TARGET,
+            event = "forward.denied",
+            %peer,
+            target = %format_args!("{}:{}", request.host, request.port),
+            ?addrs,
+            "forward denied"
+        );
         return Err(ForwardReply::Denied);
     }
 

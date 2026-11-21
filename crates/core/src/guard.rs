@@ -9,6 +9,7 @@ use iroh::EndpointId;
 use iroh::endpoint::{Accepting, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 
+use crate::audit;
 use crate::policy::Policy;
 
 /// QUIC application close code sent to rejected peers.
@@ -67,7 +68,12 @@ impl<P: ProtocolHandler> ProtocolHandler for Guarded<P> {
         let conn = accepting.await?;
         let peer = conn.remote_id();
         if !self.is_member(peer).await {
-            tracing::warn!(peer = %peer.fmt_short(), "rejected connection from unknown peer");
+            tracing::warn!(
+                target: audit::TARGET,
+                event = "rejected",
+                %peer,
+                "rejected connection from unknown peer"
+            );
             conn.close(CLOSE_NOT_ALLOWED.into(), b"not allowed");
             return Err(AcceptError::from_err(NotAllowed(
                 peer.fmt_short().to_string(),

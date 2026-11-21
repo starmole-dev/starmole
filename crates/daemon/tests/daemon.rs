@@ -4,6 +4,7 @@ use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
 use meshknit_core::config::{Config, ConfigDir};
 use meshknit_core::testing::{bind_with, loopback_addr};
+use meshknit_daemon::audit::Entry;
 use meshknit_daemon::ipc::{self, Request, Response};
 use meshknit_daemon::{Daemon, bind_socket};
 use meshknit_proto_shell::ShellRequest;
@@ -289,4 +290,81 @@ async fn peers_are_found_by_static_addrs() {
     ipc::request(&a.socket, &Request::Reload).await.unwrap();
     let response = ipc::request(&a.socket, &ping("b", 2)).await.unwrap();
     assert!(matches!(response, Response::Pong { .. }), "{response:?}");
+}
+
+/// The connection log entries `node`'s daemon returns.
+async fn log_entries(node: &Node) -> Vec<Entry> {
+    match ipc::request(&node.socket, &Request::Log { limit: 100 })
+        .await
+        .unwrap()
+    {
+        Response::Log(lines) => lines.iter().map(|l| Entry::from_json(l).unwrap()).collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Records connection log events into `node`'s config dir while the guard lives. The
+/// test runtime is single-threaded, so the daemons' tasks see it too.
+fn record_into(node: &Node) -> tracing::subscriber::DefaultGuard {
+    use tracing_subscriber::layer::SubscriberExt;
+    let recorder = meshknit_daemon::audit::Recorder::new(node.dir.path()).layer();
+    tracing::subscriber::set_default(tracing_subscriber::registry().with(recorder))
+}
+
+#[tokio::test]
+async fn shell_sessions_are_logged() {
+    let (a, b) = pair(r#"["shell"]"#).await;
+    let _recording = record_into(&b);
+    let (_, stream) = open_shell_stream(&a.socket).await;
+    let (recv, send) = stream.into_split();
+    let code = session(
+        recv,
+        send,
+        &shell_request("exit 3"),
+        &ClientForwards::none(),
+        &b""[..],
+        Vec::new(),
+        mpsc::channel(1).1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 3);
+
+    let entries = log_entries(&b).await;
+    let a_id = a.daemon.endpoint().id().to_string();
+    let start = entries
+        .iter()
+        .find(|e| e.event == "shell.start")
+        .expect("start");
+    assert_eq!(start.peer.as_deref(), Some(a_id.as_str()));
+    assert_eq!(start.fields["command"], "exit 3");
+    let end = entries
+        .iter()
+        .find(|e| e.event == "shell.end")
+        .expect("end");
+    assert_eq!(end.fields["code"], "3");
+}
+
+#[tokio::test]
+async fn denials_are_logged() {
+    let (a, b) = pair("[]").await;
+    let _recording = record_into(&b);
+    let (_, stream) = open_shell_stream(&a.socket).await;
+    let (recv, send) = stream.into_split();
+    let denied = session(
+        recv,
+        send,
+        &shell_request("true"),
+        &ClientForwards::none(),
+        &b""[..],
+        Vec::new(),
+        mpsc::channel(1).1,
+    )
+    .await;
+    assert!(denied.is_err());
+    let entries = log_entries(&b).await;
+    assert!(
+        entries.iter().any(|e| e.event == "shell.denied"),
+        "{entries:?}"
+    );
 }

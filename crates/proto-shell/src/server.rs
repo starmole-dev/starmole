@@ -8,6 +8,7 @@ use anyhow::{Context, Result, anyhow};
 use iroh::EndpointId;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
+use meshknit_core::audit;
 use meshknit_core::framing::{read_frame, write_frame};
 use meshknit_core::policy::{Capability, Policy};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -70,7 +71,7 @@ where
         .context("stream closed before shell request")?;
 
     if !policy.authorize(&peer, &Capability::Shell) {
-        tracing::warn!(peer = %peer.fmt_short(), "shell denied");
+        tracing::warn!(target: audit::TARGET, event = "shell.denied", %peer, "shell denied");
         write_frame(&mut send, &ShellReply::Denied).await?;
         return Ok(());
     }
@@ -89,16 +90,19 @@ where
             return Err(e);
         }
     };
+    let command = request.command.as_ref().map(|c| c.join(" "));
     write_frame(&mut send, &ShellReply::Ok).await?;
     tracing::info!(
-        peer = %peer.fmt_short(),
+        target: audit::TARGET,
+        event = "shell.start",
+        %peer,
         user = request.user.as_deref(),
-        command = ?request.command,
+        command = command.as_deref(),
         "shell session started"
     );
 
     let code = session.run(recv, &mut send, &channels, channel_out).await?;
-    tracing::info!(peer = %peer.fmt_short(), code, "shell session ended");
+    tracing::info!(target: audit::TARGET, event = "shell.end", %peer, code, "shell session ended");
     Ok(())
 }
 

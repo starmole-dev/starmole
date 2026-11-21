@@ -23,6 +23,7 @@ use bytes::Bytes;
 use ipnet::IpNet;
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, ConnectionError, SendDatagramError, Side};
+use meshknit_core::audit;
 use meshknit_core::echo::current_path;
 use meshknit_core::framing::{read_frame, write_frame};
 use meshknit_core::policy::{Capability, Policy};
@@ -398,7 +399,7 @@ impl Engine {
     pub fn register(self: &Arc<Self>, conn: Connection) {
         let peer = conn.remote_id();
         if !self.config.policy.authorize(&peer, &Capability::Tun) {
-            tracing::warn!(peer = %peer.fmt_short(), "tun denied");
+            tracing::warn!(target: audit::TARGET, event = "tun.denied", %peer, "tun denied");
             conn.close(CLOSE_NOT_ALLOWED.into(), b"tun not allowed");
             return;
         }

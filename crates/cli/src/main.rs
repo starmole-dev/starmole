@@ -1,6 +1,7 @@
 mod certs;
 mod ssh_compat;
 
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -14,10 +15,14 @@ use meshknit_core::echo::{self, Echo};
 use meshknit_core::forward::{LocalForward, SocksListen};
 use meshknit_core::network::NetworkId;
 use meshknit_core::{EndpointId, addr, endpoint, keyfile};
+use meshknit_daemon::audit::Entry;
 use meshknit_daemon::ipc::{self, Request, Response};
 use meshknit_proto_fwd::{forward_connection, socks};
 use meshknit_proto_shell::channels::ClientForwards;
 use tokio::net::{TcpListener, TcpStream};
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Parser)]
 #[command(
@@ -119,6 +124,18 @@ enum Command {
     Reload,
     /// Show peers and connection paths
     Status,
+    /// Show who connected and what they did, newest last
+    Log {
+        /// Only this peer, by name or node id
+        #[arg(long)]
+        peer: Option<String>,
+        /// Only entries newer than this: 30m, 12h, 7d
+        #[arg(long, value_parser = certs::parse_duration)]
+        since: Option<u64>,
+        /// Most entries to show
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Measure round-trip time to a peer and show the path in use
     Ping {
         /// Peer name or node id
@@ -193,20 +210,23 @@ async fn main() -> Result<()> {
     } else {
         "warn"
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| default_level.into()),
-        )
-        .with_writer(std::io::stderr)
-        // Colour codes only belong on a terminal, not in a log file or the journal.
-        .with_ansi(std::io::stderr().is_terminal())
-        .init();
-
     let dir = match cli.config_dir {
         Some(path) => ConfigDir::new(path),
         None => ConfigDir::default_location()?,
     };
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| default_level.into());
+    let stderr = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        // Colour codes only belong on a terminal, not in a log file or the journal.
+        .with_ansi(std::io::stderr().is_terminal())
+        .with_filter(filter);
+    let recorder = matches!(cli.command, Command::Daemon)
+        .then(|| meshknit_daemon::audit::Recorder::new(dir.path()).layer());
+    tracing_subscriber::registry()
+        .with(stderr)
+        .with(recorder)
+        .init();
     let socket = match cli.socket {
         Some(path) => path,
         None => ipc::default_socket_path()?,
@@ -270,6 +290,9 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Status => status(&socket).await,
+        Command::Log { peer, since, limit } => {
+            show_log(&socket, peer.as_deref(), since, limit).await
+        }
         Command::Ping {
             peer,
             count,
@@ -562,6 +585,92 @@ async fn ssh_mode() -> Result<()> {
     std::process::exit(code);
 }
 
+/// How many entries to ask the daemon for before filtering by peer or time.
+const LOG_FETCH: usize = 10_000;
+
+async fn show_log(
+    socket: &Path,
+    peer: Option<&str>,
+    since: Option<u64>,
+    limit: usize,
+) -> Result<()> {
+    let Response::Log(lines) = ipc::request(socket, &Request::Log { limit: LOG_FETCH }).await?
+    else {
+        bail!("unexpected response from daemon");
+    };
+    let names: HashMap<String, String> = match ipc::request(socket, &Request::Status).await? {
+        Response::Status(status) => status
+            .peers
+            .into_iter()
+            .filter_map(|p| Some((p.node.to_string(), p.name?)))
+            .collect(),
+        _ => HashMap::new(),
+    };
+    let name_of = |id: &str| {
+        names
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.chars().take(10).collect())
+    };
+    let cutoff = since.map(|secs| meshknit_core::cert::now().saturating_sub(secs));
+    let shown: Vec<Entry> = lines
+        .iter()
+        .filter_map(|line| Entry::from_json(line).ok())
+        .filter(|e| cutoff.is_none_or(|cutoff| e.time >= cutoff))
+        .filter(|e| {
+            peer.is_none_or(|wanted| {
+                e.peer
+                    .as_deref()
+                    .is_some_and(|id| id == wanted || names.get(id).is_some_and(|n| n == wanted))
+            })
+        })
+        .collect();
+    let shown = &shown[shown.len().saturating_sub(limit)..];
+    if shown.is_empty() {
+        println!("nothing logged");
+        return Ok(());
+    }
+    let who: Vec<String> = shown
+        .iter()
+        .map(|e| e.peer.as_deref().map_or_else(|| "-".into(), name_of))
+        .collect();
+    let width = who.iter().map(String::len).max().unwrap_or(1);
+    for (entry, who) in shown.iter().zip(&who) {
+        println!(
+            "{}  {who:<width$}  {:<14}  {}",
+            local_time(entry.time),
+            entry.event,
+            log_fields(&entry.fields)
+        );
+    }
+    Ok(())
+}
+
+fn local_time(unix: u64) -> String {
+    chrono::DateTime::from_timestamp(unix as i64, 0)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| unix.to_string())
+}
+
+/// `key=value` pairs, quoting values with spaces.
+fn log_fields(fields: &BTreeMap<String, String>) -> String {
+    fields
+        .iter()
+        .map(|(key, value)| {
+            if value.contains(' ') || value.is_empty() {
+                format!("{key}={value:?}")
+            } else {
+                format!("{key}={value}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 async fn status(socket: &Path) -> Result<()> {
     let Response::Status(status) = ipc::request(socket, &Request::Status).await? else {
         bail!("unexpected response from daemon");
@@ -821,6 +930,15 @@ mod tests {
     use iroh::SecretKey;
 
     use super::*;
+
+    #[test]
+    fn log_fields_quote_values_with_spaces() {
+        let fields = BTreeMap::from([
+            ("code".to_string(), "0".to_string()),
+            ("command".to_string(), "ls -l".to_string()),
+        ]);
+        assert_eq!(log_fields(&fields), r#"code=0 command="ls -l""#);
+    }
 
     #[test]
     fn peer_states() {

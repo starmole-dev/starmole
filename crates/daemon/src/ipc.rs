@@ -44,18 +44,33 @@ pub enum Request {
     Join {
         token: String,
     },
+    /// The last `limit` entries of the connection log.
+    Log {
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
     StreamOpened,
-    Pong { rtt_micros: u64, path: String },
+    Pong {
+        rtt_micros: u64,
+        path: String,
+    },
     Status(Box<Status>),
     Reloaded,
     Done,
     Invite(String),
-    Joined { network: NetworkId, name: String },
-    Revoked { node: EndpointId },
+    Joined {
+        network: NetworkId,
+        name: String,
+    },
+    Revoked {
+        node: EndpointId,
+    },
+    /// Connection log entries as JSON ([`crate::audit::Entry::from_json`]), since this
+    /// encoding can't carry their open-ended fields.
+    Log(Vec<String>),
     Error(String),
 }
 

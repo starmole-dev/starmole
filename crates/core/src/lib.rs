@@ -1,6 +1,7 @@
 //! Identity, network IDs, overlay addressing, policy and endpoint setup.
 
 pub mod addr;
+pub mod audit;
 pub mod cert;
 pub mod config;
 pub mod congestion;

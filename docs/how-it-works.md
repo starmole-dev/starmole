@@ -179,6 +179,7 @@ or `/etc/meshknit` for a daemon running as root:
 | `config.toml` | Settings and access rules. See [config.md](config.md). |
 | `cert` | This machine's certificate chain. |
 | `peers` | Certificates and the revocation list learned from other members. |
+| `connections.log` | Who connected and what they did; `knit log` shows it. Moves to `connections.log.1` at 1 MiB. |
 | `network.key` | The network key, on the machine that ran `knit net init`. |
 | `issuer.cert` | An issuer certificate, on a machine the network key delegated to. |
 | `issuer` | Open invites, issued names and the revocation list, on issuers. |

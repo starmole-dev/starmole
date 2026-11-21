@@ -581,12 +581,25 @@ impl Service {
         };
         let reply = match result {
             Ok(chain) => {
-                tracing::info!(node = %node.fmt_short(), name = chain.name(), "issued certificate");
+                tracing::info!(
+                    target: crate::audit::TARGET,
+                    event = "enroll.issued",
+                    peer = %node,
+                    name = chain.name(),
+                    "issued certificate"
+                );
                 Reply::Enrolled(Box::new(chain))
             }
             Err(e) => {
-                tracing::info!(node = %node.fmt_short(), "refused enrollment: {e:#}");
-                Reply::Refused(format!("{e:#}"))
+                let reason = format!("{e:#}");
+                tracing::info!(
+                    target: crate::audit::TARGET,
+                    event = "enroll.refused",
+                    peer = %node,
+                    reason = reason.as_str(),
+                    "refused enrollment"
+                );
+                Reply::Refused(reason)
             }
         };
         write_frame(&mut send, &reply).await?;

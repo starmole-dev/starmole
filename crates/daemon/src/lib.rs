@@ -2,6 +2,7 @@
 //! streams for the local CLI over a Unix socket.
 
 mod accept;
+pub mod audit;
 mod enrollment;
 mod forwards;
 pub mod ipc;
@@ -452,6 +453,14 @@ impl Inner {
             Request::Revoke { node } => Ok(Response::Revoked {
                 node: self.issuer.revoke(&node)?,
             }),
+            Request::Log { limit } => {
+                let dir = self.dir.path().to_path_buf();
+                let entries =
+                    tokio::task::spawn_blocking(move || audit::read(&dir, limit)).await??;
+                Ok(Response::Log(
+                    entries.iter().map(audit::Entry::to_json).collect(),
+                ))
+            }
         }
     }
 
@@ -788,7 +797,8 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
         | Request::TunDown
         | Request::Invite(_)
         | Request::Revoke { .. }
-        | Request::Join { .. } => false,
+        | Request::Join { .. }
+        | Request::Log { .. } => false,
     };
     looks_only
         || uid == 0
@@ -846,7 +856,9 @@ mod tests {
         for looks in [&Request::Status, &ping] {
             assert!(permitted(looks, stranger, daemon, &[]), "anyone may look");
         }
-        for changes in [&open, &Request::Reload, &Request::TunUp] {
+        // The connection log says who connected, so it's not for everyone either.
+        let log = Request::Log { limit: 10 };
+        for changes in [&open, &Request::Reload, &Request::TunUp, &log] {
             assert!(!permitted(changes, stranger, daemon, &operators));
             assert!(permitted(changes, 0, daemon, &[]), "root");
             assert!(permitted(changes, daemon, daemon, &[]), "the daemon's user");

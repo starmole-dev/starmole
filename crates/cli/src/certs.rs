@@ -394,7 +394,7 @@ pub(crate) fn human(secs: u64) -> String {
 }
 
 /// `30d`, `12h`, `15m`, `45s` or plain seconds.
-fn parse_duration(text: &str) -> Result<u64, String> {
+pub(crate) fn parse_duration(text: &str) -> Result<u64, String> {
     let (number, unit) = match text.char_indices().last() {
         Some((i, c)) if c.is_ascii_alphabetic() => (&text[..i], Some(c)),
         _ => (text, None),

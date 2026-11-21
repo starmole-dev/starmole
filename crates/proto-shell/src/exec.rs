@@ -15,6 +15,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
+use meshknit_core::audit;
 use meshknit_core::framing::{read_frame, write_frame};
 use meshknit_core::policy::{Capability, Policy};
 use serde::{Deserialize, Serialize};
@@ -120,7 +121,7 @@ where
         .context("stream closed before exec request")?;
 
     if !policy.authorize(&peer, &Capability::Exec) {
-        tracing::warn!(peer = %peer.fmt_short(), "exec denied");
+        tracing::warn!(target: audit::TARGET, event = "exec.denied", %peer, "exec denied");
         write_frame(&mut send, &ShellReply::Denied).await?;
         return Ok(());
     }
@@ -162,11 +163,14 @@ where
             return Err(e.into());
         }
     };
+    let command = request.command.join(" ");
     write_frame(&mut send, &ShellReply::Ok).await?;
     tracing::info!(
-        peer = %peer.fmt_short(),
+        target: audit::TARGET,
+        event = "exec.start",
+        %peer,
         user = request.user.as_deref(),
-        command = ?request.command,
+        command = command.as_str(),
         "exec started"
     );
 
@@ -206,7 +210,7 @@ where
 
     let code = exit_code.expect("loop only ends after exit");
     write_frame(&mut send, &ExecServerFrame::Exit(code)).await?;
-    tracing::info!(peer = %peer.fmt_short(), code, "exec ended");
+    tracing::info!(target: audit::TARGET, event = "exec.end", %peer, code, "exec ended");
     Ok(())
 }
 
