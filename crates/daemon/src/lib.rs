@@ -754,10 +754,11 @@ async fn splice(
 }
 
 /// Binds the CLI socket, replacing a stale socket from a previous run. It's private to
-/// the daemon's user, or, for a daemon running as root, open to every local user, who
-/// may each do what [`permitted`] allows.
+/// the daemon's user, or, for a system daemon (one running as root, or one bound to
+/// [`ipc::SYSTEM_SOCKET`] as a service user), open to every local user, who may each do
+/// what [`permitted`] allows.
 pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
-    let shared = meshknit_core::is_root();
+    let shared = meshknit_core::is_root() || path == Path::new(ipc::SYSTEM_SOCKET);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let mode = if shared { 0o755 } else { 0o700 };

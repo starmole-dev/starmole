@@ -90,15 +90,19 @@ impl ConfigDir {
     }
 
     /// Sets `[network] id` and `issuer` in `config.toml`, keeping the rest of the file
-    /// as it is. Fails if the file names another network.
+    /// as it is. Fails if the file names another network. Leaves the file alone when it
+    /// already says this, so a read-only config (from Nix, say) can name the network.
     pub fn join_network(&self, network: NetworkId, issuer: EndpointId) -> Result<()> {
         let path = self.config_file();
-        let text = match std::fs::read_to_string(&path) {
+        let current = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let text = set_network(&text, network, issuer)?;
+        let text = set_network(&current, network, issuer)?;
+        if text == current {
+            return Ok(());
+        }
         std::fs::create_dir_all(&self.0)?;
         std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
     }
@@ -955,6 +959,24 @@ mod tests {
         assert_eq!(c.network.id, Some(net));
         assert_eq!(c.network.issuer, Some(issuer));
         assert_eq!(c.peers.len(), 1);
+    }
+
+    #[test]
+    fn join_network_leaves_a_config_naming_it_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (net, issuer) = (NetworkId::new(node()), node());
+        let dir = tempfile::tempdir().unwrap();
+        let cd = ConfigDir::new(dir.path());
+        let text = format!("[network]\nid = \"{net}\"\nissuer = \"{issuer}\"\n");
+        std::fs::write(cd.config_file(), &text).unwrap();
+        let readonly = std::fs::Permissions::from_mode(0o444);
+        std::fs::set_permissions(cd.config_file(), readonly).unwrap();
+        cd.join_network(net, issuer).unwrap();
+        assert_eq!(std::fs::read_to_string(cd.config_file()).unwrap(), text);
+        // A different issuer still means a write, which fails on the read-only file.
+        let other = node();
+        assert!(cd.join_network(net, other).is_err());
     }
 
     #[test]
