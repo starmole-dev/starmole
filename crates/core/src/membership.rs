@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 use crate::cert::{self, Chain, RevocationList, Revocations};
 use crate::framing::{read_frame, write_frame};
 use crate::guard::Admission;
+use crate::identity::Credential;
 use crate::keyfile;
 use crate::network::NetworkId;
 use crate::policy::CertCache;
@@ -296,7 +297,7 @@ impl Membership {
     fn known(&self) -> Option<Known> {
         let state = self.0.state.read().expect("membership lock poisoned");
         let state = state.as_ref()?;
-        let mut chains = self.0.certs.chains();
+        let mut chains = self.chains();
         chains.push(state.own.clone()?);
         Some(state.known(chains))
     }
@@ -321,7 +322,7 @@ impl Membership {
                 let subject = chain.member.body.subject;
                 if subject != me {
                     let _ = self.0.certs.insert(
-                        chain,
+                        Credential::Chain(chain),
                         &state.network,
                         &subject,
                         now,
@@ -339,6 +340,16 @@ impl Membership {
         } else {
             self.save_if_changed();
         }
+    }
+
+    /// The certificate chains held, which is what the sync protocol carries.
+    fn chains(&self) -> Vec<Chain> {
+        self.0
+            .certs
+            .credentials()
+            .iter()
+            .filter_map(|c| c.chain().cloned())
+            .collect()
     }
 
     fn revalidate(&self) {
@@ -374,7 +385,7 @@ impl Membership {
         let known = {
             let state = self.0.state.read().expect("membership lock poisoned");
             let Some(state) = state.as_ref() else { return };
-            state.known(self.0.certs.chains())
+            state.known(self.chains())
         };
         let bytes = postcard::to_stdvec(&known).expect("known chains always serialize");
         match keyfile::write_private(path, &bytes) {
@@ -418,9 +429,13 @@ impl Membership {
             .as_ref()
             .context("network removed meanwhile")?
             .revocations;
-        self.0
-            .certs
-            .insert(chain, &network, &peer, cert::now(), revocations)?;
+        self.0.certs.insert(
+            Credential::Chain(chain),
+            &network,
+            &peer,
+            cert::now(),
+            revocations,
+        )?;
         Ok(())
     }
 
@@ -451,7 +466,7 @@ impl Membership {
             return Reply::Refused("another network".into());
         }
         match self.0.certs.insert(
-            hello.chain,
+            Credential::Chain(hello.chain),
             &state.network,
             &peer,
             cert::now(),
@@ -620,7 +635,7 @@ mod tests {
         }
 
         fn knows(&self, other: &Node) -> bool {
-            self.membership.0.certs.chain(&other.id()).is_some()
+            self.membership.0.certs.credential(&other.id()).is_some()
         }
 
         fn reach(&self, other: &Node) {
@@ -719,12 +734,12 @@ mod tests {
         let endpoint = bind_with(home.key.clone()).await;
         let again = Membership::new(endpoint, Arc::default(), Some(dir.path().join("home")));
         again.configure(Some(net.id), None);
-        assert!(again.0.certs.chain(&work.id()).is_some());
-        assert!(again.0.certs.chain(&gone.public()).is_none());
+        assert!(again.0.certs.credential(&work.id()).is_some());
+        assert!(again.0.certs.credential(&gone.public()).is_none());
         assert_eq!(again.revocations().unwrap().body.serial, 1);
 
         // Configured for another network, nothing carries over.
         again.configure(Some(Net::new().id), None);
-        assert!(again.0.certs.chains().is_empty());
+        assert!(again.0.certs.credentials().is_empty());
     }
 }

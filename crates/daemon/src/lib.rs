@@ -653,7 +653,7 @@ impl Inner {
     fn cert_name(&self, peer: &EndpointId) -> Option<String> {
         self.policy
             .cache
-            .with_member(peer, cert::now(), |member| member.name.clone())
+            .with_identity(peer, cert::now(), |identity| identity.name.clone())
     }
 
     /// Open connections to peers, dialed or accepted. Prunes closed ones.

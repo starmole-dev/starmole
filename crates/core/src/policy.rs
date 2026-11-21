@@ -9,9 +9,10 @@ use ipnet::IpNet;
 use tokio::sync::watch;
 
 use crate::EndpointId;
-use crate::cert::{self, CertError, Chain, MAX_SKEW, Member, Revocations};
+use crate::cert::{self, CertError, MAX_SKEW, Revocations};
 use crate::config::{AllowRule, CapName, Config, Selector};
 use crate::forward::ExposeRule;
+use crate::identity::{Credential, Identity, Verified};
 use crate::network::NetworkId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,17 +114,22 @@ impl Policy for AllowlistPolicy {
     }
 }
 
-struct Verified {
-    chain: Chain,
-    member: Member,
-    /// When the earliest cert in the chain expires.
-    not_after: u64,
+/// A peer's credential and what verifying it gave.
+struct Held {
+    credential: Credential,
+    verified: Verified,
 }
 
-/// Peers' verified certificate chains, by node.
+impl Held {
+    fn valid_at(&self, now: u64) -> bool {
+        now <= self.verified.not_after.saturating_add(MAX_SKEW)
+    }
+}
+
+/// Peers' verified credentials, by node.
 pub struct CertCache {
-    held: RwLock<HashMap<EndpointId, Verified>>,
-    /// Bumped whenever the set of chains changes.
+    held: RwLock<HashMap<EndpointId, Held>>,
+    /// Bumped whenever the set of credentials changes.
     changed: watch::Sender<u64>,
 }
 
@@ -145,84 +151,80 @@ impl Debug for CertCache {
 }
 
 impl CertCache {
-    /// Verifies `chain` for `peer` and remembers it, unless the chain held for `peer` was
-    /// issued later.
+    /// Verifies `credential` for `peer` and remembers it, unless the one held for `peer`
+    /// was issued later.
     pub fn insert(
         &self,
-        chain: Chain,
+        credential: Credential,
         network: &NetworkId,
         peer: &EndpointId,
         now: u64,
         revocations: &Revocations,
-    ) -> Result<Member, CertError> {
-        let member = chain.verify(network, peer, now, revocations)?.clone();
-        let not_after = chain
-            .issuer
-            .iter()
-            .map(|issuer| issuer.body.not_after)
-            .fold(chain.member.body.not_after, u64::min);
-        let verified = Verified {
-            chain,
-            member: member.clone(),
-            not_after,
-        };
+    ) -> Result<Identity, CertError> {
+        let verified = credential.verify(network, peer, now, revocations)?;
+        let identity = verified.identity.clone();
         let mut held = self.write();
         let keep_held = held.get(peer).is_some_and(|old| {
-            old.chain == verified.chain
-                || old.chain.member.body.not_before > verified.chain.member.body.not_before
+            old.credential == credential || old.credential.issued() > credential.issued()
         });
         if !keep_held {
-            held.insert(*peer, verified);
+            held.insert(
+                *peer,
+                Held {
+                    credential,
+                    verified,
+                },
+            );
             self.bump();
         }
-        Ok(member)
+        Ok(identity)
     }
 
-    /// Runs `f` on `peer`'s claims, if it has a chain that hasn't expired at `now`.
-    pub fn with_member<T>(
+    /// Runs `f` on `peer`'s identity, if it has a credential that hasn't expired at `now`.
+    pub fn with_identity<T>(
         &self,
         peer: &EndpointId,
         now: u64,
-        f: impl FnOnce(&Member) -> T,
+        f: impl FnOnce(&Identity) -> T,
     ) -> Option<T> {
         let held = self.read();
-        let verified = held.get(peer)?;
-        (now <= verified.not_after.saturating_add(MAX_SKEW)).then(|| f(&verified.member))
+        let entry = held.get(peer).filter(|h| h.valid_at(now))?;
+        Some(f(&entry.verified.identity))
     }
 
-    /// The node holding a valid chain with member name `name`, if any.
+    /// The node holding a valid credential with name `name`, if any.
     pub fn find_name(&self, name: &str, now: u64) -> Option<EndpointId> {
         self.read()
             .iter()
-            .find(|(_, v)| v.member.name == name && now <= v.not_after.saturating_add(MAX_SKEW))
+            .find(|(_, h)| h.verified.identity.name == name && h.valid_at(now))
             .map(|(peer, _)| *peer)
     }
 
-    /// `peer`'s chain, for handing on to others.
-    pub fn chain(&self, peer: &EndpointId) -> Option<Chain> {
-        self.read().get(peer).map(|v| v.chain.clone())
+    /// `peer`'s credential, for handing on to others.
+    pub fn credential(&self, peer: &EndpointId) -> Option<Credential> {
+        self.read().get(peer).map(|h| h.credential.clone())
     }
 
-    /// Every chain held, for saving and handing on.
-    pub fn chains(&self) -> Vec<Chain> {
-        self.read().values().map(|v| v.chain.clone()).collect()
+    /// Every credential held, for saving and handing on.
+    pub fn credentials(&self) -> Vec<Credential> {
+        self.read().values().map(|h| h.credential.clone()).collect()
     }
 
-    /// Nodes with a chain valid at `now`, and their claims.
-    pub fn members(&self, now: u64) -> Vec<(EndpointId, Member)> {
+    /// Nodes with a credential valid at `now`, and their identities.
+    pub fn members(&self, now: u64) -> Vec<(EndpointId, Identity)> {
         self.read()
             .iter()
-            .filter(|(_, v)| now <= v.not_after.saturating_add(MAX_SKEW))
-            .map(|(peer, v)| (*peer, v.member.clone()))
+            .filter(|(_, h)| h.valid_at(now))
+            .map(|(peer, h)| (*peer, h.verified.identity.clone()))
             .collect()
     }
 
-    /// Notified with a new version whenever chains are added, replaced or dropped.
+    /// Notified with a new version whenever credentials are added, replaced or dropped.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }
 
-    /// Forgets every chain.
+    /// Forgets every credential.
     pub fn clear(&self) {
         let mut held = self.write();
         if !held.is_empty() {
@@ -231,17 +233,12 @@ impl CertCache {
         }
     }
 
-    /// Drops chains that no longer verify, after a revocation list or the network
+    /// Drops credentials that no longer verify, after a revocation list or the network
     /// changed.
     pub fn revalidate(&self, network: &NetworkId, now: u64, revocations: &Revocations) {
         let mut held = self.write();
         let before = held.len();
-        held.retain(|peer, verified| {
-            verified
-                .chain
-                .verify(network, peer, now, revocations)
-                .is_ok()
-        });
+        held.retain(|peer, h| h.credential.verify(network, peer, now, revocations).is_ok());
         if held.len() != before {
             self.bump();
         }
@@ -251,22 +248,22 @@ impl CertCache {
         self.changed.send_modify(|version| *version += 1);
     }
 
-    fn read(&self) -> RwLockReadGuard<'_, HashMap<EndpointId, Verified>> {
+    fn read(&self) -> RwLockReadGuard<'_, HashMap<EndpointId, Held>> {
         self.held.read().expect("cert cache lock poisoned")
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, HashMap<EndpointId, Verified>> {
+    fn write(&self) -> RwLockWriteGuard<'_, HashMap<EndpointId, Held>> {
         self.held.write().expect("cert cache lock poisoned")
     }
 }
 
 impl Selector {
-    fn matches(&self, peer: &EndpointId, member: &Member) -> bool {
+    fn matches(&self, peer: &EndpointId, identity: &Identity) -> bool {
         match self {
-            Selector::Tag(tag) => member.tags.contains(tag),
-            Selector::Group(group) => member.groups.contains(group),
-            Selector::User(user) => member.user.as_ref() == Some(user),
-            Selector::Name(name) => member.name == *name,
+            Selector::Tag(tag) => identity.tags.contains(tag),
+            Selector::Group(group) => identity.groups.contains(group),
+            Selector::User(user) => identity.user.as_ref() == Some(user),
+            Selector::Name(name) => identity.name == *name,
             Selector::Node(node) => node == peer,
         }
     }
@@ -295,15 +292,18 @@ impl CertPolicy {
 
 impl Policy for CertPolicy {
     fn is_member(&self, peer: &EndpointId) -> bool {
-        self.certs.with_member(peer, cert::now(), |_| ()).is_some()
+        self.certs
+            .with_identity(peer, cert::now(), |_| ())
+            .is_some()
     }
 
     fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
         self.certs
-            .with_member(peer, cert::now(), |member| {
+            .with_identity(peer, cert::now(), |identity| {
                 let has = |c: CapName| {
                     self.rules.iter().any(|rule| {
-                        rule.caps.contains(&c) && rule.from.iter().any(|s| s.matches(peer, member))
+                        rule.caps.contains(&c)
+                            && rule.from.iter().any(|s| s.matches(peer, identity))
                     })
                 };
                 grants(has, cap, &self.expose, &self.routes)
@@ -313,11 +313,11 @@ impl Policy for CertPolicy {
 
     fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String> {
         self.certs
-            .with_member(peer, cert::now(), |member| {
+            .with_identity(peer, cert::now(), |identity| {
                 let matching = self
                     .rules
                     .iter()
-                    .filter(|rule| rule.from.iter().any(|s| s.matches(peer, member)))
+                    .filter(|rule| rule.from.iter().any(|s| s.matches(peer, identity)))
                     .map(|rule| (&rule.caps[..], &rule.users[..]));
                 users_granted(matching, cap)
             })
@@ -477,7 +477,9 @@ mod tests {
 
     mod certs {
         use super::*;
-        use crate::cert::{Cert, CertBody, Claims, RevocationBody, RevocationList, Revoked};
+        use crate::cert::{
+            Cert, CertBody, Chain, Claims, Member, RevocationBody, RevocationList, Revoked,
+        };
 
         struct Net {
             key: SecretKey,
@@ -517,7 +519,7 @@ mod tests {
             let chain = chain(net, node, member, now - 60, 86_400);
             let revocations = Revocations::new(net.id);
             net.certs
-                .insert(chain, &net.id, &node, now, &revocations)
+                .insert(Credential::Chain(chain), &net.id, &node, now, &revocations)
                 .unwrap();
             node
         }
@@ -555,15 +557,21 @@ mod tests {
             let older = chain(&net, node, named("old"), now - 20, 3_600);
 
             net.certs
-                .insert(newer.clone(), &net.id, &node, now, &revocations)
+                .insert(
+                    Credential::Chain(newer.clone()),
+                    &net.id,
+                    &node,
+                    now,
+                    &revocations,
+                )
                 .unwrap();
             assert!(changes.has_changed().unwrap());
             changes.mark_unchanged();
             net.certs
-                .insert(older, &net.id, &node, now, &revocations)
+                .insert(Credential::Chain(older), &net.id, &node, now, &revocations)
                 .unwrap();
             net.certs
-                .insert(newer, &net.id, &node, now, &revocations)
+                .insert(Credential::Chain(newer), &net.id, &node, now, &revocations)
                 .unwrap();
             assert!(!changes.has_changed().unwrap());
             assert_eq!(net.certs.find_name("new", now), Some(node));
@@ -709,7 +717,13 @@ mod tests {
             let hour_ago = cert::now() - 3_600 - MAX_SKEW;
             let chain = chain(&net, node, tagged(&["server"]), hour_ago - 60, 120);
             net.certs
-                .insert(chain, &net.id, &node, hour_ago, &Revocations::new(net.id))
+                .insert(
+                    Credential::Chain(chain),
+                    &net.id,
+                    &node,
+                    hour_ago,
+                    &Revocations::new(net.id),
+                )
                 .unwrap();
             let p = policy(
                 &net,
@@ -726,11 +740,16 @@ mod tests {
             let chain = chain(&other, node, tagged(&[]), cert::now() - 60, 3_600);
             let revocations = Revocations::new(net.id);
             assert_eq!(
-                net.certs
-                    .insert(chain, &net.id, &node, cert::now(), &revocations),
+                net.certs.insert(
+                    Credential::Chain(chain),
+                    &net.id,
+                    &node,
+                    cert::now(),
+                    &revocations
+                ),
                 Err(CertError::WrongNetwork)
             );
-            assert!(net.certs.chain(&node).is_none());
+            assert!(net.certs.credential(&node).is_none());
         }
 
         #[test]
@@ -747,8 +766,8 @@ mod tests {
                 .update(RevocationList::sign(body, &net.key).unwrap())
                 .unwrap();
             net.certs.revalidate(&net.id, cert::now(), &revocations);
-            assert!(net.certs.chain(&kept).is_some());
-            assert!(net.certs.chain(&revoked).is_none());
+            assert!(net.certs.credential(&kept).is_some());
+            assert!(net.certs.credential(&revoked).is_none());
             let p = policy(&net, "");
             assert!(p.is_member(&kept));
             assert!(!p.is_member(&revoked));

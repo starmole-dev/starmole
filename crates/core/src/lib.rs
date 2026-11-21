@@ -12,6 +12,7 @@ pub mod forward;
 pub mod framing;
 pub mod guard;
 pub mod hex;
+pub mod identity;
 pub mod keyfile;
 pub mod membership;
 pub mod network;
