@@ -73,6 +73,8 @@ enum Command {
         /// The invite, or - for stdin
         token: String,
     },
+    /// Get this node a credential from `[credential] helper` and install it
+    Login,
     /// This node's certificate
     Cert {
         #[command(subcommand)]
@@ -240,7 +242,7 @@ async fn main() -> Result<()> {
         Command::Init => init(&dir),
         Command::Id { ssh: false } => id(&dir, &socket).await,
         Command::Id { ssh: true } => {
-            let node = load_identity(&dir)?.public();
+            let node = this_node(&dir, &socket).await?.id;
             println!(
                 "{}",
                 meshknit_core::sshcert::openssh_public_key(&node, "knit")
@@ -256,7 +258,8 @@ async fn main() -> Result<()> {
         Command::Net {
             command: NetCommand::SignIssuer(args),
         } => certs::sign_issuer(&dir, args),
-        Command::Cert { command } => certs::run(&dir, command),
+        Command::Cert { command } => certs::run(&dir, &socket, command).await,
+        Command::Login => certs::login(&dir, &socket).await,
         Command::Invite(args) => certs::invite(&socket, args).await,
         Command::Join { token } => certs::join(&socket, &token).await,
         Command::Revoke { node } => certs::revoke(&socket, &node).await,
@@ -347,16 +350,40 @@ fn load_identity(dir: &ConfigDir) -> Result<iroh::SecretKey> {
     keyfile::read(&path)
 }
 
-/// Prints this node's id. Without an identity of its own, as for a user next to a daemon
-/// running as root, it asks the daemon.
-async fn id(dir: &ConfigDir, socket: &Path) -> Result<()> {
-    let (node, network) = match load_identity(dir) {
-        Ok(key) => (key.public(), dir.load_config()?.network.id),
+/// This node, as far as this process can tell.
+struct ThisNode {
+    id: EndpointId,
+    network: Option<NetworkId>,
+    /// Whether its identity is in the config directory, so files there are this process's
+    /// to write.
+    local: bool,
+}
+
+/// This node's id and network. Without an identity of its own, as for a user next to a
+/// daemon running as root, it asks the daemon.
+async fn this_node(dir: &ConfigDir, socket: &Path) -> Result<ThisNode> {
+    match load_identity(dir) {
+        Ok(key) => Ok(ThisNode {
+            id: key.public(),
+            network: dir.load_config()?.network.id,
+            local: true,
+        }),
         Err(e) => match ipc::request(socket, &Request::Status).await {
-            Ok(Response::Status(status)) => (status.node, status.network),
-            _ => return Err(e),
+            Ok(Response::Status(status)) => Ok(ThisNode {
+                id: status.node,
+                network: status.network,
+                local: false,
+            }),
+            _ => Err(e),
         },
-    };
+    }
+}
+
+/// Prints this node's id, network and overlay address.
+async fn id(dir: &ConfigDir, socket: &Path) -> Result<()> {
+    let ThisNode {
+        id: node, network, ..
+    } = this_node(dir, socket).await?;
     println!("node    {node}");
     match network {
         Some(net) => {

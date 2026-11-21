@@ -41,6 +41,7 @@ network's key signs, so adding a machine doesn't mean editing every other machin
 - Access rules by tag, group, user or name: `[[allow]] from = ["tag:admin"] caps = ["shell"]`.
 - Your SSH certificate authority works too: Vault, step-ca or `ssh-keygen -s` can sign a
   machine's knit key, and machines that list the CA accept it, with rules by principal.
+  `knit login` runs your signing command and installs the result.
 - `knit log` lists who connected and what they did: shells and commands with the user and exit
   code, forwards and denials. The daemon's own log (journald) gets the same events.
 
@@ -110,6 +111,8 @@ full setup, including the tun device, macOS and taking over from `[[peer]]` entr
 - [How it works](docs/how-it-works.md): keys, NAT traversal, certificates, revocation.
 - [Configuration](docs/config.md): every `config.toml` setting.
 - [Nix](docs/nix.md): the flake, static builds, and NixOS, home-manager and nix-darwin modules.
+- [Extending knit](docs/extending.md): where other programs plug in, like credential helpers for
+  `knit login`.
 
 ## Status
 

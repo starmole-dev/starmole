@@ -140,6 +140,8 @@ pub struct Config {
     pub allow: Vec<AllowRule>,
     #[serde(default)]
     pub daemon: DaemonConfig,
+    #[serde(default)]
+    pub credential: CredentialConfig,
 }
 
 impl Config {
@@ -402,6 +404,15 @@ pub struct DaemonConfig {
     /// as. Anyone else may only ask for its status.
     #[serde(default)]
     pub operators: Vec<String>,
+}
+
+/// How this node gets its own credential.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialConfig {
+    /// A command `knit login` runs with this node's key as an OpenSSH public key on stdin,
+    /// printing a credential `knit cert install` takes.
+    pub helper: Option<String>,
 }
 
 /// What this node lets peers with the `forward` cap reach.

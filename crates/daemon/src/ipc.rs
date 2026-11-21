@@ -48,6 +48,10 @@ pub enum Request {
     Log {
         limit: usize,
     },
+    /// Install a credential for this node, as `knit cert install` would, and use it.
+    Install {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +75,10 @@ pub enum Response {
     /// Connection log entries as JSON ([`crate::audit::Entry::from_json`]), since this
     /// encoding can't carry their open-ended fields.
     Log(Vec<String>),
+    /// Where the credential was installed.
+    Installed {
+        path: String,
+    },
     Error(String),
 }
 

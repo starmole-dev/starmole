@@ -29,6 +29,7 @@ use meshknit_core::enroll;
 use meshknit_core::framing::{read_frame, write_frame};
 use meshknit_core::guard::{CLOSE_NOT_ALLOWED, Guarded};
 use meshknit_core::identity::Credential;
+use meshknit_core::install;
 use meshknit_core::membership::{self, Membership, SyncHandler, SyncTask};
 use meshknit_core::network::NetworkId;
 use meshknit_core::policy::{AllowlistPolicy, Capability, CertCache, CertPolicy, Policy};
@@ -488,6 +489,14 @@ impl Inner {
                     entries.iter().map(audit::Entry::to_json).collect(),
                 ))
             }
+            Request::Install { text } => {
+                let network = self.dir.load_config()?.network.id;
+                let (_, path) = install::install(&self.dir, &text, &self.endpoint.id(), network)?;
+                self.reload().await?;
+                Ok(Response::Installed {
+                    path: path.display().to_string(),
+                })
+            }
         }
     }
 
@@ -829,7 +838,8 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
         | Request::Invite(_)
         | Request::Revoke { .. }
         | Request::Join { .. }
-        | Request::Log { .. } => false,
+        | Request::Log { .. }
+        | Request::Install { .. } => false,
     };
     looks_only
         || uid == 0
@@ -889,7 +899,10 @@ mod tests {
         }
         // The connection log says who connected, so it's not for everyone either.
         let log = Request::Log { limit: 10 };
-        for changes in [&open, &Request::Reload, &Request::TunUp, &log] {
+        let install = Request::Install {
+            text: String::new(),
+        };
+        for changes in [&open, &Request::Reload, &Request::TunUp, &log, &install] {
             assert!(!permitted(changes, stranger, daemon, &operators));
             assert!(permitted(changes, 0, daemon, &[]), "root");
             assert!(permitted(changes, daemon, daemon, &[]), "the daemon's user");

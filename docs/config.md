@@ -115,6 +115,12 @@ socks = "1080"
 |---|---|
 | `operators` | Local users who may use and change the daemon, besides root and the user it runs as. Only matters for a daemon running as root, whose socket every local user can reach: anyone else may only run `knit status` and `knit ping`. |
 
+## `[credential]`
+
+| Key | What |
+|---|---|
+| `helper` | A command `knit login` runs, with `sh -c`, to get this machine a credential. It gets the machine's key as an OpenSSH public key on stdin and `KNIT_NODE_ID` and `KNIT_NETWORK` in its environment, and prints anything `knit cert install` takes. See [setup](setup.md#signing-in-with-a-credential-helper). |
+
 ## Environment
 
 | Variable | What |

@@ -1,19 +1,24 @@
-//! `knit net sign`, `knit net sign-issuer`, `knit invite`, `knit join`, `knit revoke`, `knit cert install` and `knit cert show`.
+//! `knit net sign`, `knit net sign-issuer`, `knit invite`, `knit join`, `knit revoke`, `knit login`, `knit cert install` and `knit cert show`.
 
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::Path;
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use ipnet::IpNet;
 use meshknit_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member, Revocations};
-use meshknit_core::config::ConfigDir;
+use meshknit_core::config::{ConfigDir, SYSTEM_CONFIG_DIR};
 use meshknit_core::enroll::InviteSpec;
+use meshknit_core::install::{self, Installed};
 use meshknit_core::network::NetworkId;
-use meshknit_core::sshcert::SshCert;
+use meshknit_core::sshcert::{SshCert, openssh_public_key};
 use meshknit_core::{EndpointId, SecretKey, keyfile};
 use meshknit_daemon::ipc::{self, Request, Response};
+use tokio::io::AsyncWriteExt;
+
+use crate::ThisNode;
 
 /// What a member certificate says about a node.
 #[derive(Args)]
@@ -231,49 +236,102 @@ pub fn sign_issuer(dir: &ConfigDir, args: SignIssuerArgs) -> Result<()> {
     Ok(())
 }
 
-pub fn run(dir: &ConfigDir, command: CertCommand) -> Result<()> {
+pub async fn run(dir: &ConfigDir, socket: &Path, command: CertCommand) -> Result<()> {
     match command {
-        CertCommand::Install { cert } => install(dir, &cert),
+        CertCommand::Install { cert } => {
+            let text = read_arg(&cert)?;
+            let node = super::this_node(dir, socket).await?;
+            install_text(dir, socket, &node, &text).await
+        }
         CertCommand::Show { cert } => show(dir, cert.as_deref()),
     }
 }
 
-fn install(dir: &ConfigDir, text: &str) -> Result<()> {
-    let text = read_arg(text)?;
-    let me = super::load_identity(dir)?.public();
-    if SshCert::looks_like(&text) {
-        return install_ssh(dir, &text, &me);
-    }
-    let network = dir
-        .load_config()?
-        .network
-        .id
-        .context("set [network] id in config.toml before installing a certificate")?;
-    if text.trim_start().starts_with(cert::ISSUER_TEXT_PREFIX) {
-        let cert = Cert::from_issuer_text(&text)?;
-        cert.verify_issuer(&network, &me, cert::now())
-            .context("the issuer certificate doesn't verify for this node and network")?;
-        let path = dir.issuer_cert();
-        std::fs::write(&path, format!("{}\n", cert.to_issuer_text()))
-            .with_context(|| format!("writing {}", path.display()))?;
-        print!("{}", describe_issuer(&cert));
-        eprintln!(
-            "installed {}; a running daemon picks it up within a few seconds",
-            path.display()
-        );
+/// Runs `[credential] helper` and installs the credential it prints.
+pub async fn login(dir: &ConfigDir, socket: &Path) -> Result<()> {
+    let helper = match dir.load_config()?.credential.helper {
+        Some(helper) => helper,
+        // Someone next to a system daemon may have no config of their own.
+        None => ConfigDir::new(SYSTEM_CONFIG_DIR)
+            .load_config()
+            .ok()
+            .and_then(|system| system.credential.helper)
+            .context("no [credential] helper in config.toml")?,
+    };
+    let node = super::this_node(dir, socket).await?;
+    let text = run_helper(&helper, &node.id, node.network).await?;
+    install_text(dir, socket, &node, &text).await
+}
+
+/// Installs the credential in `text` here when this node's identity is at hand, otherwise
+/// through the daemon, as for a user next to a daemon running as root.
+async fn install_text(dir: &ConfigDir, socket: &Path, node: &ThisNode, text: &str) -> Result<()> {
+    if node.local {
+        let (installed, path) = install::install(dir, text, &node.id, node.network)?;
+        report(dir, &installed, &path);
+        eprintln!("a running daemon picks it up within a few seconds");
         return Ok(());
     }
-    let chain = Chain::from_text(&text)?;
-    chain
-        .verify(&network, &me, cert::now(), &Revocations::new(network))
-        .context("the certificate doesn't verify for this node and network")?;
-    dir.save_cert(&chain)?;
-    print!("{}", describe(&chain));
-    eprintln!(
-        "installed {}; a running daemon picks it up within a few seconds",
-        dir.cert_file().display()
-    );
-    Ok(())
+    let request = Request::Install {
+        text: text.to_string(),
+    };
+    match ipc::request(socket, &request).await? {
+        Response::Installed { path } => {
+            report(dir, &install::parse(text)?, Path::new(&path));
+            Ok(())
+        }
+        other => bail!("unexpected response: {other:?}"),
+    }
+}
+
+/// Runs `helper` with this node's key on stdin and returns what it prints.
+async fn run_helper(helper: &str, node: &EndpointId, network: Option<NetworkId>) -> Result<String> {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(helper)
+        .env("KNIT_NODE_ID", node.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    if let Some(network) = network {
+        command.env("KNIT_NETWORK", network.to_string());
+    }
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("running the credential helper `{helper}`"))?;
+    let key = format!("{}\n", openssh_public_key(node, "knit"));
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    // A helper that doesn't read stdin may have exited already; that's fine.
+    let _ = stdin.write_all(key.as_bytes()).await;
+    drop(stdin);
+    let output = child.wait_with_output().await?;
+    if !output.status.success() {
+        bail!("the credential helper failed ({})", output.status);
+    }
+    let text =
+        String::from_utf8(output.stdout).context("the credential helper printed non-text")?;
+    if text.trim().is_empty() {
+        bail!("the credential helper printed nothing");
+    }
+    Ok(text)
+}
+
+/// Prints what was installed and where.
+fn report(dir: &ConfigDir, installed: &Installed, path: &Path) {
+    let description = match installed {
+        Installed::Chain(chain) => describe(chain),
+        Installed::Issuer(cert) => describe_issuer(cert),
+        Installed::Ssh(cert) => describe_ssh(cert),
+    };
+    print!("{description}");
+    eprintln!("installed {}", path.display());
+    if matches!(installed, Installed::Ssh(_)) && dir.cert_file().exists() {
+        eprintln!(
+            "note: {} is used instead while it's valid",
+            dir.cert_file().display()
+        );
+    }
 }
 
 fn show(dir: &ConfigDir, text: Option<&str>) -> Result<()> {
@@ -310,33 +368,6 @@ fn show(dir: &ConfigDir, text: Option<&str>) -> Result<()> {
             Ok(_) => println!("valid     for this node"),
             Err(e) => println!("invalid   for this node: {e}"),
         }
-    }
-    Ok(())
-}
-
-/// Installs an SSH certificate for this node's key as `ssh.cert`. Whether its CA is
-/// trusted is up to each peer's `[network] ssh_ca`, so that isn't checked here.
-fn install_ssh(dir: &ConfigDir, text: &str, me: &EndpointId) -> Result<()> {
-    let cert = SshCert::from_openssh(text)?;
-    if cert.subject() != Some(*me) {
-        bail!("the SSH certificate is for another key; sign the one `knit id --ssh` prints");
-    }
-    if cert.valid_before() <= cert::now() {
-        bail!("the SSH certificate has expired");
-    }
-    let path = dir.ssh_cert_file();
-    std::fs::write(&path, format!("{}\n", cert.to_openssh()))
-        .with_context(|| format!("writing {}", path.display()))?;
-    print!("{}", describe_ssh(&cert));
-    eprintln!(
-        "installed {}; a running daemon picks it up within a few seconds",
-        path.display()
-    );
-    if dir.cert_file().exists() {
-        eprintln!(
-            "note: {} is used instead while it's valid",
-            dir.cert_file().display()
-        );
     }
     Ok(())
 }
@@ -486,6 +517,20 @@ pub(crate) fn parse_duration(text: &str) -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_helper_gets_the_key_and_its_output_is_the_credential() {
+        let node = SecretKey::generate().public();
+        let network = NetworkId::new(SecretKey::generate().public());
+        let key = run_helper("cat", &node, None).await.unwrap();
+        assert_eq!(key, format!("{}\n", openssh_public_key(&node, "knit")));
+        let env = run_helper("echo \"$KNIT_NODE_ID $KNIT_NETWORK\"", &node, Some(network));
+        assert_eq!(env.await.unwrap(), format!("{node} {network}\n"));
+        let failed = run_helper("cat >/dev/null; exit 3", &node, None).await;
+        assert!(failed.unwrap_err().to_string().contains("failed"));
+        let silent = run_helper("true", &node, None).await;
+        assert!(silent.unwrap_err().to_string().contains("nothing"));
+    }
 
     #[test]
     fn durations() {

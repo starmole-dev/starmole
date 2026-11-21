@@ -388,6 +388,40 @@ When it expires, peers drop it; nothing renews it, so getting back in means a fr
 certificate from your CA, with whatever login that takes. `knit revoke` works on these
 machines too.
 
+### Signing in with a credential helper
+
+Doing the three steps above every morning gets old. Put the signing in a command and `knit
+login` does all of it:
+
+```toml
+[credential]
+helper = "vault login -method=oidc -no-print >&2 && vault write -field=signed_key ssh/sign/knit public_key=-"
+```
+
+```console
+$ knit login
+Complete the login via your OIDC provider. Launching browser to: …
+ssh cert   vault-oidc-alice
+principals alice
+signed by  SHA256:uNrLQaXuJEc/L69m1W+451+D0wcF/tc+vLyDQEx1Z0c
+expires    in 9h 59m
+installed /etc/meshknit/ssh.cert
+```
+
+The helper gets the machine's key on stdin (what `knit id --ssh` prints), and
+`KNIT_NODE_ID` and `KNIT_NETWORK` in its environment. Whatever it prints on stdout gets
+installed, so it can be any script that ends up with a certificate: your CA's CLI, an
+`ssh-keygen -s` on a box you trust, a curl to an internal service. What it prints on stderr
+goes to your terminal, which is where a browser sign-in or a prompt ends up.
+
+It runs as you, so it uses your tokens and your browser. With the daemon running as root,
+`knit login`, `knit cert install` and `knit id --ssh` work without sudo for root and
+`[daemon] operators`: the daemon installs the certificate. You can put the helper in your
+own `~/.config/meshknit/config.toml` or in the daemon's.
+
+The helper is the first of a few places I want things to plug in; [extending knit](extending.md)
+has the rest.
+
 A few things to know:
 
 - Only user certificates for the machine's own key count. Certificates with critical
