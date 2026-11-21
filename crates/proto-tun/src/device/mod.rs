@@ -32,6 +32,12 @@ const MAX_READ: usize = MTU as usize + 64;
 const ARENA: usize = 256 * 1024;
 /// Most packets read or written in one go.
 const BATCH: usize = 64;
+/// Packets queued between the device and the engine, each way: room for a full batch
+/// plus one offloaded read.
+const CHANNEL: usize = 512;
+/// Size of the buffers offloaded reads are split into, many packets each.
+#[cfg(target_os = "linux")]
+const SLOT: usize = 32 * 1024;
 
 pub struct DeviceConfig {
     /// Interface name; the system picks one if `None` (macOS only allows `utunN`).
@@ -71,82 +77,187 @@ impl Drop for Device {
 pub fn open(
     config: &DeviceConfig,
 ) -> Result<(Device, mpsc::Receiver<Packet>, mpsc::Sender<Bytes>)> {
-    let mut builder = tun_rs::DeviceBuilder::new()
-        .mtu(MTU)
-        .ipv6(config.overlay, OVERLAY_PREFIX);
-    if let Some(name) = &config.name {
-        builder = builder.name(name);
+    let build = |offload: bool| {
+        let mut builder = tun_rs::DeviceBuilder::new()
+            .mtu(MTU)
+            .ipv6(config.overlay, OVERLAY_PREFIX);
+        #[cfg(target_os = "linux")]
+        {
+            builder = builder.offload(offload);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = offload;
+        if let Some(name) = &config.name {
+            builder = builder.name(name);
+        }
+        if let Some(ip) = config.ipv4 {
+            builder = builder.ipv4(ip, 32u8, None);
+        }
+        builder.build_async()
+    };
+    // Offload is Linux only, and some kernels or containers refuse it.
+    let offload = cfg!(target_os = "linux");
+    let (device, offload) = match build(offload) {
+        Ok(device) => Ok((device, offload)),
+        Err(e) if offload => {
+            tracing::debug!("tun offload unavailable: {e}");
+            build(false).map(|device| (device, false))
+        }
+        Err(e) => Err(e),
     }
-    if let Some(ip) = config.ipv4 {
-        builder = builder.ipv4(ip, 32u8, None);
-    }
-    let device = Arc::new(builder.build_async().with_context(|| {
+    .with_context(|| {
         format!(
             "creating tun device {} ({PRIVILEGE_HINT})",
             config.name.as_deref().unwrap_or("utun")
         )
-    })?);
+    })?;
+    let device = Arc::new(device);
     let name = device.name().context("reading the tun device name")?;
     let index = device.if_index().context("reading the tun device index")?;
 
-    let (from_device_tx, from_device) = mpsc::channel(256);
-    let (to_device, mut to_device_rx) = mpsc::channel::<Bytes>(256);
-    let reader = {
-        let device = device.clone();
-        tokio::spawn(async move {
-            // Packets are read straight into a shared buffer, after HEADROOM spare bytes,
-            // and split off it; a new buffer is allocated when this one runs out. After
-            // waiting for one packet, whatever else is ready is read too and passed on in
-            // one go.
-            let mut arena = BytesMut::new();
-            let mut batch = Vec::with_capacity(BATCH);
-            loop {
-                while batch.len() < BATCH {
-                    if arena.len() < HEADROOM + MAX_READ {
-                        arena = BytesMut::zeroed(ARENA);
-                    }
-                    let buf = &mut arena[HEADROOM..HEADROOM + MAX_READ];
-                    let n = if batch.is_empty() {
-                        match device.recv(buf).await {
-                            Ok(n) => n,
-                            Err(_) => return,
-                        }
-                    } else {
-                        match device.try_recv(buf) {
-                            Ok(n) => n,
-                            Err(_) => break,
-                        }
-                    };
-                    batch.push(Packet::from_headroom(arena.split_to(HEADROOM + n)));
-                }
-                let Ok(permits) = from_device_tx.reserve_many(batch.len()).await else {
-                    return;
-                };
-                for (permit, packet) in permits.zip(batch.drain(..)) {
-                    permit.send(packet);
-                }
-            }
-        })
+    let (from_device_tx, from_device) = mpsc::channel(CHANNEL);
+    let (to_device, to_device_rx) = mpsc::channel::<Bytes>(CHANNEL);
+    let tasks = match offload {
+        #[cfg(target_os = "linux")]
+        true => vec![
+            tokio::spawn(read_offloaded(device.clone(), from_device_tx)),
+            tokio::spawn(write_offloaded(device, to_device_rx)),
+        ],
+        _ => vec![
+            tokio::spawn(read_plain(device.clone(), from_device_tx)),
+            tokio::spawn(write_plain(device, to_device_rx)),
+        ],
     };
-    let writer = tokio::spawn(async move {
-        let mut batch = Vec::with_capacity(BATCH);
-        while to_device_rx.recv_many(&mut batch, BATCH).await > 0 {
-            for packet in batch.drain(..) {
-                if let Err(e) = device.send(&packet).await {
-                    tracing::debug!("tun write failed: {e}");
+    Ok((Device { name, index, tasks }, from_device, to_device))
+}
+
+/// Reads one packet per system call. Packets are read straight into a shared buffer,
+/// after HEADROOM spare bytes, and split off it; a new buffer is allocated when this one
+/// runs out. After waiting for one packet, whatever else is ready is read too and passed
+/// on in one go.
+async fn read_plain(device: Arc<tun_rs::AsyncDevice>, tx: mpsc::Sender<Packet>) {
+    let mut arena = BytesMut::new();
+    let mut batch = Vec::with_capacity(BATCH);
+    loop {
+        while batch.len() < BATCH {
+            if arena.len() < HEADROOM + MAX_READ {
+                arena = BytesMut::zeroed(ARENA);
+            }
+            let buf = &mut arena[HEADROOM..HEADROOM + MAX_READ];
+            let n = if batch.is_empty() {
+                match device.recv(buf).await {
+                    Ok(n) => n,
+                    Err(_) => return,
                 }
+            } else {
+                match device.try_recv(buf) {
+                    Ok(n) => n,
+                    Err(_) => break,
+                }
+            };
+            batch.push(Packet::from_headroom(arena.split_to(HEADROOM + n)));
+        }
+        if !hand_over(&tx, &mut batch).await {
+            return;
+        }
+    }
+}
+
+async fn write_plain(device: Arc<tun_rs::AsyncDevice>, mut rx: mpsc::Receiver<Bytes>) {
+    let mut batch = Vec::with_capacity(BATCH);
+    while rx.recv_many(&mut batch, BATCH).await > 0 {
+        for packet in batch.drain(..) {
+            if let Err(e) = device.send(&packet).await {
+                tracing::debug!("tun write failed: {e}");
             }
         }
-    });
-    Ok((
-        Device {
-            name,
-            index,
-            tasks: vec![reader, writer],
-        },
-        from_device,
-        to_device,
-    ))
+    }
+}
+
+/// Passes `batch` on to the engine, emptying it. False once the engine is gone.
+async fn hand_over(tx: &mpsc::Sender<Packet>, batch: &mut Vec<Packet>) -> bool {
+    let Ok(permits) = tx.reserve_many(batch.len()).await else {
+        return false;
+    };
+    for (permit, packet) in permits.zip(batch.drain(..)) {
+        permit.send(packet);
+    }
+    true
+}
+
+/// Reads packets with segmentation offload: the kernel hands over TCP (and UDP) data in
+/// segments of up to 64 KiB, which tun-rs splits into MTU-sized packets, so a read
+/// returns many packets for one system call.
+#[cfg(target_os = "linux")]
+async fn read_offloaded(device: Arc<tun_rs::AsyncDevice>, tx: mpsc::Sender<Packet>) {
+    use tun_rs::{IDEAL_BATCH_SIZE, VIRTIO_NET_HDR_LEN};
+
+    let mut original = vec![0u8; VIRTIO_NET_HDR_LEN + 65535];
+    let mut slots: Vec<BytesMut> = (0..IDEAL_BATCH_SIZE).map(|_| BytesMut::new()).collect();
+    let mut sizes = vec![0; IDEAL_BATCH_SIZE];
+    let mut batch = Vec::with_capacity(BATCH + IDEAL_BATCH_SIZE);
+    loop {
+        while batch.len() < BATCH {
+            // Each slot is a buffer that packets are split off, like the arena in read_plain.
+            for slot in &mut slots {
+                if slot.len() < HEADROOM + MAX_READ {
+                    *slot = BytesMut::zeroed(SLOT);
+                }
+            }
+            let read = if batch.is_empty() {
+                device
+                    .recv_multiple(&mut original, &mut slots, &mut sizes, HEADROOM)
+                    .await
+            } else {
+                device.try_recv_multiple(&mut original, &mut slots, &mut sizes, HEADROOM)
+            };
+            let n = match read {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                // A segment tun-rs couldn't split; the device itself is fine.
+                Err(e) if e.raw_os_error().is_none() => {
+                    tracing::debug!("tun read: {e}");
+                    continue;
+                }
+                Err(_) => return,
+            };
+            for (slot, &size) in slots.iter_mut().zip(&sizes).take(n) {
+                batch.push(Packet::from_headroom(slot.split_to(HEADROOM + size)));
+            }
+        }
+        if !hand_over(&tx, &mut batch).await {
+            return;
+        }
+    }
+}
+
+/// Writes packets with offload: consecutive TCP segments of one flow are merged into
+/// one large write, which the kernel splits again (GRO in reverse).
+#[cfg(target_os = "linux")]
+async fn write_offloaded(device: Arc<tun_rs::AsyncDevice>, mut rx: mpsc::Receiver<Bytes>) {
+    use tun_rs::{GROTable, VIRTIO_NET_HDR_LEN};
+
+    let mut gro = GROTable::default();
+    let mut bufs: Vec<BytesMut> = Vec::new();
+    let mut batch = Vec::with_capacity(BATCH);
+    while rx.recv_many(&mut batch, BATCH).await > 0 {
+        if bufs.len() < batch.len() {
+            bufs.resize_with(batch.len(), BytesMut::new);
+        }
+        let n = batch.len();
+        // Room for the virtio header in front of each packet.
+        for (buf, packet) in bufs.iter_mut().zip(batch.drain(..)) {
+            buf.clear();
+            buf.resize(VIRTIO_NET_HDR_LEN, 0);
+            buf.extend_from_slice(&packet);
+        }
+        if let Err(e) = device
+            .send_multiple(&mut gro, &mut bufs[..n], VIRTIO_NET_HDR_LEN)
+            .await
+        {
+            tracing::debug!("tun write failed: {e}");
+        }
+    }
 }
 
 /// Installs and removes kernel routes through `device` as the engine reports them.
