@@ -154,6 +154,10 @@ pub enum CertError {
     RevokedKey(PublicKey),
     #[error("certificate is for another node")]
     WrongSubject,
+    #[error("SSH certificate isn't signed by a trusted CA")]
+    UntrustedSshCa,
+    #[error("SSH certificate has critical option {0:?}, which knit can't enforce")]
+    UnsupportedSshOption(String),
     #[error("malformed: {0}")]
     Malformed(String),
 }
@@ -442,6 +446,20 @@ impl Revocations {
 
     pub fn list(&self) -> Option<&RevocationList> {
         self.list.as_ref()
+    }
+
+    /// Fails if `key` is revoked, whatever credential it presents.
+    pub(crate) fn check_key(&self, key: &PublicKey) -> Result<(), CertError> {
+        let revoked = self
+            .list
+            .iter()
+            .flat_map(|list| &list.body.entries)
+            .any(|(r, _)| matches!(r, Revoked::Key(k) if k == key));
+        if revoked {
+            Err(CertError::RevokedKey(*key))
+        } else {
+            Ok(())
+        }
     }
 
     fn check(&self, cert: &Cert) -> Result<(), CertError> {

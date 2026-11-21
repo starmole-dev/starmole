@@ -15,6 +15,7 @@ portmapper.workspace = true
 ipnet.workspace = true
 postcard.workspace = true
 serde.workspace = true
+ssh-key.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true

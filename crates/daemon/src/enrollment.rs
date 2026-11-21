@@ -8,6 +8,7 @@ use meshknit_core::SecretKey;
 use meshknit_core::cert::{self, Cert, Chain};
 use meshknit_core::config::{Config, ConfigDir};
 use meshknit_core::enroll::{self, Invite, InviteSpec, Issuer};
+use meshknit_core::identity::Credential;
 use meshknit_core::keyfile;
 use meshknit_core::network::NetworkId;
 
@@ -110,7 +111,7 @@ impl Inner {
     /// Renews the certificate if it is due. Returns how long to wait before checking
     /// again.
     async fn renew_if_due(&self) -> Duration {
-        let Some((network, chain)) = self.membership.own() else {
+        let Some((network, Credential::Chain(chain))) = self.membership.own() else {
             return CHECK;
         };
         let (now, due) = (cert::now(), enroll::renew_at(&chain));

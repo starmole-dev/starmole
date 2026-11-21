@@ -11,6 +11,7 @@ use meshknit_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Mem
 use meshknit_core::config::ConfigDir;
 use meshknit_core::enroll::InviteSpec;
 use meshknit_core::network::NetworkId;
+use meshknit_core::sshcert::SshCert;
 use meshknit_core::{EndpointId, SecretKey, keyfile};
 use meshknit_daemon::ipc::{self, Request, Response};
 
@@ -105,9 +106,10 @@ pub struct InviteArgs {
 
 #[derive(Subcommand)]
 pub enum CertCommand {
-    /// Verify a certificate for this node and install it
+    /// Verify a certificate for this node and install it: from `knit net sign`, an issuer
+    /// certificate, or an OpenSSH certificate for the key `knit id --ssh` prints
     Install {
-        /// The certificate text from `knit net sign`, or - for stdin
+        /// The certificate text, or - for stdin
         cert: String,
     },
     /// Show the installed certificate, or the one given
@@ -239,6 +241,9 @@ pub fn run(dir: &ConfigDir, command: CertCommand) -> Result<()> {
 fn install(dir: &ConfigDir, text: &str) -> Result<()> {
     let text = read_arg(text)?;
     let me = super::load_identity(dir)?.public();
+    if SshCert::looks_like(&text) {
+        return install_ssh(dir, &text, &me);
+    }
     let network = dir
         .load_config()?
         .network
@@ -275,7 +280,12 @@ fn show(dir: &ConfigDir, text: Option<&str>) -> Result<()> {
     let text = match text {
         Some(text) => read_arg(text)?,
         None => {
-            let path = dir.cert_file();
+            let (path, ssh_path) = (dir.cert_file(), dir.ssh_cert_file());
+            let path = if !path.exists() && ssh_path.exists() {
+                ssh_path
+            } else {
+                path
+            };
             std::fs::read_to_string(&path).with_context(|| {
                 format!(
                     "no certificate at {}; see `knit cert install`",
@@ -284,6 +294,9 @@ fn show(dir: &ConfigDir, text: Option<&str>) -> Result<()> {
             })?
         }
     };
+    if SshCert::looks_like(&text) {
+        return show_ssh(dir, &text);
+    }
     if text.trim_start().starts_with(cert::ISSUER_TEXT_PREFIX) {
         print!("{}", describe_issuer(&Cert::from_issuer_text(&text)?));
         return Ok(());
@@ -299,6 +312,62 @@ fn show(dir: &ConfigDir, text: Option<&str>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Installs an SSH certificate for this node's key as `ssh.cert`. Whether its CA is
+/// trusted is up to each peer's `[network] ssh_ca`, so that isn't checked here.
+fn install_ssh(dir: &ConfigDir, text: &str, me: &EndpointId) -> Result<()> {
+    let cert = SshCert::from_openssh(text)?;
+    if cert.subject() != Some(*me) {
+        bail!("the SSH certificate is for another key; sign the one `knit id --ssh` prints");
+    }
+    if cert.valid_before() <= cert::now() {
+        bail!("the SSH certificate has expired");
+    }
+    let path = dir.ssh_cert_file();
+    std::fs::write(&path, format!("{}\n", cert.to_openssh()))
+        .with_context(|| format!("writing {}", path.display()))?;
+    print!("{}", describe_ssh(&cert));
+    eprintln!(
+        "installed {}; a running daemon picks it up within a few seconds",
+        path.display()
+    );
+    if dir.cert_file().exists() {
+        eprintln!(
+            "note: {} is used instead while it's valid",
+            dir.cert_file().display()
+        );
+    }
+    Ok(())
+}
+
+fn show_ssh(dir: &ConfigDir, text: &str) -> Result<()> {
+    let cert = SshCert::from_openssh(text)?;
+    print!("{}", describe_ssh(&cert));
+    if let Ok(key) = super::load_identity(dir) {
+        let state = match (
+            cert.subject() == Some(key.public()),
+            cert.valid_before() > cert::now(),
+        ) {
+            (false, _) => "for another node",
+            (true, false) => "expired",
+            (true, true) => "for this node",
+        };
+        println!("{:<10} {state}", "key");
+    }
+    Ok(())
+}
+
+fn describe_ssh(cert: &SshCert) -> String {
+    [
+        ("ssh cert", cert.key_id().to_string()),
+        ("principals", cert.principals().join(", ")),
+        ("signed by", cert.ca_fingerprint()),
+        ("expires", expiry(cert.valid_before())),
+    ]
+    .iter()
+    .map(|(label, value)| format!("{label:<10} {value}\n"))
+    .collect()
 }
 
 /// `-` reads stdin; anything else is the text itself.

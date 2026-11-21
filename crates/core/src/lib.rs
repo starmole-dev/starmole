@@ -18,6 +18,7 @@ pub mod membership;
 pub mod network;
 pub mod policy;
 pub mod portmap;
+pub mod sshcert;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 

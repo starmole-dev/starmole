@@ -4,9 +4,12 @@
 
 use std::net::Ipv4Addr;
 
+use serde::{Deserialize, Serialize};
+
 use crate::EndpointId;
 use crate::cert::{CertError, Chain, Member, Revocations};
 use crate::network::NetworkId;
+use crate::sshcert::{SshCa, SshCert};
 
 /// What rules can match about a peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +21,8 @@ pub struct Identity {
     pub user: Option<String>,
     /// The person's groups.
     pub groups: Vec<String>,
+    /// An SSH certificate's principals.
+    pub principals: Vec<String>,
     /// Its address on the tun device.
     pub ipv4: Option<Ipv4Addr>,
 }
@@ -29,16 +34,28 @@ impl From<&Member> for Identity {
             tags: member.tags.clone(),
             user: member.user.clone(),
             groups: member.groups.clone(),
+            principals: Vec::new(),
             ipv4: member.ipv4,
         }
     }
 }
 
+/// What credentials are checked against.
+#[derive(Debug, Clone, Copy)]
+pub struct Trust<'a> {
+    pub network: &'a NetworkId,
+    pub revocations: &'a Revocations,
+    /// SSH certificate authorities this node accepts user certificates from.
+    pub ssh_cas: &'a [SshCa],
+}
+
 /// Something a peer presents to prove who it is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Credential {
     /// A certificate chain from this network's key.
     Chain(Chain),
+    /// An OpenSSH user certificate for the node's key, from a CA in `[network] ssh_ca`.
+    Ssh(SshCert),
 }
 
 /// A credential that checked out.
@@ -50,18 +67,16 @@ pub struct Verified {
 }
 
 impl Credential {
-    /// Verifies the credential for a connection from `peer` in `network` at `now` (unix
-    /// seconds).
+    /// Verifies the credential for a connection from `peer` at `now` (unix seconds).
     pub fn verify(
         &self,
-        network: &NetworkId,
+        trust: &Trust<'_>,
         peer: &EndpointId,
         now: u64,
-        revocations: &Revocations,
     ) -> Result<Verified, CertError> {
         match self {
             Self::Chain(chain) => {
-                let member = chain.verify(network, peer, now, revocations)?;
+                let member = chain.verify(trust.network, peer, now, trust.revocations)?;
                 let not_after = chain
                     .issuer
                     .iter()
@@ -72,6 +87,29 @@ impl Credential {
                     not_after,
                 })
             }
+            Self::Ssh(cert) => {
+                let claims = cert.verify(peer, now, trust.ssh_cas)?;
+                trust.revocations.check_key(peer)?;
+                Ok(Verified {
+                    identity: Identity {
+                        name: claims.key_id,
+                        tags: Vec::new(),
+                        user: None,
+                        groups: Vec::new(),
+                        principals: claims.principals,
+                        ipv4: None,
+                    },
+                    not_after: claims.not_after,
+                })
+            }
+        }
+    }
+
+    /// The node it's for.
+    pub fn subject(&self) -> Option<EndpointId> {
+        match self {
+            Self::Chain(chain) => Some(chain.member.body.subject),
+            Self::Ssh(cert) => cert.subject(),
         }
     }
 
@@ -79,13 +117,7 @@ impl Credential {
     pub fn issued(&self) -> u64 {
         match self {
             Self::Chain(chain) => chain.member.body.not_before,
-        }
-    }
-
-    /// The certificate chain, for credentials that are one.
-    pub fn chain(&self) -> Option<&Chain> {
-        match self {
-            Self::Chain(chain) => Some(chain),
+            Self::Ssh(cert) => cert.valid_after(),
         }
     }
 }

@@ -1002,7 +1002,7 @@ mod tests {
         let network = issuer.network();
         let server = bind().await;
         let membership = Membership::new(server.clone(), Arc::default(), None);
-        membership.configure(Some(network), None);
+        membership.configure(Some(network), None, vec![]);
         let service = Service::new(membership);
         service.set(Some(issuer));
 

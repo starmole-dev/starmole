@@ -347,6 +347,57 @@ certificates, and a peer gets whatever either grants. Once every machine has a c
 and your `[[allow]]` rules cover what the `[[peer]]` entries granted, delete the entries and
 `knit reload`.
 
+## Using an SSH certificate authority
+
+If you already hand out short-lived SSH certificates (Vault's SSH secrets engine, step-ca,
+Teleport, or plain `ssh-keygen -s`), knit can use them. A machine's knit key is an ed25519
+key like any SSH key, so your CA can sign it, and machines that trust the CA accept the
+certificate the way sshd does with `TrustedUserCAKeys`. Logins, roles and lifetimes stay
+in the system you already have; knit only checks the result.
+
+On the machine that wants in, print its key in SSH form and have your CA sign it:
+
+```bash
+knit id --ssh > ~/.ssh/knit.pub
+ssh-keygen -s ca_key -I alice@example.com -n dev -V +10h ~/.ssh/knit.pub   # or your CA's way
+knit cert install - < ~/.ssh/knit-cert.pub
+```
+
+```console
+ssh cert   alice@example.com
+principals dev
+signed by  SHA256:uNrLQaXuJEc/L69m1W+451+D0wcF/tc+vLyDQEx1Z0c
+expires    in 9h 59m
+```
+
+On the machines it should reach, trust the CA and say what each principal may do:
+
+```toml
+[network]
+id = "<network id>"
+ssh_ca = ["ssh-ed25519 AAAA… vault"]   # the CA's public key, as for TrustedUserCAKeys
+
+[[allow]]
+from = ["principal:dev"]
+caps = ["shell", "exec", "forward"]
+as = ["john"]
+```
+
+The certificate's key id shows up as the machine's name in `knit status` and `knit log`.
+When it expires, peers drop it; nothing renews it, so getting back in means a fresh
+certificate from your CA, with whatever login that takes. `knit revoke` works on these
+machines too.
+
+A few things to know:
+
+- Only user certificates for the machine's own key count. Certificates with critical
+  options such as `force-command` or `source-address` are refused, since knit can't
+  enforce them the way sshd would.
+- An SSH certificate doesn't name a knit network. Every machine that trusts the CA accepts
+  it, so use principals that mean something for knit (a separate Vault role works well),
+  rather than ones your jump host also accepts.
+- A machine with both a knit certificate and an SSH one uses the knit one.
+
 ## Using your own relay and lookup servers
 
 By default machines publish their addresses to n0's public DNS service and use n0's

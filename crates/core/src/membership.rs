@@ -1,10 +1,12 @@
-//! Membership by certificate: peers swap chains on first contact (`meshknit/cert/1`), and
-//! members keep each other up to date on every chain and the revocation list
-//! (`meshknit/certsync/1`). What a node knows is saved, so names and access survive restarts.
+//! Membership by credential: peers swap credentials (certificate chains, or SSH
+//! certificates from a trusted CA) on first contact (`meshknit/cert/2`), and members keep
+//! each other up to date on every credential and the revocation list
+//! (`meshknit/certsync/2`). What a node knows is saved, so names and access survive
+//! restarts.
 //!
-//! In `meshknit/cert/1` the asker sends its network id and chain. The responder verifies the
-//! chain against the connection's peer, remembers it, and answers with its own chain. A
-//! node without a valid chain learns nothing about the responder.
+//! In `meshknit/cert/2` the asker sends its network id and credential. The responder
+//! verifies it against the connection's peer, remembers it, and answers with its own. A
+//! node without a valid credential learns nothing about the responder.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -22,17 +24,18 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::cert::{self, Chain, RevocationList, Revocations};
+use crate::cert::{self, RevocationList, Revocations};
 use crate::framing::{read_frame, write_frame};
 use crate::guard::Admission;
-use crate::identity::Credential;
+use crate::identity::{Credential, Trust};
 use crate::keyfile;
 use crate::network::NetworkId;
 use crate::policy::CertCache;
+use crate::sshcert::SshCa;
 
-pub const ALPN: &[u8] = b"meshknit/cert/1";
-/// Members swapping every chain they hold and their revocation list.
-pub const SYNC_ALPN: &[u8] = b"meshknit/certsync/1";
+pub const ALPN: &[u8] = b"meshknit/cert/2";
+/// Members swapping every credential they hold and their revocation list.
+pub const SYNC_ALPN: &[u8] = b"meshknit/certsync/2";
 
 /// Limit for a whole exchange, dial included.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -42,18 +45,18 @@ const BACKOFF: Duration = Duration::from_secs(60);
 const SYNC_INTERVAL: Duration = Duration::from_secs(300);
 /// Members synced with per round.
 const SYNC_FANOUT: usize = 3;
-/// Chains taken from one sync message; more are ignored.
-const MAX_CHAINS: usize = 1024;
+/// Credentials taken from one sync message; more are ignored.
+const MAX_CREDENTIALS: usize = 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Hello {
     network: NetworkId,
-    chain: Chain,
+    credential: Credential,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Reply {
-    Chain(Box<Chain>),
+    Credential(Box<Credential>),
     Refused(String),
 }
 
@@ -61,11 +64,11 @@ enum Reply {
 #[derive(Debug, Serialize, Deserialize)]
 struct Known {
     network: NetworkId,
-    chains: Vec<Chain>,
+    credentials: Vec<Credential>,
     revocations: Option<RevocationList>,
 }
 
-/// This node's side of membership: its own chain, the chains it has learned and the
+/// This node's side of membership: its own credential, the ones it has learned and the
 /// newest revocation list.
 #[derive(Debug, Clone)]
 pub struct Membership(Arc<Inner>);
@@ -93,16 +96,25 @@ struct Inner {
 struct State {
     network: NetworkId,
     /// Without it, the node neither asks nor answers.
-    own: Option<Chain>,
+    own: Option<Credential>,
     revocations: Revocations,
+    ssh_cas: Vec<SshCa>,
 }
 
 impl State {
-    fn known(&self, chains: Vec<Chain>) -> Known {
+    fn known(&self, credentials: Vec<Credential>) -> Known {
         Known {
             network: self.network,
-            chains,
+            credentials,
             revocations: self.revocations.list().cloned(),
+        }
+    }
+
+    fn trust(&self) -> Trust<'_> {
+        Trust {
+            network: &self.network,
+            revocations: &self.revocations,
+            ssh_cas: &self.ssh_cas,
         }
     }
 }
@@ -123,10 +135,15 @@ impl Membership {
         }))
     }
 
-    /// Sets this node's network and chain, on start and reload. Chains and revocations
-    /// for a newly configured network are loaded from disk; learned chains that no
-    /// longer verify are dropped.
-    pub fn configure(&self, network: Option<NetworkId>, own: Option<Chain>) {
+    /// Sets this node's network, own credential and trusted SSH CAs, on start and reload.
+    /// Credentials and revocations for a newly configured network are loaded from disk;
+    /// learned credentials that no longer verify are dropped.
+    pub fn configure(
+        &self,
+        network: Option<NetworkId>,
+        own: Option<Credential>,
+        ssh_cas: Vec<SshCa>,
+    ) {
         let Some(network) = network else {
             *self.0.state.write().expect("membership lock poisoned") = None;
             self.0.certs.clear();
@@ -142,6 +159,7 @@ impl Membership {
                 network,
                 own,
                 revocations,
+                ssh_cas,
             });
             fresh
         };
@@ -155,8 +173,8 @@ impl Membership {
         self.clear_failures();
     }
 
-    /// This node's network and chain, if it has both.
-    pub fn own(&self) -> Option<(NetworkId, Chain)> {
+    /// This node's network and credential, if it has both.
+    pub fn own(&self) -> Option<(NetworkId, Credential)> {
         let state = self.0.state.read().expect("membership lock poisoned");
         let state = state.as_ref()?;
         Some((state.network, state.own.clone()?))
@@ -184,7 +202,7 @@ impl Membership {
         Ok(taken)
     }
 
-    /// Swaps chains with `peer` unless that failed recently. Failures are logged; the
+    /// Swaps credentials with `peer` unless that failed recently. Failures are logged; the
     /// caller asks its policy afterwards either way.
     pub async fn learn_peer(&self, peer: EndpointId) {
         {
@@ -293,17 +311,17 @@ impl Membership {
         false
     }
 
-    /// Everything this node knows, own chain included, if it may share it.
+    /// Everything this node knows, own credential included, if it may share it.
     fn known(&self) -> Option<Known> {
         let state = self.0.state.read().expect("membership lock poisoned");
         let state = state.as_ref()?;
-        let mut chains = self.chains();
-        chains.push(state.own.clone()?);
-        Some(state.known(chains))
+        let mut credentials = self.0.certs.credentials();
+        credentials.push(state.own.clone()?);
+        Some(state.known(credentials))
     }
 
-    /// Takes the revocation list and chains from `known`, keeping whichever chain per
-    /// node was issued last. Chains that don't verify are skipped.
+    /// Takes the revocation list and credentials from `known`, keeping whichever credential
+    /// per node was issued last. Credentials that don't verify are skipped.
     fn merge(&self, known: Known) {
         let me = self.0.endpoint.id();
         let revoked = {
@@ -318,16 +336,10 @@ impl Membership {
                 })
             });
             let now = cert::now();
-            for chain in known.chains.into_iter().take(MAX_CHAINS) {
-                let subject = chain.member.body.subject;
-                if subject != me {
-                    let _ = self.0.certs.insert(
-                        Credential::Chain(chain),
-                        &state.network,
-                        &subject,
-                        now,
-                        &state.revocations,
-                    );
+            let trust = state.trust();
+            for credential in known.credentials.into_iter().take(MAX_CREDENTIALS) {
+                if let Some(subject) = credential.subject().filter(|s| *s != me) {
+                    let _ = self.0.certs.insert(credential, &trust, &subject, now);
                 }
             }
             revoked
@@ -342,22 +354,10 @@ impl Membership {
         }
     }
 
-    /// The certificate chains held, which is what the sync protocol carries.
-    fn chains(&self) -> Vec<Chain> {
-        self.0
-            .certs
-            .credentials()
-            .iter()
-            .filter_map(|c| c.chain().cloned())
-            .collect()
-    }
-
     fn revalidate(&self) {
         let state = self.0.state.read().expect("membership lock poisoned");
         if let Some(state) = state.as_ref() {
-            self.0
-                .certs
-                .revalidate(&state.network, cert::now(), &state.revocations);
+            self.0.certs.revalidate(&state.trust(), cert::now());
         }
     }
 
@@ -385,9 +385,9 @@ impl Membership {
         let known = {
             let state = self.0.state.read().expect("membership lock poisoned");
             let Some(state) = state.as_ref() else { return };
-            state.known(self.chains())
+            state.known(self.0.certs.credentials())
         };
-        let bytes = postcard::to_stdvec(&known).expect("known chains always serialize");
+        let bytes = postcard::to_stdvec(&known).expect("known credentials always serialize");
         match keyfile::write_private(path, &bytes) {
             Ok(()) => self.0.saved.store(version, Ordering::Relaxed),
             Err(e) => tracing::warn!("saving learned certificates: {e:#}"),
@@ -408,7 +408,7 @@ impl Membership {
             let state = state.as_ref().context("no network configured")?;
             Hello {
                 network: state.network,
-                chain: state.own.clone().context("this node has no certificate")?,
+                credential: state.own.clone().context("this node has no certificate")?,
             }
         };
         let network = hello.network;
@@ -420,22 +420,18 @@ impl Membership {
             .await?
             .context("peer closed without replying")?;
         conn.close(0u32.into(), b"done");
-        let chain = match reply {
-            Reply::Chain(chain) => *chain,
+        let credential = match reply {
+            Reply::Credential(credential) => *credential,
             Reply::Refused(why) => bail!("peer refused: {why}"),
         };
         let state = self.0.state.read().expect("membership lock poisoned");
-        let revocations = &state
+        let state = state
             .as_ref()
-            .context("network removed meanwhile")?
-            .revocations;
-        self.0.certs.insert(
-            Credential::Chain(chain),
-            &network,
-            &peer,
-            cert::now(),
-            revocations,
-        )?;
+            .filter(|s| s.network == network)
+            .context("network changed meanwhile")?;
+        self.0
+            .certs
+            .insert(credential, &state.trust(), &peer, cert::now())?;
         Ok(())
     }
 
@@ -465,14 +461,12 @@ impl Membership {
         if hello.network != state.network {
             return Reply::Refused("another network".into());
         }
-        match self.0.certs.insert(
-            Credential::Chain(hello.chain),
-            &state.network,
-            &peer,
-            cert::now(),
-            &state.revocations,
-        ) {
-            Ok(_) => Reply::Chain(Box::new(own.clone())),
+        match self
+            .0
+            .certs
+            .insert(hello.credential, &state.trust(), &peer, cert::now())
+        {
+            Ok(_) => Reply::Credential(Box::new(own.clone())),
             Err(e) => Reply::Refused(e.to_string()),
         }
     }
@@ -557,7 +551,7 @@ mod tests {
     use iroh::protocol::Router;
 
     use super::*;
-    use crate::cert::{Cert, CertBody, Claims, Member, RevocationBody, Revoked};
+    use crate::cert::{Cert, CertBody, Chain, Claims, Member, RevocationBody, Revoked};
     use crate::testing::{bind_with, loopback_addr};
 
     struct Net {
@@ -619,7 +613,11 @@ mod tests {
                 Arc::default(),
                 Some(dir.path().join(name)),
             );
-            membership.configure(Some(net.id), Some(net.chain(&key, name)));
+            membership.configure(
+                Some(net.id),
+                Some(Credential::Chain(net.chain(&key, name))),
+                vec![],
+            );
             let router = Router::builder(endpoint)
                 .accept(SYNC_ALPN, SyncHandler(membership.clone()))
                 .spawn();
@@ -725,7 +723,10 @@ mod tests {
         let gone = SecretKey::generate();
         let known = Known {
             network: net.id,
-            chains: vec![net.chain(&work.key, "work"), net.chain(&gone, "gone")],
+            credentials: vec![
+                Credential::Chain(net.chain(&work.key, "work")),
+                Credential::Chain(net.chain(&gone, "gone")),
+            ],
             revocations: Some(net.revoke(1, &gone)),
         };
         home.membership.merge(known);
@@ -733,13 +734,13 @@ mod tests {
 
         let endpoint = bind_with(home.key.clone()).await;
         let again = Membership::new(endpoint, Arc::default(), Some(dir.path().join("home")));
-        again.configure(Some(net.id), None);
+        again.configure(Some(net.id), None, vec![]);
         assert!(again.0.certs.credential(&work.id()).is_some());
         assert!(again.0.certs.credential(&gone.public()).is_none());
         assert_eq!(again.revocations().unwrap().body.serial, 1);
 
         // Configured for another network, nothing carries over.
-        again.configure(Some(Net::new().id), None);
+        again.configure(Some(Net::new().id), None, vec![]);
         assert!(again.0.certs.credentials().is_empty());
     }
 }

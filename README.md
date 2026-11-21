@@ -39,6 +39,8 @@ network's key signs, so adding a machine doesn't mean editing every other machin
 - Invites: `knit invite` on one machine, `knit join` on the new one. Certificates renew
   themselves, and `knit revoke` cuts a machine off everywhere within seconds.
 - Access rules by tag, group, user or name: `[[allow]] from = ["tag:admin"] caps = ["shell"]`.
+- Your SSH certificate authority works too: Vault, step-ca or `ssh-keygen -s` can sign a
+  machine's knit key, and machines that list the CA accept it, with rules by principal.
 - `knit log` lists who connected and what they did: shells and commands with the user and exit
   code, forwards and denials. The daemon's own log (journald) gets the same events.
 

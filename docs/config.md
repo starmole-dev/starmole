@@ -44,6 +44,7 @@ operators = ["john"]
 | `relays` | `["default"]` | Relays to use, in order: `"default"` for n0's public relays, or URLs of your own (`iroh-relay`). An empty list turns relaying off, and then machines behind NAT may not reach each other. |
 | `address_lookup` | `true` | Where machines publish and find each other's addresses. `true` uses n0's DNS service, `false` turns lookup off (peers need `addrs`), and `{ pkarr = "https://dns.example.com/pkarr", dns = "dns.example.com" }` uses your own `iroh-dns-server`. `dns` is optional. |
 | `port` | random | UDP port to listen on. Only useful when peers dial this machine by address, or for a port forward on your router; port mapping over UPnP, PCP and NAT-PMP happens either way. |
+| `ssh_ca` | none | SSH certificate authorities to accept user certificates from, as OpenSSH public key lines, like sshd's `TrustedUserCAKeys`. A machine with a valid certificate from one of them for its key is a member here; `principal:` rules decide what it may do. See [setup](setup.md#using-an-ssh-certificate-authority). |
 
 Every machine in a network should use the same `relays` and `address_lookup`.
 
@@ -54,7 +55,7 @@ rule that matches it; nothing matches by default.
 
 | Key | What |
 |---|---|
-| `from` | Selectors, any of which may match: `tag:server`, `group:ops`, `user:alice@example.com`, `name:workstation`, or `node:<node id>`. |
+| `from` | Selectors, any of which may match: `tag:server`, `group:ops`, `user:alice@example.com`, `name:workstation`, `principal:deploy` (a principal in an SSH certificate), or `node:<node id>`. |
 | `caps` | `shell`, `exec`, `forward`, `tun`. `shell` includes `exec`. |
 | `as` | Local users shells and commands may run as, when the daemon runs as root. The first is the default; `knit shell deploy@host` picks another. Root is allowed only when listed, as in `as = ["root"]`. A daemon running as a normal user runs everything as itself and ignores this. |
 

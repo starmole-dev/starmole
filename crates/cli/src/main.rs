@@ -48,7 +48,11 @@ enum Command {
     /// Generate this node's identity
     Init,
     /// Print this node's id and overlay address
-    Id,
+    Id {
+        /// Print the key as an OpenSSH public key instead, for an SSH CA to sign
+        #[arg(long)]
+        ssh: bool,
+    },
     /// Network key management
     Net {
         #[command(subcommand)]
@@ -234,7 +238,15 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Init => init(&dir),
-        Command::Id => id(&dir, &socket).await,
+        Command::Id { ssh: false } => id(&dir, &socket).await,
+        Command::Id { ssh: true } => {
+            let node = load_identity(&dir)?.public();
+            println!(
+                "{}",
+                meshknit_core::sshcert::openssh_public_key(&node, "knit")
+            );
+            Ok(())
+        }
         Command::Net {
             command: NetCommand::Init,
         } => net_init(&dir),

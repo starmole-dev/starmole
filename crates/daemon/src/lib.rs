@@ -22,16 +22,18 @@ use iroh::endpoint::{
 use iroh::protocol::{DynProtocolHandler, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
 use meshknit_core::addr::overlay_addr;
-use meshknit_core::cert::{self, Chain, Claims, Member, Revocations};
+use meshknit_core::cert::{self, CertError, Chain, Claims, Member, Revocations};
 use meshknit_core::config::{Config, ConfigDir};
 use meshknit_core::echo::{self, Echo};
 use meshknit_core::enroll;
 use meshknit_core::framing::{read_frame, write_frame};
 use meshknit_core::guard::{CLOSE_NOT_ALLOWED, Guarded};
+use meshknit_core::identity::Credential;
 use meshknit_core::membership::{self, Membership, SyncHandler, SyncTask};
 use meshknit_core::network::NetworkId;
 use meshknit_core::policy::{AllowlistPolicy, Capability, CertCache, CertPolicy, Policy};
 use meshknit_core::portmap::{self, PortMap};
+use meshknit_core::sshcert::SshCert;
 use meshknit_core::{endpoint, keyfile};
 use meshknit_proto_fwd::ForwardServer;
 use meshknit_proto_shell::account::Account;
@@ -129,6 +131,29 @@ fn guarded<P: ProtocolHandler>(
     Box::new(Guarded::new(handler, policy.clone()).with_admission(Arc::new(membership.clone())))
 }
 
+/// This node's credential: its certificate chain, or else an SSH certificate for its key.
+fn own_credential(
+    dir: &ConfigDir,
+    me: &EndpointId,
+    network: Option<NetworkId>,
+) -> Option<Credential> {
+    own_chain(dir, me, network)
+        .map(Credential::Chain)
+        .or_else(|| own_ssh_cert(dir, me).map(Credential::Ssh))
+}
+
+fn own_ssh_cert(dir: &ConfigDir, me: &EndpointId) -> Option<SshCert> {
+    let path = dir.ssh_cert_file();
+    let text = std::fs::read_to_string(&path).ok()?;
+    SshCert::from_openssh(&text)
+        .and_then(|cert| match cert.subject() {
+            Some(subject) if subject == *me => Ok(cert),
+            _ => Err(CertError::WrongSubject),
+        })
+        .inspect_err(|e| tracing::warn!("ignoring {}: {e}", path.display()))
+        .ok()
+}
+
 /// This node's certificate chain from `cert` in the config directory, if there is one
 /// that verifies for this node in `network`.
 fn own_chain(dir: &ConfigDir, me: &EndpointId, network: Option<NetworkId>) -> Option<Chain> {
@@ -188,7 +213,8 @@ impl Daemon {
         let membership = Membership::new(endpoint.clone(), certs, Some(dir.known_peers()));
         membership.configure(
             config.network.id,
-            own_chain(&dir, &endpoint.id(), config.network.id),
+            own_credential(&dir, &endpoint.id(), config.network.id),
+            config.network.ssh_ca.clone(),
         );
         membership.set_issuer(config.network.issuer);
 
@@ -330,15 +356,16 @@ fn watch_certs(inner: Weak<Inner>, mut changes: tokio::sync::watch::Receiver<u64
     }))
 }
 
-/// How often `config.toml` and `cert` are checked for changes.
+/// How often `config.toml`, `cert` and `ssh.cert` are checked for changes.
 const CONFIG_POLL: Duration = Duration::from_secs(2);
 
-/// Reloads when `config.toml` or `cert` changes, as `knit reload` would. A config that
-/// doesn't parse is logged and the running one kept, so a half-saved file does no harm.
+/// Reloads when `config.toml`, `cert` or `ssh.cert` changes, as `knit reload` would. A
+/// config that doesn't parse is logged and the running one kept, so a half-saved file does
+/// no harm.
 fn watch_config(inner: Weak<Inner>) -> Task {
     Task(tokio::spawn(async move {
         let stamp = |dir: &ConfigDir| {
-            [dir.config_file(), dir.cert_file()].map(|path| {
+            [dir.config_file(), dir.cert_file(), dir.ssh_cert_file()].map(|path| {
                 let meta = std::fs::metadata(path).ok()?;
                 Some((meta.modified().ok()?, meta.len()))
             })
@@ -474,7 +501,8 @@ impl Inner {
         self.policy.set(&config);
         self.membership.configure(
             config.network.id,
-            own_chain(&self.dir, &self.endpoint.id(), config.network.id),
+            own_credential(&self.dir, &self.endpoint.id(), config.network.id),
+            config.network.ssh_ca.clone(),
         );
         self.membership.set_issuer(config.network.issuer);
         self.cert_changed.notify_one();
@@ -501,9 +529,12 @@ impl Inner {
 
     /// The claims in this node's own certificate.
     pub(crate) fn own_member(&self) -> Option<Member> {
-        match self.membership.own()?.1.member.body.claims {
-            Claims::Member(member) => Some(member),
-            Claims::Issuer(_) => None,
+        match self.membership.own()?.1 {
+            Credential::Chain(chain) => match chain.member.body.claims {
+                Claims::Member(member) => Some(member),
+                Claims::Issuer(_) => None,
+            },
+            Credential::Ssh(_) => None,
         }
     }
 

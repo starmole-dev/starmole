@@ -15,6 +15,7 @@ use url::Url;
 use crate::cert::Chain;
 use crate::congestion::Congestion;
 use crate::forward::{ExposeRule, LocalForward, SocksListen};
+use crate::sshcert::SshCa;
 use crate::{EndpointId, network::NetworkId};
 
 /// The config directory of a daemon running as root.
@@ -61,6 +62,11 @@ impl ConfigDir {
     /// This node's certificate chain, as installed by `knit cert install`.
     pub fn cert_file(&self) -> PathBuf {
         self.0.join("cert")
+    }
+
+    /// An OpenSSH certificate for this node's key, used when there's no `cert`.
+    pub fn ssh_cert_file(&self) -> PathBuf {
+        self.0.join("ssh.cert")
     }
 
     pub fn network_key(&self) -> PathBuf {
@@ -252,6 +258,10 @@ pub struct NetworkConfig {
     pub port: Option<u16>,
     /// The node that renews this node's certificate. `knit join` sets it.
     pub issuer: Option<EndpointId>,
+    /// SSH certificate authorities whose user certificates for a node's key count as
+    /// membership, as OpenSSH public key lines.
+    #[serde(default)]
+    pub ssh_ca: Vec<SshCa>,
 }
 
 impl Default for NetworkConfig {
@@ -262,6 +272,7 @@ impl Default for NetworkConfig {
             address_lookup: AddressLookup::N0,
             port: None,
             issuer: None,
+            ssh_ca: Vec::new(),
         }
     }
 }
@@ -447,12 +458,14 @@ pub struct AllowRule {
 }
 
 /// Matches certificate claims: `tag:server`, `group:ops`, `user:alice@corp`,
-/// `name:laptop` or `node:<id>`.
+/// `name:laptop`, `principal:deploy` (from an SSH certificate) or `node:<id>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selector {
     Tag(String),
     Group(String),
     User(String),
+    /// A principal in an SSH certificate.
+    Principal(String),
     Name(String),
     Node(EndpointId),
 }
@@ -471,6 +484,7 @@ impl FromStr for Selector {
             "group" => Self::Group(value),
             "user" => Self::User(value),
             "name" => Self::Name(value),
+            "principal" => Self::Principal(value),
             "node" => Self::Node(
                 value
                     .parse()
@@ -478,7 +492,7 @@ impl FromStr for Selector {
             ),
             other => {
                 return Err(format!(
-                    "selector {s:?}: unknown kind {other:?} (use tag, group, user, name or node)"
+                    "selector {s:?}: unknown kind {other:?} (use tag, group, user, name, principal or node)"
                 ));
             }
         })
@@ -538,7 +552,7 @@ mod tests {
         let n = node();
         let c = Config::parse(&format!(
             "[network]\nid = \"{}\"\n\n\
-             [[allow]]\nfrom = [\"tag:server\", \"group:ops\", \"user:alice@corp\", \"name:laptop\", \"node:{n}\"]\ncaps = [\"shell\", \"exec\"]\n",
+             [[allow]]\nfrom = [\"tag:server\", \"group:ops\", \"user:alice@corp\", \"name:laptop\", \"principal:deploy\", \"node:{n}\"]\ncaps = [\"shell\", \"exec\"]\n",
             node()
         ))
         .unwrap();
@@ -550,10 +564,21 @@ mod tests {
                 Selector::Group("ops".into()),
                 Selector::User("alice@corp".into()),
                 Selector::Name("laptop".into()),
+                Selector::Principal("deploy".into()),
                 Selector::Node(n),
             ]
         );
         assert_eq!(c.allow[0].caps, vec![CapName::Shell, CapName::Exec]);
+    }
+
+    #[test]
+    fn ssh_cas_parse_and_must_be_keys() {
+        let ca = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILUqS+QUzXBluRRYUEY4cLEoyhVxJlIRvZCEvrNw5B9F vault";
+        let c = Config::parse(&format!("[network]\nssh_ca = [\"{ca}\"]\n")).unwrap();
+        assert_eq!(c.network.ssh_ca.len(), 1);
+        assert_eq!(c.network.ssh_ca[0].to_string(), ca);
+        let err = Config::parse("[network]\nssh_ca = [\"ssh-ed25519 nope\"]\n").unwrap_err();
+        assert!(format!("{err:#}").contains("OpenSSH public key"), "{err:#}");
     }
 
     #[test]

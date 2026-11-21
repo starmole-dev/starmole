@@ -16,6 +16,7 @@ pub fn local_only() -> NetworkConfig {
         address_lookup: AddressLookup::Off,
         port: None,
         issuer: None,
+        ssh_ca: vec![],
     }
 }
 
