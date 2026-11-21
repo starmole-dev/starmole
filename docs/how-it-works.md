@@ -1,5 +1,38 @@
 # How it works
 
+## The parts
+
+```text
+   home                                                     workstation
+  ┌────────────────────┐                                   ┌────────────────────┐
+  │ knit daemon        │◀════════ QUIC, direct ═══════════▶│ knit daemon        │
+  │  identity.key      │       (TLS bound to node keys)    │  identity.key      │
+  │  cert   (member)   │                                   │  cert   (member)   │
+  │  config (rules)    │                                   │  config (rules)    │
+  └──┬──────────────┬──┘                                   └──┬──────────────┬──┘
+     │ publish,     │ fallback path,                          │              │
+     │ look up      │ encrypted packets only                  │              │
+     ▼              ▼                                         ▼              ▼
+  ┌────────────────────┐   ┌────────────────────┐
+  │ address lookup     │   │ relay              │   helpers for finding each other
+  │ (DNS / pkarr)      │   │                    │   and getting packets through
+  └────────────────────┘   └────────────────────┘
+```
+
+Four questions get answered when one machine connects to another, each by a different part:
+
+1. **Which machine is this?** Its key. A node id is a public key, and the QUIC connection
+   proves the other side holds the private half.
+2. **How do we reach it?** Address lookup, relays, hole punching and port mapping. They
+   help packets get through and decide nothing else.
+3. **Is it one of ours?** Its certificate, signed by the network key, checked locally against
+   the network id in config.toml.
+4. **What may it do here?** This machine's `[[allow]]` rules, matched against the
+   certificate.
+
+Only the machines themselves take part in 1, 3 and 4. See
+[What each part is trusted with](#what-each-part-is-trusted-with).
+
 ## Machines are keys
 
 Every machine has an ed25519 key pair (`identity.key`). The public key is its node id, and
@@ -113,6 +146,28 @@ Routes come from `[[peer]]` entries and from members' certificates, and change a
 join, leave or are revoked. Subnets a machine exposes are announced to peers when the tun
 connection comes up.
 
+## What each part is trusted with
+
+| Part | Run by | Sees | Can it let someone in? | If it fails or lies |
+|---|---|---|---|---|
+| Relay | n0, or you | Encrypted QUIC packets, which node ids talk, when, how much | No | Relayed connections fail; direct ones carry on |
+| Address lookup (DNS, pkarr) | n0, or you | Each node's relay and addresses | No: records are signed by the node's key, and a wrong address only reaches a machine that can't prove the key | New connections may not find a peer; ones with `addrs` in config still connect |
+| Router port mapping | Your router | A port request | No | Fewer direct paths |
+| Network key | You, offline | Nothing at runtime | Yes, by signing certificates; that's its job | Keep it offline; it's only needed to invite and revoke |
+| Issuer | A machine you choose | Invites, names it issued | Yes, within the limits the network key gave it | Revoke its issuer certificate |
+| Each machine's rules | That machine | Its own connections | Only to itself | Only that machine is affected |
+
+The relay and the lookup service are infrastructure in the middle, like the internet routers
+between two ssh hosts. A connection's TLS is bound to node keys, so a relay or a forged DNS
+answer can't stand in for a machine. The worst they can do is keep machines from finding
+each other, and see who talks to whom.
+
+When n0's relays and lookup service are unreachable, connections that are up keep going,
+peers with `addrs` in config.toml still connect directly, and certificates, revocations and
+rules all keep working, since every check is local. To depend on nothing outside your own
+machines, run your own relay and lookup server (see
+[setup](setup.md#using-your-own-relay-and-lookup-servers)).
+
 ## Files
 
 Everything lives in `~/.config/meshknit` (or `$XDG_CONFIG_HOME/meshknit`, or `--config-dir`),
@@ -130,6 +185,6 @@ or `/etc/meshknit` for a daemon running as root:
 
 The daemon's socket is `$XDG_RUNTIME_DIR/meshknit/daemon.sock`, or
 `~/.local/state/meshknit/daemon.sock` where `XDG_RUNTIME_DIR` isn't set, as on macOS. Only
-its user can open it. A daemon running as root listens on `/var/run/meshknit/daemon.sock`,
-which every local user can open; it asks the kernel who is on the other end of each connection
+its user can open it. A system daemon (as root, or as a service user like the NixOS
+module's) listens on `/var/run/meshknit/daemon.sock`, which every local user can open; it asks the kernel who is on the other end of each connection
 and lets only root and the `[daemon] operators` do more than look.
