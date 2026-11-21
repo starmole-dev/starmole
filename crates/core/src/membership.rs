@@ -1,12 +1,16 @@
 //! Membership by credential: peers swap credentials (certificate chains, or SSH
 //! certificates from a trusted CA) on first contact (`meshknit/cert/2`), and members keep
 //! each other up to date on every credential and the revocation list
-//! (`meshknit/certsync/2`). What a node knows is saved, so names and access survive
+//! (`meshknit/certsync/3`). What a node knows is saved, so names and access survive
 //! restarts.
 //!
 //! In `meshknit/cert/2` the asker sends its network id and credential. The responder
 //! verifies it against the connection's peer, remembers it, and answers with its own. A
 //! node without a valid credential learns nothing about the responder.
+//!
+//! In `meshknit/certsync/3` the asker sends a digest of what it knows. If the responder's
+//! digest matches, it says so and they're done; otherwise the asker sends everything it
+//! knows and the responder answers with the same.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -35,7 +39,7 @@ use crate::sshcert::SshCa;
 
 pub const ALPN: &[u8] = b"meshknit/cert/2";
 /// Members swapping every credential they hold and their revocation list.
-pub const SYNC_ALPN: &[u8] = b"meshknit/certsync/2";
+pub const SYNC_ALPN: &[u8] = b"meshknit/certsync/3";
 
 /// Limit for a whole exchange, dial included.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -66,6 +70,49 @@ struct Known {
     network: NetworkId,
     credentials: Vec<Credential>,
     revocations: Option<RevocationList>,
+}
+
+impl Known {
+    /// The same for two nodes that know the same, whatever order they hold it in.
+    fn digest(&self) -> [u8; 32] {
+        fn encode<T: Serialize>(value: &T) -> Vec<u8> {
+            postcard::to_stdvec(value).expect("known credentials always serialize")
+        }
+        let mut credentials: Vec<Vec<u8>> = self.credentials.iter().map(encode).collect();
+        credentials.sort_unstable();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&encode(&self.network));
+        hasher.update(&encode(&self.revocations));
+        for credential in &credentials {
+            hasher.update(&(credential.len() as u64).to_be_bytes());
+            hasher.update(credential);
+        }
+        *hasher.finalize().as_bytes()
+    }
+}
+
+/// Opens a sync.
+#[derive(Debug, Serialize, Deserialize)]
+struct Offer {
+    network: NetworkId,
+    digest: [u8; 32],
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Answer {
+    /// The responder knows the same; nothing more is sent.
+    Same,
+    /// The asker should send what it knows.
+    Differs,
+}
+
+/// How a sync went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Synced {
+    /// Both knew the same already.
+    Same,
+    /// They swapped what they know.
+    Swapped,
 }
 
 /// This node's side of membership: its own credential, the ones it has learned and the
@@ -249,28 +296,45 @@ impl Membership {
         SyncTask(tokio::spawn(sync_loop(Arc::downgrade(&self.0))))
     }
 
-    /// Swaps everything known with `peer`.
-    pub async fn sync_with(&self, peer: EndpointId) -> Result<()> {
+    /// Swaps everything known with `peer`, unless it already knows the same.
+    pub async fn sync_with(&self, peer: EndpointId) -> Result<Synced> {
         let ours = self.known().context("this node has no certificate")?;
+        let offer = Offer {
+            network: ours.network,
+            digest: ours.digest(),
+        };
         let swap = async {
             let conn = self.0.endpoint.connect(peer, SYNC_ALPN).await?;
             let (mut send, mut recv) = conn.open_bi().await?;
-            write_frame(&mut send, &ours).await?;
-            send.finish()?;
-            let theirs: Known = read_frame(&mut recv)
+            write_frame(&mut send, &offer).await?;
+            let answer: Answer = read_frame(&mut recv)
                 .await?
-                .context("peer closed without replying")?;
+                .context("peer closed without answering")?;
+            let theirs = match answer {
+                Answer::Same => None,
+                Answer::Differs => {
+                    write_frame(&mut send, &ours).await?;
+                    send.finish()?;
+                    let theirs: Known = read_frame(&mut recv)
+                        .await?
+                        .context("peer closed without replying")?;
+                    Some(theirs)
+                }
+            };
             conn.close(0u32.into(), b"done");
             anyhow::Ok(theirs)
         };
         let theirs = tokio::time::timeout(TIMEOUT, swap)
             .await
             .map_err(|_| anyhow::anyhow!("timed out"))??;
+        let Some(theirs) = theirs else {
+            return Ok(Synced::Same);
+        };
         if theirs.network != ours.network {
             bail!("peer is in another network");
         }
         self.merge(theirs);
-        Ok(())
+        Ok(Synced::Swapped)
     }
 
     /// Returns whether to try again soon: the issuer couldn't be reached and no other
@@ -473,11 +537,25 @@ impl Membership {
 
     async fn serve_sync(&self, conn: &Connection) -> Result<()> {
         let (mut send, mut recv) = conn.accept_bi().await?;
-        let theirs: Known = tokio::time::timeout(TIMEOUT, read_frame(&mut recv))
+        let offer: Offer = tokio::time::timeout(TIMEOUT, read_frame(&mut recv))
             .await
             .context("timed out waiting for sync")??
             .context("peer closed without syncing")?;
         let ours = self.known().context("this node has no certificate")?;
+        if offer.network != ours.network {
+            bail!("peer is in another network");
+        }
+        if offer.digest == ours.digest() {
+            write_frame(&mut send, &Answer::Same).await?;
+            send.finish()?;
+            send.stopped().await?;
+            return Ok(());
+        }
+        write_frame(&mut send, &Answer::Differs).await?;
+        let theirs: Known = tokio::time::timeout(TIMEOUT, read_frame(&mut recv))
+            .await
+            .context("timed out waiting for sync")??
+            .context("peer closed without syncing")?;
         if theirs.network != ours.network {
             bail!("peer is in another network");
         }
@@ -531,7 +609,7 @@ impl ProtocolHandler for Membership {
     }
 }
 
-/// Serves `meshknit/certsync/1`. Guard it: only members should sync.
+/// Serves `meshknit/certsync/3`. Guard it: only members should sync.
 #[derive(Debug, Clone)]
 pub struct SyncHandler(pub Membership);
 
@@ -703,6 +781,60 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("the laptop never got the list");
+    }
+
+    #[test]
+    fn digest_ignores_order_and_sees_changes() {
+        let net = Net::new();
+        let (a, b) = (SecretKey::generate(), SecretKey::generate());
+        let known = |credentials: Vec<Chain>, revocations| Known {
+            network: net.id,
+            credentials: credentials.into_iter().map(Credential::Chain).collect(),
+            revocations,
+        };
+        let (ca, cb) = (net.chain(&a, "a"), net.chain(&b, "b"));
+        let digest = known(vec![ca.clone(), cb.clone()], None).digest();
+        assert_eq!(digest, known(vec![cb.clone(), ca.clone()], None).digest());
+        assert_ne!(digest, known(vec![ca.clone()], None).digest());
+        assert_ne!(
+            digest,
+            known(vec![ca.clone(), cb.clone()], Some(net.revoke(1, &a))).digest()
+        );
+        let other = Known {
+            network: Net::new().id,
+            ..known(vec![ca, cb], None)
+        };
+        assert_ne!(digest, other.digest());
+    }
+
+    #[tokio::test]
+    async fn members_that_know_the_same_only_swap_digests() {
+        let (net, dir) = (Net::new(), tempfile::tempdir().unwrap());
+        let home = Node::start(&net, &dir, "home").await;
+        let work = Node::start(&net, &dir, "work").await;
+        let laptop = Node::start(&net, &dir, "laptop").await;
+        work.reach(&home);
+        laptop.reach(&home);
+
+        let home_id = home.id();
+        let sync = |node: &Node| {
+            let membership = node.membership.clone();
+            async move { membership.sync_with(home_id).await }
+        };
+        assert_eq!(sync(&work).await.unwrap(), Synced::Swapped);
+        assert_eq!(sync(&work).await.unwrap(), Synced::Same);
+
+        // The laptop joining changes what home knows, so work swaps once more.
+        assert_eq!(sync(&laptop).await.unwrap(), Synced::Swapped);
+        assert_eq!(sync(&work).await.unwrap(), Synced::Swapped);
+        assert!(work.knows(&laptop));
+        assert_eq!(sync(&work).await.unwrap(), Synced::Same);
+
+        home.membership
+            .update_revocations(net.revoke(1, &SecretKey::generate()))
+            .unwrap();
+        assert_eq!(sync(&work).await.unwrap(), Synced::Swapped);
+        assert!(work.membership.revocations().is_some());
     }
 
     #[tokio::test]

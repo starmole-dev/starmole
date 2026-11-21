@@ -97,13 +97,18 @@ presented; both end up as the same set of claims.
 When two machines meet, they swap certificates over `meshknit/cert/2`. The side that's asked only
 answers after the asker's certificate checks out, so a stranger learns nothing.
 
-Members also keep each other up to date over `meshknit/certsync/2`: every few minutes each
-daemon swaps everything it knows (all certificates and the revocation list) with a few
-other members. So a machine knows the names and addresses of members it has never talked
-to, and keeps knowing them across restarts, since it saves what it learned to
-`~/.config/meshknit/peers`. A machine that knows no other members yet, such as a fresh one
-or one that lost that file, syncs with its issuer (`[network] issuer`) first. Every member
-does the same, so the issuer soon knows everyone and passes them on.
+Members also keep each other up to date over `meshknit/certsync/3`: every few minutes each
+daemon syncs with a few other members. It first sends a hash of everything it knows (all
+certificates and the revocation list). If the other side has the same hash, that's it,
+which is what happens most rounds. Otherwise they swap everything. So a machine knows the
+node ids, names and tun addresses of members it has never talked to, and keeps knowing them
+across restarts, since it saves what it learned to `~/.config/meshknit/peers`. A machine
+that knows no other members yet, such as a fresh one or one that lost that file, syncs with
+its issuer (`[network] issuer`) first. Every member does the same, so the issuer soon knows
+everyone and passes them on.
+
+Network addresses aren't synced. Where a node id can be reached always comes from the
+address lookup, or from `addrs` in config.
 
 ### Access rules
 
