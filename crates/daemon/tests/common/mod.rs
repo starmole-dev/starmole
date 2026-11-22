@@ -203,3 +203,25 @@ pub async fn exec_on(from: &Node, peer: &str) -> anyhow::Result<Vec<u8>> {
     .await?;
     Ok(out)
 }
+
+/// Polls `exec_on(from, peer)` for a few seconds, until it works.
+pub async fn eventually_exec(from: &Node, peer: &str) {
+    let mut last = None;
+    for _ in 0..50 {
+        match exec_on(from, peer).await {
+            Ok(out) => return assert_eq!(out, b"hi\n"),
+            Err(e) => last = Some(e),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("exec on {peer} never worked: {:#}", last.unwrap());
+}
+
+/// Replaces `node`'s config with `config` and reloads it.
+pub async fn reload(node: &Node, config: &str) {
+    std::fs::write(node.path().join("config.toml"), config).unwrap();
+    assert_eq!(
+        node.request(&Request::Reload).await.unwrap(),
+        Response::Reloaded
+    );
+}

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Net, Node, Setup, exec_on, introduce, spawn, start};
+use common::{Net, Node, Setup, eventually_exec, exec_on, introduce, reload, spawn, start};
 use starmole_core::testing::loopback_addr;
 use starmole_daemon::ipc::{Request, Response};
 use starmole_proto_shell::channels::ClientForwards;
@@ -133,27 +133,6 @@ async fn reload_installs_a_new_cert() {
 }
 
 const ADMINS_GET_EXEC: &str = "[[allow]]\nfrom = [\"tag:admin\"]\ncaps = [\"exec\"]\n";
-
-async fn reload(node: &Node, config: &str) {
-    std::fs::write(node.path().join("config.toml"), config).unwrap();
-    assert_eq!(
-        node.request(&Request::Reload).await.unwrap(),
-        Response::Reloaded
-    );
-}
-
-/// Polls `exec_on(from, peer)` for a few seconds, until it works.
-async fn eventually_exec(from: &Node, peer: &str) {
-    let mut last = None;
-    for _ in 0..50 {
-        match exec_on(from, peer).await {
-            Ok(out) => return assert_eq!(out, b"hi\n"),
-            Err(e) => last = Some(e),
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    panic!("exec on {peer} never worked: {:#}", last.unwrap());
-}
 
 #[tokio::test]
 async fn members_with_nothing_saved_learn_each_other_from_the_issuer() {
