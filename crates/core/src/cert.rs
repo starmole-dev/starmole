@@ -15,13 +15,17 @@ use serde::{Deserialize, Serialize};
 use crate::hex;
 use crate::network::NetworkId;
 
-const CERT_DOMAIN: &[u8] = b"meshknit/cert/v1";
-const CERT_ID_DOMAIN: &[u8] = b"meshknit/cert-id/v1";
-const REVOCATION_DOMAIN: &[u8] = b"meshknit/revocations/v1";
+const CERT_DOMAIN: &[u8] = b"starmole/cert/v1";
+const CERT_ID_DOMAIN: &[u8] = b"starmole/cert-id/v1";
+const REVOCATION_DOMAIN: &[u8] = b"starmole/revocations/v1";
 const VERSION: u8 = 1;
-const TEXT_PREFIX: &str = "knitcert1:";
-/// Starts the text form of an issuer cert, telling it apart from a chain's.
-pub const ISSUER_TEXT_PREFIX: &str = "knitissuer1:";
+const TEXT_PREFIX: &str = "starmolecert1:";
+const ISSUER_TEXT_PREFIX: &str = "starmoleissuer1:";
+
+/// Whether `text` is an issuer cert's text form, as opposed to a chain's.
+pub fn is_issuer_text(text: &str) -> bool {
+    text.trim_start().starts_with(ISSUER_TEXT_PREFIX)
+}
 
 /// Clock difference tolerated between nodes, in seconds.
 pub const MAX_SKEW: u64 = 5 * 60;
@@ -156,7 +160,7 @@ pub enum CertError {
     WrongSubject,
     #[error("SSH certificate isn't signed by a trusted CA")]
     UntrustedSshCa,
-    #[error("SSH certificate has critical option {0:?}, which knit can't enforce")]
+    #[error("SSH certificate has critical option {0:?}, which starmole can't enforce")]
     UnsupportedSshOption(String),
     #[error("malformed: {0}")]
     Malformed(String),
@@ -885,14 +889,14 @@ mod tests {
         let (net, node) = (net(), SecretKey::generate());
         let chain = root_signed(&net, &node, member(&["server"]));
         let text = chain.to_text();
-        assert!(text.starts_with("knitcert1:"));
+        assert!(text.starts_with("starmolecert1:"));
         assert_eq!(Chain::from_text(&format!("  {text}\n")).unwrap(), chain);
         for junk in [
             "",
-            "knitcert1:",
-            "knitcert1:abc",
-            "knitcert1:zz",
-            "knitcert1:ééé",
+            "starmolecert1:",
+            "starmolecert1:abc",
+            "starmolecert1:zz",
+            "starmolecert1:ééé",
             &text[7..],
         ] {
             assert!(
@@ -936,14 +940,14 @@ mod tests {
             .issuer
             .unwrap();
         let text = cert.to_issuer_text();
-        assert!(text.starts_with("knitissuer1:"));
+        assert!(text.starts_with("starmoleissuer1:"));
         let parsed = Cert::from_issuer_text(&text).unwrap();
         assert_eq!(parsed, cert);
         assert_eq!(
             parsed.verify_issuer(&net.id, &issuer.public(), NOW),
             Ok(&limits())
         );
-        assert!(Cert::from_issuer_text("knitcert1:00").is_err());
+        assert!(Cert::from_issuer_text("starmolecert1:00").is_err());
 
         let wrong = |r: Result<&IssuerLimits, CertError>| r.unwrap_err();
         assert_eq!(

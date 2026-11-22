@@ -4,13 +4,13 @@ use std::time::Duration;
 use anyhow::Result;
 use iroh::SecretKey;
 use iroh::protocol::Router;
-use meshknit_core::config::Config;
-use meshknit_core::framing::{read_frame, write_frame};
-use meshknit_core::policy::AllowlistPolicy;
-use meshknit_core::testing::{bind, bind_with, loopback_addr};
-use meshknit_proto_shell::ShellReply;
-use meshknit_proto_shell::channels::ClientForwards;
-use meshknit_proto_shell::exec::{
+use starmole_core::config::Config;
+use starmole_core::framing::{read_frame, write_frame};
+use starmole_core::policy::AllowlistPolicy;
+use starmole_core::testing::{bind, bind_with, loopback_addr};
+use starmole_proto_shell::ShellReply;
+use starmole_proto_shell::channels::ClientForwards;
+use starmole_proto_shell::exec::{
     ALPN, ExecClientFrame, ExecRequest, ExecServer, ExecServerFrame, run,
 };
 
@@ -328,7 +328,7 @@ async fn no_agent_socket_without_forwarding() {
     let h = Harness::new(r#"["shell"]"#).await;
     let out = h
         .exec(
-            &["case \"$SSH_AUTH_SOCK\" in */knit-agent-*) echo forwarded;; *) echo none;; esac"],
+            &["case \"$SSH_AUTH_SOCK\" in */starmole-agent-*) echo forwarded;; *) echo none;; esac"],
             vec![],
         )
         .await

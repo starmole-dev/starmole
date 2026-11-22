@@ -1,4 +1,4 @@
-//! The connection log: [`meshknit_core::audit`] events, one JSON object per line, in
+//! The connection log: [`starmole_core::audit`] events, one JSON object per line, in
 //! `connections.log` in the config directory. When the file passes [`MAX_SIZE`] it moves to
 //! `connections.log.1`, replacing the one before, so the log keeps between one and two
 //! files' worth.
@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
-use meshknit_core::audit::TARGET;
 use serde::{Deserialize, Serialize};
+use starmole_core::audit::TARGET;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer;
@@ -80,7 +80,7 @@ impl<S: Subscriber> Layer<S> for Recorder {
         let mut visitor = Fields::default();
         event.record(&mut visitor);
         let entry = Entry {
-            time: meshknit_core::cert::now(),
+            time: starmole_core::cert::now(),
             event: visitor.event.unwrap_or_default(),
             peer: visitor.peer,
             fields: visitor.fields,

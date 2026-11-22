@@ -1,5 +1,5 @@
 [package]
-name = "meshknit-cli"
+name = "starmole-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,19 +10,19 @@ clap.workspace = true
 ipnet.workspace = true
 libc.workspace = true
 iroh = { workspace = true, features = ["unstable-net-report"] }
-meshknit-core.workspace = true
-meshknit-daemon.workspace = true
-meshknit-proto-fwd.workspace = true
-meshknit-proto-shell.workspace = true
+starmole-core.workspace = true
+starmole-daemon.workspace = true
+starmole-proto-fwd.workspace = true
+starmole-proto-shell.workspace = true
 tokio.workspace = true
 chrono.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
 portable-pty.workspace = true
-meshknit-core = { workspace = true, features = ["test-support"] }
+starmole-core = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [[bin]]
-name = "knit"
+name = "starmole"
 path = "src/main.rs"

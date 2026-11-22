@@ -17,7 +17,8 @@ mod netlink;
 mod route_cmd;
 
 #[cfg(target_os = "linux")]
-const PRIVILEGE_HINT: &str = "needs CAP_NET_ADMIN, e.g. sudo setcap cap_net_admin+ep $(which knit)";
+const PRIVILEGE_HINT: &str =
+    "needs CAP_NET_ADMIN, e.g. sudo setcap cap_net_admin+ep $(which starmole)";
 #[cfg(not(target_os = "linux"))]
 const PRIVILEGE_HINT: &str = "needs root";
 

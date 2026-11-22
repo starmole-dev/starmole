@@ -5,7 +5,7 @@
 ```text
    home                                                     workstation
   ┌────────────────────┐                                   ┌────────────────────┐
-  │ knit daemon        │◀════════ QUIC, direct ═══════════▶│ knit daemon        │
+  │ starmole daemon        │◀════════ QUIC, direct ═══════════▶│ starmole daemon        │
   │  identity.key      │       (TLS bound to node keys)    │  identity.key      │
   │  cert   (member)   │                                   │  cert   (member)   │
   │  config (rules)    │                                   │  config (rules)    │
@@ -54,15 +54,15 @@ Connections go through [iroh](https://iroh.computer):
 - The daemon also asks the router for a port mapping over UPnP, PCP or NAT-PMP, which makes
   direct paths possible behind NATs that would otherwise block them.
 
-The relay only ever sees encrypted QUIC packets. `knit status` and `knit ping` show whether a
-connection is direct or relayed. `knit status` also lists members it isn't connected to,
+The relay only ever sees encrypted QUIC packets. `starmole status` and `starmole ping` show
+whether a connection is direct or relayed. `starmole status` also lists members it isn't connected to,
 and when each was last connected.
 
 ## Protocols
 
 Each feature is a separate QUIC protocol (ALPN) on the same connection machinery:
-`meshknit/shell/1`, `meshknit/exec/1`, `meshknit/fwd/1`, `meshknit/tun/1`, plus
-`meshknit/echo/0` for `knit ping`. Shells, commands and forwards use streams. The tun
+`starmole/shell/1`, `starmole/exec/1`, `starmole/fwd/1`, `starmole/tun/1`, plus
+`starmole/echo/0` for `starmole ping`. Shells, commands and forwards use streams. The tun
 device sends IP packets as QUIC datagrams, so a lost packet is just lost, as it would be
 on a normal link, and TCP inside the tunnel handles it.
 
@@ -82,7 +82,7 @@ The network is named by the public half of its network key. A member certificate
 valid for a time window, and is signed by the network key. Any machine can check that
 against the network id in its config, without asking anyone.
 
-Certificates are small, binary, and text when you need to paste them (`knitcert1:...`). The
+Certificates are small, binary, and text when you need to paste them (`starmolecert1:...`). The
 network key can also sign an issuer certificate for another machine, with limits on the
 tags, groups, addresses and lifetimes it may hand out. A member certificate from that
 issuer travels with the issuer's certificate, and verifiers check both.
@@ -94,15 +94,15 @@ presented; both end up as the same set of claims.
 
 ### Learning each other's certificates
 
-When two machines meet, they swap certificates over `meshknit/cert/2`. The side that's asked only
+When two machines meet, they swap certificates over `starmole/cert/2`. The side that's asked only
 answers after the asker's certificate checks out, so a stranger learns nothing.
 
-Members also keep each other up to date over `meshknit/certsync/3`: every few minutes each
+Members also keep each other up to date over `starmole/certsync/3`: every few minutes each
 daemon syncs with a few other members. It first sends a hash of everything it knows (all
 certificates and the revocation list). If the other side has the same hash, that's it,
 which is what happens most rounds. Otherwise they swap everything. So a machine knows the
 node ids, names and tun addresses of members it has never talked to, and keeps knowing them
-across restarts, since it saves what it learned to `~/.config/meshknit/peers`. A machine
+across restarts, since it saves what it learned to `~/.config/starmole/peers`. A machine
 that knows no other members yet, such as a fresh one or one that lost that file, syncs with
 its issuer (`[network] issuer`) first. Every member does the same, so the issuer soon knows
 everyone and passes them on.
@@ -128,8 +128,8 @@ forwarding belongs to that user.
 
 An invite token holds the network id, the issuer's node id and relay, a random secret and
 an expiry. The issuer keeps the secret's hash together with the name and tags it promised.
-`knit join` connects to the issuer over `meshknit/enroll/1` and sends the secret; the issuer checks
-it, signs a certificate for the key that connected, and forgets the secret. The private key
+`starmole join` connects to the issuer over `starmole/enroll/1` and sends the secret; the issuer
+checks it, signs a certificate for the key that connected, and forgets the secret. The private key
 of the new machine never moves, and the token can't be edited to ask for more.
 
 Renewal uses the same protocol: a machine with a valid certificate asks its issuer for a
@@ -180,8 +180,8 @@ machines, run your own relay and lookup server (see
 
 ## Files
 
-Everything lives in `~/.config/meshknit` (or `$XDG_CONFIG_HOME/meshknit`, or `--config-dir`),
-or `/etc/meshknit` for a daemon running as root:
+Everything lives in `~/.config/starmole` (or `$XDG_CONFIG_HOME/starmole`, or `--config-dir`),
+or `/etc/starmole` for a daemon running as root:
 
 | File | What |
 |---|---|
@@ -190,13 +190,13 @@ or `/etc/meshknit` for a daemon running as root:
 | `cert` | This machine's certificate chain. |
 | `ssh.cert` | An SSH certificate for this machine's key, used when there's no `cert`. |
 | `peers` | Certificates and the revocation list learned from other members. |
-| `connections.log` | Who connected and what they did; `knit log` shows it. Moves to `connections.log.1` at 1 MiB. |
-| `network.key` | The network key, on the machine that ran `knit net init`. |
+| `connections.log` | Who connected and what they did; `starmole log` shows it. Moves to `connections.log.1` at 1 MiB. |
+| `network.key` | The network key, on the machine that ran `starmole net init`. |
 | `issuer.cert` | An issuer certificate, on a machine the network key delegated to. |
 | `issuer` | Open invites, issued names and the revocation list, on issuers. |
 
-The daemon's socket is `$XDG_RUNTIME_DIR/meshknit/daemon.sock`, or
-`~/.local/state/meshknit/daemon.sock` where `XDG_RUNTIME_DIR` isn't set, as on macOS. Only
+The daemon's socket is `$XDG_RUNTIME_DIR/starmole/daemon.sock`, or
+`~/.local/state/starmole/daemon.sock` where `XDG_RUNTIME_DIR` isn't set, as on macOS. Only
 its user can open it. A system daemon (as root, or as a service user like the NixOS
-module's) listens on `/var/run/meshknit/daemon.sock`, which every local user can open; it asks the kernel who is on the other end of each connection
-and lets only root and the `[daemon] operators` do more than look.
+module's) listens on `/var/run/starmole/daemon.sock`, which every local user can open; it asks
+the kernel who is on the other end of each connection and lets only root and the `[daemon] operators` do more than look.

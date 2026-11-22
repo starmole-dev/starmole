@@ -1,4 +1,4 @@
-# Two VMs on one LAN: `a` runs the daemon as root, `b` as the meshknit service user with
+# Two VMs on one LAN: `a` runs the daemon as root, `b` as the starmole service user with
 # CAP_NET_ADMIN and a generated config. Checks that both bring up the tun device, that b's
 # socket is open to an operator, and that the tun carries traffic.
 { self, pkgs }:
@@ -47,7 +47,7 @@ let
       }
     ];
     users.users.alice.isNormalUser = true;
-    services.meshknit = {
+    services.starmole = {
       enable = true;
       tun = true;
       openFirewall = true;
@@ -55,40 +55,40 @@ let
     }
     // extra;
     # Fixed identities, so each side's config can name the other.
-    environment.etc."meshknit-test.key".text = keys.${me};
+    environment.etc."starmole-test.key".text = keys.${me};
   };
 in
 pkgs.testers.runNixOSTest {
-  name = "meshknit";
+  name = "starmole";
   nodes = {
     a = node "a" "b" 1 { runAsRoot = true; };
     b = node "b" "a" 2 { };
   };
   testScript = ''
     def use_identity(machine, dir, owner):
-        machine.wait_for_unit("meshknit.service")
+        machine.wait_for_unit("starmole.service")
         machine.succeed(
-            "systemctl stop meshknit",
-            f"install -m 600 -o {owner} /etc/meshknit-test.key {dir}/identity.key",
-            "systemctl start meshknit",
+            "systemctl stop starmole",
+            f"install -m 600 -o {owner} /etc/starmole-test.key {dir}/identity.key",
+            "systemctl start starmole",
         )
-        machine.wait_for_unit("meshknit.service")
+        machine.wait_for_unit("starmole.service")
 
     start_all()
-    use_identity(a, "/etc/meshknit", "root")
-    use_identity(b, "/var/lib/meshknit", "meshknit")
+    use_identity(a, "/etc/starmole", "root")
+    use_identity(b, "/var/lib/starmole", "starmole")
 
     with subtest("b runs unprivileged"):
-        b.succeed("test \"$(systemctl show -p User --value meshknit)\" = meshknit")
-        b.succeed("test \"$(stat -c %U /var/lib/meshknit/identity.key)\" = meshknit")
+        b.succeed("test \"$(systemctl show -p User --value starmole)\" = starmole")
+        b.succeed("test \"$(stat -c %U /var/lib/starmole/identity.key)\" = starmole")
 
     with subtest("both bring up the tun"):
-        a.wait_until_succeeds("ip link show knit0")
-        b.wait_until_succeeds("ip link show knit0")
+        a.wait_until_succeeds("ip link show starmole0")
+        b.wait_until_succeeds("ip link show starmole0")
 
     with subtest("operators reach the system daemon's socket"):
-        b.succeed("su alice -c 'knit status'")
-        b.succeed("su alice -c 'knit reload'")
+        b.succeed("su alice -c 'starmole status'")
+        b.succeed("su alice -c 'starmole reload'")
 
     with subtest("the tun carries traffic"):
         b.wait_until_succeeds("ping -c 1 -W 1 100.64.0.1", timeout=60)

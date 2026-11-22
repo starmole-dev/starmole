@@ -37,21 +37,21 @@
 
   scripts.build-static.exec = ''
     cargo build --release --target x86_64-unknown-linux-musl --bins "$@"
-    ls -lh target/x86_64-unknown-linux-musl/release/knit
+    ls -lh target/x86_64-unknown-linux-musl/release/starmole
   '';
 
   scripts.test-tun.exec = ''
-    cargo build -p meshknit-cli && scripts/tun-netns-test.sh target/debug/knit
+    cargo build -p starmole-cli && scripts/tun-netns-test.sh target/debug/starmole
   '';
 
   scripts.bench-tun.exec = ''
-    cargo build --release -p meshknit-cli && TUN_BENCH=1 scripts/tun-netns-test.sh target/release/knit
+    cargo build --release -p starmole-cli && TUN_BENCH=1 scripts/tun-netns-test.sh target/release/starmole
   '';
 
   # Symbols and frame pointers so BENCH_PERF=dir gives readable profiles.
   scripts.bench-netns.exec = ''
-    RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling -p meshknit-cli --target-dir target/prof \
-      && scripts/bench-netns.sh target/prof/profiling/knit
+    RUSTFLAGS="-C force-frame-pointers=yes" cargo build --profile profiling -p starmole-cli --target-dir target/prof \
+      && scripts/bench-netns.sh target/prof/profiling/starmole
   '';
 
   git-hooks.hooks = {

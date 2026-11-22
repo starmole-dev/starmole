@@ -24,7 +24,7 @@ pub fn parse(text: &str) -> Result<Installed> {
     if SshCert::looks_like(text) {
         return Ok(Installed::Ssh(SshCert::from_openssh(text)?));
     }
-    if text.trim_start().starts_with(cert::ISSUER_TEXT_PREFIX) {
+    if cert::is_issuer_text(text) {
         return Ok(Installed::Issuer(Cert::from_issuer_text(text)?));
     }
     Ok(Installed::Chain(Chain::from_text(text)?))
@@ -45,7 +45,7 @@ pub fn install(
         Installed::Ssh(cert) => {
             if cert.subject() != Some(*me) {
                 bail!(
-                    "the SSH certificate is for another key; sign the one `knit id --ssh` prints"
+                    "the SSH certificate is for another key; sign the one `starmole id --ssh` prints"
                 );
             }
             if cert.valid_before() <= now {

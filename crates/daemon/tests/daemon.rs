@@ -2,14 +2,14 @@ use std::path::{Path, PathBuf};
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
-use meshknit_core::config::{Config, ConfigDir};
-use meshknit_core::testing::{bind_with, loopback_addr};
-use meshknit_daemon::audit::Entry;
-use meshknit_daemon::ipc::{self, Request, Response};
-use meshknit_daemon::{Daemon, bind_socket};
-use meshknit_proto_shell::ShellRequest;
-use meshknit_proto_shell::channels::ClientForwards;
-use meshknit_proto_shell::client::session;
+use starmole_core::config::{Config, ConfigDir};
+use starmole_core::testing::{bind_with, loopback_addr};
+use starmole_daemon::audit::Entry;
+use starmole_daemon::ipc::{self, Request, Response};
+use starmole_daemon::{Daemon, bind_socket};
+use starmole_proto_shell::ShellRequest;
+use starmole_proto_shell::channels::ClientForwards;
+use starmole_proto_shell::client::session;
 use tempfile::TempDir;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -70,7 +70,7 @@ fn ping(peer: &str, seq: u64) -> Request {
 async fn open_shell_stream(socket: &Path) -> (Response, UnixStream) {
     let request = Request::OpenStream {
         peer: "b".into(),
-        alpn: meshknit_proto_shell::ALPN.to_vec(),
+        alpn: starmole_proto_shell::ALPN.to_vec(),
     };
     ipc::call(socket, &request).await.unwrap()
 }
@@ -234,7 +234,7 @@ async fn stale_socket_is_replaced() {
 
 #[tokio::test]
 async fn exec_through_socket() {
-    use meshknit_proto_shell::exec::{self, ExecRequest};
+    use starmole_proto_shell::exec::{self, ExecRequest};
 
     let (a, _b) = pair(r#"["shell"]"#).await;
     let request = Request::OpenStream {
@@ -307,7 +307,7 @@ async fn log_entries(node: &Node) -> Vec<Entry> {
 /// test runtime is single-threaded, so the daemons' tasks see it too.
 fn record_into(node: &Node) -> tracing::subscriber::DefaultGuard {
     use tracing_subscriber::layer::SubscriberExt;
-    let recorder = meshknit_daemon::audit::Recorder::new(node.dir.path()).layer();
+    let recorder = starmole_daemon::audit::Recorder::new(node.dir.path()).layer();
     tracing::subscriber::set_default(tracing_subscriber::registry().with(recorder))
 }
 

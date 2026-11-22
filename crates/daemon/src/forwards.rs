@@ -1,5 +1,5 @@
 //! Local listeners for the `forward` and `socks` entries of `[[peer]]` in config. Each
-//! accepted connection becomes one `meshknit/fwd/1` stream to the peer.
+//! accepted connection becomes one `starmole/fwd/1` stream to the peer.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use iroh::EndpointId;
-use meshknit_core::config::Config;
-use meshknit_proto_fwd::{forward_connection, socks};
+use starmole_core::config::Config;
+use starmole_proto_fwd::{forward_connection, socks};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 

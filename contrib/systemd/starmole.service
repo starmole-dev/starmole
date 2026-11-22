@@ -1,14 +1,14 @@
 # User service. Install with:
-#   cp contrib/systemd/meshknit.service ~/.config/systemd/user/
-#   systemctl --user enable --now meshknit
+#   cp contrib/systemd/starmole.service ~/.config/systemd/user/
+#   systemctl --user enable --now starmole
 #   loginctl enable-linger "$USER"    # keep running while logged out
 [Unit]
-Description=meshknit daemon
+Description=starmole daemon
 Wants=network-online.target
 After=network-online.target
 
 [Service]
-ExecStart=%h/.local/bin/knit daemon
+ExecStart=%h/.local/bin/starmole daemon
 Restart=on-failure
 RestartSec=2
 

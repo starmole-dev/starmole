@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
-use meshknit_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member};
-use meshknit_core::config::{Config, ConfigDir};
-use meshknit_core::keyfile;
-use meshknit_core::network::NetworkId;
-use meshknit_core::testing::{bind_with, loopback_addr};
-use meshknit_daemon::ipc::{self, Request, Response};
-use meshknit_daemon::{Daemon, bind_socket};
-use meshknit_proto_shell::channels::ClientForwards;
-use meshknit_proto_shell::exec::{self, ExecRequest};
+use starmole_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member};
+use starmole_core::config::{Config, ConfigDir};
+use starmole_core::keyfile;
+use starmole_core::network::NetworkId;
+use starmole_core::testing::{bind_with, loopback_addr};
+use starmole_daemon::ipc::{self, Request, Response};
+use starmole_daemon::{Daemon, bind_socket};
+use starmole_proto_shell::channels::ClientForwards;
+use starmole_proto_shell::exec::{self, ExecRequest};
 use tempfile::TempDir;
 
 pub struct Net {

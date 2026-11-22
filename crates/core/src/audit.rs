@@ -18,4 +18,4 @@
 //! | `enroll.refused` | `reason` |
 
 /// The tracing target of connection log events.
-pub const TARGET: &str = "meshknit::audit";
+pub const TARGET: &str = "starmole::audit";

@@ -1,5 +1,5 @@
 {
-  description = "meshknit: peer-to-peer connectivity addressed by public key";
+  description = "starmole: peer-to-peer connectivity addressed by public key";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -36,7 +36,7 @@
         }
       );
 
-      overlays.default = final: _prev: { meshknit = final.callPackage package { }; };
+      overlays.default = final: _prev: { starmole = final.callPackage package { }; };
 
       nixosModules.default = import ./nix/nixos.nix self;
       homeManagerModules.default = import ./nix/home-manager.nix self;

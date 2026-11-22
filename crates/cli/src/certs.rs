@@ -1,4 +1,4 @@
-//! `knit net sign`, `knit net sign-issuer`, `knit invite`, `knit join`, `knit revoke`, `knit login`, `knit cert install` and `knit cert show`.
+//! `starmole net sign`, `starmole net sign-issuer`, `starmole invite`, `starmole join`, `starmole revoke`, `starmole login`, `starmole cert install` and `starmole cert show`.
 
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -8,14 +8,14 @@ use std::process::Stdio;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use ipnet::IpNet;
-use meshknit_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member, Revocations};
-use meshknit_core::config::{ConfigDir, SYSTEM_CONFIG_DIR};
-use meshknit_core::enroll::InviteSpec;
-use meshknit_core::install::{self, Installed};
-use meshknit_core::network::NetworkId;
-use meshknit_core::sshcert::{SshCert, openssh_public_key};
-use meshknit_core::{EndpointId, SecretKey, keyfile};
-use meshknit_daemon::ipc::{self, Request, Response};
+use starmole_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member, Revocations};
+use starmole_core::config::ConfigDir;
+use starmole_core::enroll::InviteSpec;
+use starmole_core::install::{self, Installed};
+use starmole_core::network::NetworkId;
+use starmole_core::sshcert::{SshCert, openssh_public_key};
+use starmole_core::{EndpointId, SecretKey, keyfile};
+use starmole_daemon::ipc::{self, Request, Response};
 use tokio::io::AsyncWriteExt;
 
 use crate::ThisNode;
@@ -93,7 +93,7 @@ pub struct SignIssuerArgs {
     ttl: u64,
 }
 
-/// An invite for a new node, redeemed with `knit join`.
+/// An invite for a new node, redeemed with `starmole join`.
 #[derive(Args)]
 pub struct InviteArgs {
     #[command(flatten)]
@@ -111,8 +111,8 @@ pub struct InviteArgs {
 
 #[derive(Subcommand)]
 pub enum CertCommand {
-    /// Verify a certificate for this node and install it: from `knit net sign`, an issuer
-    /// certificate, or an OpenSSH certificate for the key `knit id --ssh` prints
+    /// Verify a certificate for this node and install it: from `starmole net sign`, an issuer
+    /// certificate, or an OpenSSH certificate for the key `starmole id --ssh` prints
     Install {
         /// The certificate text, or - for stdin
         cert: String,
@@ -124,12 +124,12 @@ pub enum CertCommand {
     },
 }
 
-/// The network key, which only the machine that ran `knit net init` has.
+/// The network key, which only the machine that ran `starmole net init` has.
 fn network_key(dir: &ConfigDir) -> Result<SecretKey> {
     let path = dir.network_key();
     if !path.exists() {
         bail!(
-            "no network key at {}; sign on the machine that ran `knit net init`",
+            "no network key at {}; sign on the machine that ran `starmole net init`",
             path.display()
         );
     }
@@ -156,7 +156,7 @@ pub fn sign(dir: &ConfigDir, args: SignArgs) -> Result<()> {
         issuer: None,
     };
     eprint!("{}", describe(&chain));
-    eprintln!("install on the node with: knit cert install <text>");
+    eprintln!("install on the node with: starmole cert install <text>");
     println!("{}", chain.to_text());
     Ok(())
 }
@@ -176,7 +176,7 @@ pub async fn invite(socket: &Path, args: InviteArgs) -> Result<()> {
                 "invite for {name}, valid {}; on the new node run:",
                 human(args.expires)
             );
-            eprint!("  knit join ");
+            eprint!("  starmole join ");
             println!("{token}");
             Ok(())
         }
@@ -204,7 +204,7 @@ pub async fn join(socket: &Path, token: &str) -> Result<()> {
     match ipc::request(socket, &request).await? {
         Response::Joined { network, name } => {
             println!("joined network {network} as {name}");
-            eprintln!("let peers in with [[allow]] rules in config.toml, then `knit reload`");
+            eprintln!("let peers in with [[allow]] rules in config.toml, then `starmole reload`");
             Ok(())
         }
         other => bail!("unexpected response: {other:?}"),
@@ -231,7 +231,7 @@ pub fn sign_issuer(dir: &ConfigDir, args: SignIssuerArgs) -> Result<()> {
     );
     let cert = Cert::sign(body, &key)?;
     eprint!("{}", describe_issuer(&cert));
-    eprintln!("install on the issuer with: knit cert install <text>");
+    eprintln!("install on the issuer with: starmole cert install <text>");
     println!("{}", cert.to_issuer_text());
     Ok(())
 }
@@ -252,7 +252,7 @@ pub async fn login(dir: &ConfigDir, socket: &Path) -> Result<()> {
     let helper = match dir.load_config()?.credential.helper {
         Some(helper) => helper,
         // Someone next to a system daemon may have no config of their own.
-        None => ConfigDir::new(SYSTEM_CONFIG_DIR)
+        None => ConfigDir::system()
             .load_config()
             .ok()
             .and_then(|system| system.credential.helper)
@@ -290,17 +290,17 @@ async fn run_helper(helper: &str, node: &EndpointId, network: Option<NetworkId>)
     command
         .arg("-c")
         .arg(helper)
-        .env("KNIT_NODE_ID", node.to_string())
+        .env("STARMOLE_NODE_ID", node.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     if let Some(network) = network {
-        command.env("KNIT_NETWORK", network.to_string());
+        command.env("STARMOLE_NETWORK", network.to_string());
     }
     let mut child = command
         .spawn()
         .with_context(|| format!("running the credential helper `{helper}`"))?;
-    let key = format!("{}\n", openssh_public_key(node, "knit"));
+    let key = format!("{}\n", openssh_public_key(node, "starmole"));
     let mut stdin = child.stdin.take().expect("stdin is piped");
     // A helper that doesn't read stdin may have exited already; that's fine.
     let _ = stdin.write_all(key.as_bytes()).await;
@@ -346,7 +346,7 @@ fn show(dir: &ConfigDir, text: Option<&str>) -> Result<()> {
             };
             std::fs::read_to_string(&path).with_context(|| {
                 format!(
-                    "no certificate at {}; see `knit cert install`",
+                    "no certificate at {}; see `starmole cert install`",
                     path.display()
                 )
             })?
@@ -355,7 +355,7 @@ fn show(dir: &ConfigDir, text: Option<&str>) -> Result<()> {
     if SshCert::looks_like(&text) {
         return show_ssh(dir, &text);
     }
-    if text.trim_start().starts_with(cert::ISSUER_TEXT_PREFIX) {
+    if cert::is_issuer_text(&text) {
         print!("{}", describe_issuer(&Cert::from_issuer_text(&text)?));
         return Ok(());
     }
@@ -523,8 +523,12 @@ mod tests {
         let node = SecretKey::generate().public();
         let network = NetworkId::new(SecretKey::generate().public());
         let key = run_helper("cat", &node, None).await.unwrap();
-        assert_eq!(key, format!("{}\n", openssh_public_key(&node, "knit")));
-        let env = run_helper("echo \"$KNIT_NODE_ID $KNIT_NETWORK\"", &node, Some(network));
+        assert_eq!(key, format!("{}\n", openssh_public_key(&node, "starmole")));
+        let env = run_helper(
+            "echo \"$STARMOLE_NODE_ID $STARMOLE_NETWORK\"",
+            &node,
+            Some(network),
+        );
         assert_eq!(env.await.unwrap(), format!("{node} {network}\n"));
         let failed = run_helper("cat >/dev/null; exit 3", &node, None).await;
         assert!(failed.unwrap_err().to_string().contains("failed"));

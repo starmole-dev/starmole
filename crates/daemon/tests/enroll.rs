@@ -6,10 +6,10 @@ mod common;
 use std::time::Duration;
 
 use common::{Net, Node, Setup, exec_on, introduce, restart, spawn};
-use meshknit_core::cert::{Chain, Member};
-use meshknit_core::config::Config;
-use meshknit_core::enroll::InviteSpec;
-use meshknit_daemon::ipc::{Request, Response};
+use starmole_core::cert::{Chain, Member};
+use starmole_core::config::Config;
+use starmole_core::enroll::InviteSpec;
+use starmole_daemon::ipc::{Request, Response};
 
 /// The issuer: holds the network key and a cert of its own named `home`, tagged admin.
 async fn home(net: &Net, ttl: u64) -> Node {

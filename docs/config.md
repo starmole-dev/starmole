@@ -1,9 +1,9 @@
 # Configuration
 
-`knit` reads `~/.config/meshknit/config.toml` (or `$XDG_CONFIG_HOME/meshknit/config.toml`, or
-the one in `--config-dir`). A daemon running as root reads `/etc/meshknit/config.toml`. Every
+`starmole` reads `~/.config/starmole/config.toml` (or `$XDG_CONFIG_HOME/starmole/config.toml`, or
+the one in `--config-dir`). A daemon running as root reads `/etc/starmole/config.toml`. Every
 section is optional. The daemon notices edits within a couple of seconds and applies them
-without restarting (`knit reload` does it right away); the tun device only restarts if its own
+without restarting (`starmole reload` does it right away); the tun device only restarts if its own
 settings changed. A file that doesn't parse is logged and the running config kept.
 
 A full example:
@@ -39,8 +39,8 @@ operators = ["john"]
 
 | Key | Default | What |
 |---|---|---|
-| `id` | none | The network to be in: the id `knit net init` printed. Needed for certificates, `[[allow]]` and the tun device. `knit join` sets it. |
-| `issuer` | none | The node that renews this machine's certificate. `knit join` sets it. |
+| `id` | none | The network to be in: the id `starmole net init` printed. Needed for certificates, `[[allow]]` and the tun device. `starmole join` sets it. |
+| `issuer` | none | The node that renews this machine's certificate. `starmole join` sets it. |
 | `relays` | `["default"]` | Relays to use, in order: `"default"` for n0's public relays, or URLs of your own (`iroh-relay`). An empty list turns relaying off, and then machines behind NAT may not reach each other. |
 | `address_lookup` | `true` | Where machines publish and find each other's addresses. `true` uses n0's DNS service, `false` turns lookup off (peers need `addrs`), and `{ pkarr = "https://dns.example.com/pkarr", dns = "dns.example.com" }` uses your own `iroh-dns-server`. `dns` is optional. |
 | `port` | random | UDP port to listen on. Only useful when peers dial this machine by address, or for a port forward on your router; port mapping over UPnP, PCP and NAT-PMP happens either way. |
@@ -57,7 +57,7 @@ rule that matches it; nothing matches by default.
 |---|---|
 | `from` | Selectors, any of which may match: `tag:server`, `group:ops`, `user:alice@example.com`, `name:workstation`, `principal:deploy` (a principal in an SSH certificate), or `node:<node id>`. |
 | `caps` | `shell`, `exec`, `forward`, `tun`. `shell` includes `exec`. |
-| `as` | Local users shells and commands may run as, when the daemon runs as root. The first is the default; `knit shell deploy@host` picks another. Root is allowed only when listed, as in `as = ["root"]`. A daemon running as a normal user runs everything as itself and ignores this. |
+| `as` | Local users shells and commands may run as, when the daemon runs as root. The first is the default; `starmole shell deploy@host` picks another. Root is allowed only when listed, as in `as = ["root"]`. A daemon running as a normal user runs everything as itself and ignores this. |
 
 `[[allow]]` needs `[network] id`.
 
@@ -74,13 +74,13 @@ What peers may reach through this machine.
 
 | Key | Default | What |
 |---|---|---|
-| `enable` | `false` | Bring the device up when the daemon starts. `knit up` and `knit down` work either way. |
+| `enable` | `false` | Bring the device up when the daemon starts. `starmole up` and `starmole down` work either way. |
 | `ipv4` | from certificate | This machine's IPv4 address on the device. Without it, the `ipv4` in its certificate is used, if there is one. |
 | `accept_routes` | `false` | Install routes for subnets peers expose. |
 | `congestion` | `"fixed"` | Congestion control for tun connections: `"fixed"` (a fixed 8 MiB window, best on lossy links), `"cubic"` or `"bbr"`. |
 
-The device is `knit0` on Linux and a `utunN` on macOS. It needs `CAP_NET_ADMIN` on Linux
-(`sudo setcap cap_net_admin+ep $(which knit)`) and root on macOS.
+The device is `starmole0` on Linux and a `utunN` on macOS. It needs `CAP_NET_ADMIN` on Linux
+(`sudo setcap cap_net_admin+ep $(which starmole)`) and root on macOS.
 
 ## `[[peer]]`
 
@@ -106,25 +106,25 @@ socks = "1080"
 | `as` | Local users it may run as, as in `[[allow]]`. |
 | `ipv4` | Its IPv4 address on the tun device, if it has one. |
 | `addrs` | Addresses to dial it at directly, e.g. on a LAN without address lookup. |
-| `forward` | Always-on local forwards through it: `[BIND:]LPORT:HOST:RPORT`, as in `ssh -L`. A port that's taken shows as an error in `knit status` and is retried until it frees up. |
+| `forward` | Always-on local forwards through it: `[BIND:]LPORT:HOST:RPORT`, as in `ssh -L`. A port that's taken shows as an error in `starmole status` and is retried until it frees up. |
 | `socks` | An always-on SOCKS5 proxy through it, on `PORT` or `ADDR:PORT`. |
 
 ## `[daemon]`
 
 | Key | What |
 |---|---|
-| `operators` | Local users who may use and change the daemon, besides root and the user it runs as. Only matters for a daemon running as root, whose socket every local user can reach: anyone else may only run `knit status` and `knit ping`. |
+| `operators` | Local users who may use and change the daemon, besides root and the user it runs as. Only matters for a daemon running as root, whose socket every local user can reach: anyone else may only run `starmole status` and `starmole ping`. |
 
 ## `[credential]`
 
 | Key | What |
 |---|---|
-| `helper` | A command `knit login` runs, with `sh -c`, to get this machine a credential. It gets the machine's key as an OpenSSH public key on stdin and `KNIT_NODE_ID` and `KNIT_NETWORK` in its environment, and prints anything `knit cert install` takes. See [setup](setup.md#signing-in-with-a-credential-helper). |
+| `helper` | A command `starmole login` runs, with `sh -c`, to get this machine a credential. It gets the machine's key as an OpenSSH public key on stdin and `STARMOLE_NODE_ID` and `STARMOLE_NETWORK` in its environment, and prints anything `starmole cert install` takes. See [setup](setup.md#signing-in-with-a-credential-helper). |
 
 ## Environment
 
 | Variable | What |
 |---|---|
-| `KNIT_CONFIG_DIR` | Same as `--config-dir`. |
-| `KNIT_SOCKET` | Same as `--socket`: where the CLI finds the daemon. |
-| `RUST_LOG` | Log level for `knit daemon`, e.g. `info` or `meshknit_daemon=debug`. |
+| `STARMOLE_CONFIG_DIR` | Same as `--config-dir`. |
+| `STARMOLE_SOCKET` | Same as `--socket`: where the CLI finds the daemon. |
+| `RUST_LOG` | Log level for `starmole daemon`, e.g. `info` or `starmole_daemon=debug`. |

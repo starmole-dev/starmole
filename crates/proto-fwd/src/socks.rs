@@ -1,5 +1,5 @@
 //! A minimal SOCKS5 server (RFC 1928): no authentication, `CONNECT` only. Each request
-//! becomes one `meshknit/fwd/1` stream, and the peer resolves names.
+//! becomes one `starmole/fwd/1` stream, and the peer resolves names.
 
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr};

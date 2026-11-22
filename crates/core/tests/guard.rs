@@ -3,11 +3,11 @@ use std::sync::Arc;
 use iroh::SecretKey;
 use iroh::endpoint::ConnectionError;
 use iroh::protocol::Router;
-use meshknit_core::config::Config;
-use meshknit_core::echo::{self, Echo};
-use meshknit_core::guard::{CLOSE_NOT_ALLOWED, Guarded};
-use meshknit_core::policy::AllowlistPolicy;
-use meshknit_core::testing::{bind, bind_with, loopback_addr};
+use starmole_core::config::Config;
+use starmole_core::echo::{self, Echo};
+use starmole_core::guard::{CLOSE_NOT_ALLOWED, Guarded};
+use starmole_core::policy::AllowlistPolicy;
+use starmole_core::testing::{bind, bind_with, loopback_addr};
 
 #[tokio::test]
 async fn members_get_through_and_strangers_are_closed() {

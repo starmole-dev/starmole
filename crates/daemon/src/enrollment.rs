@@ -1,16 +1,16 @@
-//! Invites, joins and certificate renewal: the daemon's side of `meshknit/enroll/1`.
+//! Invites, joins and certificate renewal: the daemon's side of `starmole/enroll/1`.
 
 use std::sync::Weak;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use meshknit_core::SecretKey;
-use meshknit_core::cert::{self, Cert, Chain};
-use meshknit_core::config::{Config, ConfigDir};
-use meshknit_core::enroll::{self, Invite, InviteSpec, Issuer};
-use meshknit_core::identity::Credential;
-use meshknit_core::keyfile;
-use meshknit_core::network::NetworkId;
+use starmole_core::SecretKey;
+use starmole_core::cert::{self, Cert, Chain};
+use starmole_core::config::{Config, ConfigDir};
+use starmole_core::enroll::{self, Invite, InviteSpec, Issuer};
+use starmole_core::identity::Credential;
+use starmole_core::keyfile;
+use starmole_core::network::NetworkId;
 
 use crate::ipc::Response;
 use crate::{Inner, Task};

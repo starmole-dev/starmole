@@ -19,7 +19,7 @@ use crate::sshcert::SshCa;
 use crate::{EndpointId, network::NetworkId};
 
 /// The config directory of a daemon running as root.
-pub const SYSTEM_CONFIG_DIR: &str = "/etc/meshknit";
+pub const SYSTEM_CONFIG_DIR: &str = "/etc/starmole";
 
 /// Directory holding `config.toml`, `identity.key` and optionally `network.key`.
 #[derive(Debug, Clone)]
@@ -30,11 +30,16 @@ impl ConfigDir {
         Self(path.into())
     }
 
-    /// `/etc/meshknit` for root, which is where a system daemon keeps its identity. For anyone
-    /// else `$XDG_CONFIG_HOME/meshknit`, falling back to `~/.config/meshknit`.
+    /// A system daemon's directory, `/etc/starmole`.
+    pub fn system() -> Self {
+        Self(PathBuf::from(SYSTEM_CONFIG_DIR))
+    }
+
+    /// `/etc/starmole` for root, which is where a system daemon keeps its identity. For anyone
+    /// else `$XDG_CONFIG_HOME/starmole`, falling back to `~/.config/starmole`.
     pub fn default_location() -> Result<Self> {
         if crate::is_root() {
-            return Ok(Self(PathBuf::from(SYSTEM_CONFIG_DIR)));
+            return Ok(Self::system());
         }
         let base = match std::env::var_os("XDG_CONFIG_HOME") {
             Some(dir) if !dir.is_empty() => PathBuf::from(dir),
@@ -44,7 +49,7 @@ impl ConfigDir {
                 PathBuf::from(home).join(".config")
             }
         };
-        Ok(Self(base.join("meshknit")))
+        Ok(Self(base.join("starmole")))
     }
 
     pub fn path(&self) -> &Path {
@@ -59,7 +64,7 @@ impl ConfigDir {
         self.0.join("identity.key")
     }
 
-    /// This node's certificate chain, as installed by `knit cert install`.
+    /// This node's certificate chain, as installed by `starmole cert install`.
     pub fn cert_file(&self) -> PathBuf {
         self.0.join("cert")
     }
@@ -78,7 +83,7 @@ impl ConfigDir {
         self.0.join("peers")
     }
 
-    /// The network key's cert making this node an issuer, from `knit cert install`.
+    /// The network key's cert making this node an issuer, from `starmole cert install`.
     pub fn issuer_cert(&self) -> PathBuf {
         self.0.join("issuer.cert")
     }
@@ -258,7 +263,7 @@ pub struct NetworkConfig {
     pub address_lookup: AddressLookup,
     /// UDP port to listen on, for peers that dial this node by address. Random if unset.
     pub port: Option<u16>,
-    /// The node that renews this node's certificate. `knit join` sets it.
+    /// The node that renews this node's certificate. `starmole join` sets it.
     pub issuer: Option<EndpointId>,
     /// SSH certificate authorities whose user certificates for a node's key count as
     /// membership, as OpenSSH public key lines.
@@ -410,8 +415,8 @@ pub struct DaemonConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialConfig {
-    /// A command `knit login` runs with this node's key as an OpenSSH public key on stdin,
-    /// printing a credential `knit cert install` takes.
+    /// A command `starmole login` runs with this node's key as an OpenSSH public key on stdin,
+    /// printing a credential `starmole cert install` takes.
     pub helper: Option<String>,
 }
 
@@ -427,7 +432,7 @@ pub struct ExposeConfig {
     pub routes: Vec<IpNet>,
 }
 
-/// The tun device (`knit up`).
+/// The tun device (`starmole up`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TunConfig {

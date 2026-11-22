@@ -4,14 +4,14 @@ use std::time::Duration;
 use anyhow::Result;
 use iroh::SecretKey;
 use iroh::protocol::Router;
-use meshknit_core::config::Config;
-use meshknit_core::framing::{read_frame, write_frame};
-use meshknit_core::policy::AllowlistPolicy;
-use meshknit_core::testing::{bind, bind_with, loopback_addr};
-use meshknit_proto_shell::channels::ClientForwards;
-use meshknit_proto_shell::client::session;
-use meshknit_proto_shell::server::ShellServer;
-use meshknit_proto_shell::{ALPN, ServerFrame, ShellReply, ShellRequest};
+use starmole_core::config::Config;
+use starmole_core::framing::{read_frame, write_frame};
+use starmole_core::policy::AllowlistPolicy;
+use starmole_core::testing::{bind, bind_with, loopback_addr};
+use starmole_proto_shell::channels::ClientForwards;
+use starmole_proto_shell::client::session;
+use starmole_proto_shell::server::ShellServer;
+use starmole_proto_shell::{ALPN, ServerFrame, ShellReply, ShellRequest};
 use tokio::sync::mpsc;
 
 struct Harness {

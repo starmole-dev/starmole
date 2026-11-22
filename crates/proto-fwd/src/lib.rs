@@ -1,4 +1,4 @@
-//! `meshknit/fwd/1`: TCP connections to destinations behind a peer.
+//! `starmole/fwd/1`: TCP connections to destinations behind a peer.
 //!
 //! One bi-stream per TCP connection. The client sends a [`ForwardRequest`]; the server
 //! resolves the host on its side, checks every resolved address against its policy,
@@ -15,14 +15,14 @@ use anyhow::{Context, Result};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use meshknit_core::audit;
-use meshknit_core::framing::{FrameError, read_frame, write_frame};
-use meshknit_core::policy::{Capability, Policy};
 use serde::{Deserialize, Serialize};
+use starmole_core::audit;
+use starmole_core::framing::{FrameError, read_frame, write_frame};
+use starmole_core::policy::{Capability, Policy};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
-pub const ALPN: &[u8] = b"meshknit/fwd/1";
+pub const ALPN: &[u8] = b"starmole/fwd/1";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

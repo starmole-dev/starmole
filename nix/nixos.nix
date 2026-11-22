@@ -8,28 +8,28 @@ self:
 }:
 
 let
-  cfg = config.services.meshknit;
-  prog = config.programs.meshknit;
+  cfg = config.services.starmole;
+  prog = config.programs.starmole;
   toml = pkgs.formats.toml { };
-  configFile = toml.generate "meshknit-config.toml" cfg.settings;
-  knit = lib.getExe cfg.package;
-  # A root daemon keeps its identity where root's `knit` looks for it. The service user's
+  configFile = toml.generate "starmole-config.toml" cfg.settings;
+  starmole = lib.getExe cfg.package;
+  # A root daemon keeps its identity where root's `starmole` looks for it. The service user's
   # lives in its state directory.
-  configDir = if cfg.runAsRoot then "/etc/meshknit" else "/var/lib/meshknit";
-  # Where other users' `knit` looks; systemd creates /run/meshknit for it.
-  socket = "/var/run/meshknit/daemon.sock";
+  configDir = if cfg.runAsRoot then "/etc/starmole" else "/var/lib/starmole";
+  # Where other users' `starmole` looks; systemd creates /run/starmole for it.
+  socket = "/var/run/starmole/daemon.sock";
   args = "--config-dir ${configDir} --socket ${socket}";
 in
 {
   options = {
-    services.meshknit = {
-      enable = lib.mkEnableOption "the meshknit system daemon";
+    services.starmole = {
+      enable = lib.mkEnableOption "the starmole system daemon";
 
       package = lib.mkOption {
         type = lib.types.package;
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-        defaultText = lib.literalExpression "meshknit.packages.\${system}.default";
-        description = "The meshknit package.";
+        defaultText = lib.literalExpression "starmole.packages.\${system}.default";
+        description = "The starmole package.";
       };
 
       tun = lib.mkOption {
@@ -45,9 +45,9 @@ in
         type = lib.types.bool;
         default = false;
         description = ''
-          Run the daemon as root, with its config in /etc/meshknit, so sessions can run as
-          the local users in each rule's `as`. Otherwise it runs as the `meshknit` user,
-          with its config in /var/lib/meshknit, and sessions run as that user.
+          Run the daemon as root, with its config in /etc/starmole, so sessions can run as
+          the local users in each rule's `as`. Otherwise it runs as the `starmole` user,
+          with its config in /var/lib/starmole, and sessions run as that user.
         '';
       };
 
@@ -63,8 +63,8 @@ in
         '';
         description = ''
           config.toml, generated and read-only. Set `network.id` and `network.issuer`
-          yourself; `knit join` accepts a config that already names its network. Commands
-          that edit the file, like `knit peer add`, then fail. Leave null to manage
+          yourself; `starmole join` accepts a config that already names its network. Commands
+          that edit the file, like `starmole peer add`, then fail. Leave null to manage
           config.toml by hand.
         '';
       };
@@ -76,21 +76,21 @@ in
       };
     };
 
-    programs.meshknit = {
-      enable = lib.mkEnableOption "the knit command for every user";
+    programs.starmole = {
+      enable = lib.mkEnableOption "the starmole command for every user";
 
       package = lib.mkOption {
         type = lib.types.package;
         default = cfg.package;
-        defaultText = lib.literalExpression "config.services.meshknit.package";
-        description = "The meshknit package.";
+        defaultText = lib.literalExpression "config.services.starmole.package";
+        description = "The starmole package.";
       };
 
       tunWrapper = lib.mkOption {
         type = lib.types.bool;
         default = false;
         description = ''
-          Install /run/wrappers/bin/knit with CAP_NET_ADMIN, so daemons users run themselves
+          Install /run/wrappers/bin/starmole with CAP_NET_ADMIN, so daemons users run themselves
           (for example from home-manager) can bring up the tun device.
         '';
       };
@@ -101,7 +101,7 @@ in
     (lib.mkIf prog.enable {
       environment.systemPackages = [ prog.package ];
       security.wrappers = lib.mkIf prog.tunWrapper {
-        knit = {
+        starmole = {
           source = lib.getExe prog.package;
           owner = "root";
           group = "root";
@@ -114,7 +114,7 @@ in
       assertions = [
         {
           assertion = !cfg.openFirewall || (cfg.settings.network.port or null) != null;
-          message = "services.meshknit.openFirewall needs settings.network.port; the port is random otherwise.";
+          message = "services.starmole.openFirewall needs settings.network.port; the port is random otherwise.";
         }
       ];
 
@@ -122,16 +122,16 @@ in
       networking.firewall.allowedUDPPorts = lib.mkIf cfg.openFirewall [ cfg.settings.network.port ];
 
       users = lib.mkIf (!cfg.runAsRoot) {
-        users.meshknit = {
+        users.starmole = {
           isSystemUser = true;
-          group = "meshknit";
-          home = "/var/lib/meshknit";
+          group = "starmole";
+          home = "/var/lib/starmole";
         };
-        groups.meshknit = { };
+        groups.starmole = { };
       };
 
-      systemd.services.meshknit = {
-        description = "meshknit daemon";
+      systemd.services.starmole = {
+        description = "starmole daemon";
         wants = [ "network-online.target" ];
         after = [ "network-online.target" ];
         wantedBy = [ "multi-user.target" ];
@@ -147,19 +147,19 @@ in
           ln -sfn ${configFile} ${configDir}/config.toml
         ''
         + ''
-          ${knit} ${args} init
+          ${starmole} ${args} init
         '';
         serviceConfig = {
-          ExecStart = "${knit} ${args} daemon";
+          ExecStart = "${starmole} ${args} daemon";
           Restart = "on-failure";
           RestartSec = 2;
-          RuntimeDirectory = "meshknit";
+          RuntimeDirectory = "starmole";
           RuntimeDirectoryMode = "0755";
         }
         // lib.optionalAttrs (!cfg.runAsRoot) {
-          User = "meshknit";
-          Group = "meshknit";
-          StateDirectory = "meshknit";
+          User = "starmole";
+          Group = "starmole";
+          StateDirectory = "starmole";
           StateDirectoryMode = "0700";
           AmbientCapabilities = lib.optionals cfg.tun [ "CAP_NET_ADMIN" ];
           CapabilityBoundingSet = lib.optionals cfg.tun [ "CAP_NET_ADMIN" ];

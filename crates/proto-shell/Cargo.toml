@@ -1,5 +1,5 @@
 [package]
-name = "meshknit-proto-shell"
+name = "starmole-proto-shell"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,10 +11,10 @@ iroh.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
-meshknit-core.workspace = true
+starmole-core.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-meshknit-core = { workspace = true, features = ["test-support"] }
+starmole-core = { workspace = true, features = ["test-support"] }

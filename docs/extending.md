@@ -1,18 +1,18 @@
-# Extending knit
+# Extending starmole
 
-knit itself stays small: a daemon, a config file and keys. Everything a bigger setup needs,
+starmole itself stays small: a daemon, a config file and keys. Everything a bigger setup needs,
 like signing in through your identity provider, company-wide policy or a view of who
 connects where, goes on top as separate programs. I want to keep using the small version
 myself, and nothing here should make it bigger.
 
-Extensions are programs knit runs, or programs that talk to the daemon's socket. There's no
+Extensions are programs starmole runs, or programs that talk to the daemon's socket. There's no
 plugin runtime and nothing gets loaded into the daemon. The idea is the same as git's
 credential helpers or kubectl's exec plugins: a command, a few environment variables, text
 in and text out.
 
 ## The rule
 
-An extension can tell knit who a peer is, or say no. It can never let a peer do more than
+An extension can tell starmole who a peer is, or say no. It can never let a peer do more than
 this machine's `[[allow]]` rules give it.
 
 That keeps the answer to "what can get into my machine?" the same with or without
@@ -21,7 +21,7 @@ what this machine's rules allow. An identity provider, a policy engine or a host
 can only narrow that.
 
 There's one place where something other than the machine has a say, and it's the one
-knit already has: whoever signs certificates decides who is in which group. Machines decide
+starmole already has: whoever signs certificates decides who is in which group. Machines decide
 what a group may do. The network key bounds the signer, since an issuer certificate lists
 the tags and groups it may hand out and for how long, and machines refuse anything outside
 that.
@@ -33,18 +33,18 @@ Five places where something can plug in. Only the first exists today.
 ### 1. Getting this node's credential
 
 `[credential] helper` is a command that gets this node a credential, usually by signing its
-key somewhere you already sign SSH keys: Vault, step-ca, your own `ssh-keygen` CA. `knit
-login` runs it and installs what it prints. See [setup](setup.md#signing-in-with-a-credential-helper).
+key somewhere you already sign SSH keys: Vault, step-ca, your own `ssh-keygen` CA.
+`starmole login` runs it and installs what it prints. See [setup](setup.md#signing-in-with-a-credential-helper).
 
 The command gets:
 
 | | |
 |---|---|
-| stdin | this node's key as an OpenSSH public key line, the same as `knit id --ssh` |
-| `KNIT_NODE_ID` | this node's id |
-| `KNIT_NETWORK` | the network id, if one is set |
+| stdin | this node's key as an OpenSSH public key line, the same as `starmole id --ssh` |
+| `STARMOLE_NODE_ID` | this node's id |
+| `STARMOLE_NETWORK` | the network id, if one is set |
 
-It prints anything `knit cert install` takes: an SSH certificate, or a certificate from
+It prints anything `starmole cert install` takes: an SSH certificate, or a certificate from
 the network key. Its stderr goes to your terminal, so it can ask you to sign in. A non-zero
 exit means it didn't work.
 
@@ -76,7 +76,7 @@ anything, so a broken or compromised authorizer can only lock people out.
 
 ### 4. Watching what happens (planned)
 
-The connection log as a stream over the socket: the same JSON lines `knit log` reads,
+The connection log as a stream over the socket: the same JSON lines `starmole log` reads,
 as they happen. A traffic view, a forwarder to your SIEM or alerts on odd connections all
 read from it.
 
@@ -94,7 +94,7 @@ How seam 2 would work. Nothing here is built yet.
 
 ### On the issuer
 
-A machine holding the network key or an issuer certificate serves `meshknit/exchange/1` when
+A machine holding the network key or an issuer certificate serves `starmole/exchange/1` when
 it has verifiers configured:
 
 ```toml
@@ -102,18 +102,18 @@ it has verifiers configured:
 ttl = "10h"
 
 [exchange.verifiers]
-oidc = "knit-verify-oidc --issuer https://sso.example.com/realms/eng --audience knit"
+oidc = "starmole-verify-oidc --issuer https://sso.example.com/realms/eng --audience starmole"
 ssh = "builtin"
 ```
 
-`knit-verify-oidc` and `oidc-device-login` below are made-up names for programs that would
-sit next to knit.
+`starmole-verify-oidc` and `oidc-device-login` below are made-up names for programs that would
+sit next to starmole.
 
 Anyone may connect, the way anyone may redeem an invite; the proof is what counts. A
 request carries the network id, the kind of proof and the proof itself. The asker's node id
 comes from the connection, so the certificate can only ever be for the key that asked.
 
-The issuer runs the verifier for that kind with the proof on stdin and `KNIT_PEER` (the
+The issuer runs the verifier for that kind with the proof on stdin and `STARMOLE_PEER` (the
 asker's node id) in its environment. The verifier prints what the proof is worth, as JSON:
 
 ```json
@@ -122,28 +122,28 @@ asker's node id) in its environment. The verifier prints what the proof is worth
 
 or exits non-zero to refuse. The issuer then signs a member certificate for the asker with
 those claims, cut down to what its own issuer certificate allows and to `[exchange] ttl`.
-Every exchange shows up in `knit log` as `exchange.issued` or `exchange.refused`, with the
+Every exchange shows up in `starmole log` as `exchange.issued` or `exchange.refused`, with the
 kind and who it was for.
 
 A verifier is a program like the credential helper, so checking Keycloak tokens, GitHub
-sign-ins or approvals in a chat channel are separate programs, not part of knit.
+sign-ins or approvals in a chat channel are separate programs, not part of starmole.
 
 ### On the machine signing in
 
-`knit login` gets the proof from a command and sends it to `[network] issuer`:
+`starmole login` gets the proof from a command and sends it to `[network] issuer`:
 
 ```toml
 [credential]
-exchange = { kind = "oidc", proof = "oidc-device-login --client knit" }
+exchange = { kind = "oidc", proof = "oidc-device-login --client starmole" }
 ```
 
-It installs the certificate it gets back, the same as one from `knit cert install`.
+It installs the certificate it gets back, the same as one from `starmole cert install`.
 
 ### What I still need to decide
 
 - Proof that isn't bound to the key. An SSH certificate names the key it's for. An OIDC
   token usually doesn't, so a stolen token would get the thief a certificate for their own
-  key until it expires. Short token lifetimes and a knit-only audience help; putting the node
+  key until it expires. Short token lifetimes and a starmole-only audience help; putting the node
   id in the token's `nonce`, where the identity provider allows it, fixes it.
 - Renewal. Certificates from an exchange shouldn't renew themselves the way invited ones do,
   or ten hours of access would never end. They'd be marked as exchanged, and running out

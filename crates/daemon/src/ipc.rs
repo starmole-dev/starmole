@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 use iroh::EndpointId;
-use meshknit_core::enroll::InviteSpec;
-use meshknit_core::framing::{read_frame, write_frame};
-use meshknit_core::network::NetworkId;
-use meshknit_proto_tun::engine::LinkPath;
 use serde::{Deserialize, Serialize};
+use starmole_core::enroll::InviteSpec;
+use starmole_core::framing::{read_frame, write_frame};
+use starmole_core::network::NetworkId;
+use starmole_proto_tun::engine::LinkPath;
 use tokio::net::UnixStream;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,7 +48,7 @@ pub enum Request {
     Log {
         limit: usize,
     },
-    /// Install a credential for this node, as `knit cert install` would, and use it.
+    /// Install a credential for this node, as `starmole cert install` would, and use it.
     Install {
         text: String,
     },
@@ -146,12 +146,12 @@ pub struct TunRoute {
 }
 
 /// The socket of a daemon running as root, open to every local user.
-pub const SYSTEM_SOCKET: &str = "/var/run/meshknit/daemon.sock";
+pub const SYSTEM_SOCKET: &str = "/var/run/starmole/daemon.sock";
 
 /// [`SYSTEM_SOCKET`] for root. For anyone else their own daemon's socket, or the system
 /// daemon's when they don't run one.
 pub fn default_socket_path() -> Result<PathBuf> {
-    if meshknit_core::is_root() {
+    if starmole_core::is_root() {
         return Ok(SYSTEM_SOCKET.into());
     }
     let own = user_socket_path()?;
@@ -161,15 +161,15 @@ pub fn default_socket_path() -> Result<PathBuf> {
     Ok(own)
 }
 
-/// `$XDG_RUNTIME_DIR/meshknit/daemon.sock`, or `~/.local/state/meshknit/daemon.sock` where there is no
+/// `$XDG_RUNTIME_DIR/starmole/daemon.sock`, or `~/.local/state/starmole/daemon.sock` where there is no
 /// `XDG_RUNTIME_DIR`, as on macOS. Daemons started by launchd see the same home as a
 /// terminal, but not always the same temporary directory.
 fn user_socket_path() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
-        return Ok(PathBuf::from(dir).join("meshknit").join("daemon.sock"));
+        return Ok(PathBuf::from(dir).join("starmole").join("daemon.sock"));
     }
     let home = std::env::var_os("HOME").context("neither XDG_RUNTIME_DIR nor HOME is set")?;
-    Ok(PathBuf::from(home).join(".local/state/meshknit/daemon.sock"))
+    Ok(PathBuf::from(home).join(".local/state/starmole/daemon.sock"))
 }
 
 /// Sends `request` and returns the daemon's response along with the socket, which is
@@ -177,7 +177,7 @@ fn user_socket_path() -> Result<PathBuf> {
 pub async fn call(socket: &Path, request: &Request) -> Result<(Response, UnixStream)> {
     let mut stream = UnixStream::connect(socket).await.with_context(|| {
         format!(
-            "connecting to daemon at {} (is `knit daemon` running?)",
+            "connecting to daemon at {} (is `starmole daemon` running?)",
             socket.display()
         )
     })?;

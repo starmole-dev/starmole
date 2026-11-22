@@ -1,5 +1,5 @@
-//! `meshknit/shell/1`: PTY sessions over a single framed QUIC stream. See [`exec`] for
-//! `meshknit/exec/1`, which runs commands without a PTY.
+//! `starmole/shell/1`: PTY sessions over a single framed QUIC stream. See [`exec`] for
+//! `starmole/exec/1`, which runs commands without a PTY.
 //!
 //! The client opens a bi-stream and sends a [`ShellRequest`]; the server answers with a
 //! [`ShellReply`]. After `Ok`, the client sends [`ClientFrame`]s and the server sends
@@ -13,13 +13,13 @@ mod pty;
 pub mod server;
 
 use iroh::EndpointId;
-use meshknit_core::policy::{Capability, Policy};
 use serde::{Deserialize, Serialize};
+use starmole_core::policy::{Capability, Policy};
 
 use crate::account::{Account, Runner};
 use crate::channels::{ChannelMsg, Forward};
 
-pub const ALPN: &[u8] = b"meshknit/shell/1";
+pub const ALPN: &[u8] = b"starmole/shell/1";
 
 /// Environment variables a client passes on and a server accepts.
 fn is_forwarded_env(key: &str) -> bool {
@@ -40,7 +40,7 @@ fn runner(
     cap: &Capability,
     requested: Option<&str>,
 ) -> Result<Runner, String> {
-    let uid = meshknit_core::euid();
+    let uid = starmole_core::euid();
     let me = Account::current().map_or_else(|_| uid.to_string(), |a| a.name);
     let user = account::choose(requested, &policy.users(peer, cap), &me, uid == 0)?;
     Runner::for_user(user).map_err(|e| format!("{e:#}"))
@@ -56,7 +56,7 @@ where
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
         loop {
-            match meshknit_core::framing::read_frame(&mut recv).await {
+            match starmole_core::framing::read_frame(&mut recv).await {
                 Ok(Some(frame)) => {
                     if tx.send(frame).await.is_err() {
                         break;

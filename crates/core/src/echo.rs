@@ -1,4 +1,4 @@
-//! `meshknit/echo/0`: echoes every bi-stream back. Used by `knit ping` to measure RTT and see
+//! `starmole/echo/0`: echoes every bi-stream back. Used by `starmole ping` to measure RTT and see
 //! which path (direct or relayed) a connection is using.
 
 use std::fmt;
@@ -10,7 +10,7 @@ use iroh::endpoint::{Connection, Path, PathList};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use tokio::io::AsyncReadExt;
 
-pub const ALPN: &[u8] = b"meshknit/echo/0";
+pub const ALPN: &[u8] = b"starmole/echo/0";
 
 const MAX_PAYLOAD: usize = 1024;
 

@@ -1,4 +1,4 @@
-//! `meshknit/tun/1`: IP packets between peers' tun devices, as QUIC datagrams.
+//! `starmole/tun/1`: IP packets between peers' tun devices, as QUIC datagrams.
 
 pub mod device;
 pub mod engine;
@@ -14,9 +14,9 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 
 use crate::engine::Engine;
 
-pub const ALPN: &[u8] = b"meshknit/tun/1";
+pub const ALPN: &[u8] = b"starmole/tun/1";
 
-/// Accepts `meshknit/tun/1` connections for whichever [`Engine`] is running, if any.
+/// Accepts `starmole/tun/1` connections for whichever [`Engine`] is running, if any.
 #[derive(Clone, Default)]
 pub struct TunServer {
     engine: Arc<Mutex<Option<Arc<Engine>>>>,

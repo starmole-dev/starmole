@@ -115,7 +115,7 @@ impl SshCert {
             .to_string()
     }
 
-    /// Whether `text` looks like an OpenSSH certificate line rather than a knit one.
+    /// Whether `text` looks like an OpenSSH certificate line rather than a starmole one.
     pub fn looks_like(text: &str) -> bool {
         text.split_whitespace()
             .next()
@@ -124,7 +124,7 @@ impl SshCert {
 
     /// Checks the certificate for a connection from `peer` at `now`: a user certificate for
     /// `peer`'s key, signed by one of `cas`, valid at `now`, with no critical options, since
-    /// knit can't enforce `force-command` or `source-address` the way sshd does.
+    /// starmole can't enforce `force-command` or `source-address` the way sshd does.
     pub fn verify(
         &self,
         peer: &EndpointId,

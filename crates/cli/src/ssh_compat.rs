@@ -1,10 +1,10 @@
-//! `knit-ssh`: `knit exec` and `knit shell` behind ssh's command line, for programs that run
-//! `ssh [options] host [command]` themselves: `GREED_SSH=knit-ssh`, `rsync -e knit-ssh`,
-//! `GIT_SSH=knit-ssh`. Install by linking `knit-ssh` to `knit`.
+//! `starmole-ssh`: `starmole exec` and `starmole shell` behind ssh's command line, for programs that run
+//! `ssh [options] host [command]` themselves: `GREED_SSH=starmole-ssh`, `rsync -e starmole-ssh`,
+//! `GIT_SSH=starmole-ssh`. Install by linking `starmole-ssh` to `starmole`.
 //!
 //! Options that only tune ssh's own connection (ports, keys, ciphers, timeouts) are
 //! accepted and ignored. Port forwarding options are refused: forwards come from the
-//! daemon's config or `knit forward`.
+//! daemon's config or `starmole forward`.
 
 use anyhow::{Result, bail};
 
@@ -21,15 +21,15 @@ pub enum Invocation {
         /// `-n`: don't read stdin.
         null_stdin: bool,
     },
-    /// `-G`: print the resolved ssh config, which knit doesn't have.
+    /// `-G`: print the resolved ssh config, which starmole doesn't have.
     Config,
 }
 
 /// ssh options that take a value, from OpenSSH's `ssh(1)`.
 const WITH_VALUE: &str = "BbcDEeFIiJLlmOoPpQRSWw";
-/// ssh options that forward ports, which knit-ssh can't do per invocation.
+/// ssh options that forward ports, which starmole-ssh can't do per invocation.
 const FORWARDS: &str = "DLRW";
-const USAGE: &str = "usage: knit-ssh [ssh options] host [command]";
+const USAGE: &str = "usage: starmole-ssh [ssh options] host [command]";
 
 /// Parses ssh's arguments (without the program name).
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation> {
@@ -54,7 +54,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation> {
         for (i, flag) in flags.char_indices() {
             if FORWARDS.contains(flag) {
                 bail!(
-                    "knit-ssh doesn't forward ports (-{flag}); use `knit forward`, `knit socks` or \
+                    "starmole-ssh doesn't forward ports (-{flag}); use `starmole forward`, `starmole socks` or \
                      forward = [...] on the peer in config.toml"
                 );
             }
@@ -80,8 +80,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation> {
                 'a' => forward_agent = false,
                 'n' => null_stdin = true,
                 'G' => config = true,
-                't' => bail!("knit-ssh has no terminal for commands (-t); use `knit shell`"),
-                'f' | 'N' => bail!("knit-ssh can't run in the background (-{flag})"),
+                't' => {
+                    bail!("starmole-ssh has no terminal for commands (-t); use `starmole shell`")
+                }
+                'f' | 'N' => bail!("starmole-ssh can't run in the background (-{flag})"),
                 // Verbosity, compression, address family, X11, no-tty and the like only
                 // matter to ssh itself.
                 _ => {}
@@ -105,7 +107,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Invocation> {
     })
 }
 
-/// Applies the `-o Key=value` (or `Key value`) options knit-ssh understands.
+/// Applies the `-o Key=value` (or `Key value`) options starmole-ssh understands.
 fn apply_option(option: &str, forward_agent: &mut bool) {
     let (key, value) = option
         .split_once('=')
@@ -230,9 +232,9 @@ mod tests {
 
     #[test]
     fn refuses_what_it_cant_do() {
-        assert!(err(&["-L", "8080:localhost:80", "h"]).contains("knit forward"));
-        assert!(err(&["-D1080", "h"]).contains("knit socks"));
-        assert!(err(&["-t", "h", "top"]).contains("knit shell"));
+        assert!(err(&["-L", "8080:localhost:80", "h"]).contains("starmole forward"));
+        assert!(err(&["-D1080", "h"]).contains("starmole socks"));
+        assert!(err(&["-t", "h", "top"]).contains("starmole shell"));
         assert!(err(&["-N", "h"]).contains("background"));
         assert!(err(&["-o"]).contains("needs a value"));
         assert!(err(&["-T"]).contains("usage"));

@@ -4,7 +4,7 @@ let
   workspace = (lib.importTOML ../Cargo.toml).workspace.package;
 in
 rustPlatform.buildRustPackage {
-  pname = "meshknit";
+  pname = "starmole";
   inherit (workspace) version;
 
   src = lib.fileset.toSource {
@@ -18,7 +18,7 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ../Cargo.lock;
   cargoBuildFlags = [
     "-p"
-    "meshknit-cli"
+    "starmole-cli"
   ];
 
   # The tests need network namespaces, ptys and local accounts the build sandbox doesn't have.
@@ -28,13 +28,13 @@ rustPlatform.buildRustPackage {
   stripAllList = [ "bin" ];
 
   postInstall = ''
-    ln -s knit $out/bin/knit-ssh
+    ln -s starmole $out/bin/starmole-ssh
   '';
 
   meta = {
     description = "Peer-to-peer connectivity addressed by public key";
-    homepage = "https://meshknit.com";
-    mainProgram = "knit";
+    homepage = "https://starmole.com";
+    mainProgram = "starmole";
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };
 }

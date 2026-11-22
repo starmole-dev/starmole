@@ -7,14 +7,14 @@ use bytes::Bytes;
 use ipnet::IpNet;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use meshknit_core::addr::overlay_addr;
-use meshknit_core::config::Config;
-use meshknit_core::network::NetworkId;
-use meshknit_core::policy::AllowlistPolicy;
-use meshknit_core::testing::{bind_with, loopback_addr};
-use meshknit_proto_tun::engine::{Dialer, Engine, EngineConfig, RouteEvent, RouteHook};
-use meshknit_proto_tun::frag::Packet;
-use meshknit_proto_tun::{ALPN, TunServer};
+use starmole_core::addr::overlay_addr;
+use starmole_core::config::Config;
+use starmole_core::network::NetworkId;
+use starmole_core::policy::AllowlistPolicy;
+use starmole_core::testing::{bind_with, loopback_addr};
+use starmole_proto_tun::engine::{Dialer, Engine, EngineConfig, RouteEvent, RouteHook};
+use starmole_proto_tun::frag::Packet;
+use starmole_proto_tun::{ALPN, TunServer};
 use tokio::sync::mpsc;
 
 const SUBNET: &str = "192.168.50.0/24";
@@ -128,7 +128,7 @@ fn recorder() -> (Arc<Mutex<Vec<RouteEvent>>>, RouteHook) {
     )
 }
 
-/// Starts an engine on `ep` and accepts `meshknit/tun/1` connections for it.
+/// Starts an engine on `ep` and accepts `starmole/tun/1` connections for it.
 fn start_node(ep: Endpoint, config: EngineConfig, routes: Arc<Mutex<Vec<RouteEvent>>>) -> Node {
     let (send, from_device) = mpsc::channel(64);
     let (to_device, received) = mpsc::channel(64);

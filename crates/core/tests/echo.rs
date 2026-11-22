@@ -1,6 +1,6 @@
 use iroh::protocol::Router;
-use meshknit_core::echo::{self, Echo, PathKind};
-use meshknit_core::testing::{bind, loopback_addr};
+use starmole_core::echo::{self, Echo, PathKind};
+use starmole_core::testing::{bind, loopback_addr};
 
 #[tokio::test]
 async fn ping_over_direct_path() {
@@ -34,7 +34,7 @@ async fn connecting_with_unknown_alpn_fails() {
     let client = bind().await;
     assert!(
         client
-            .connect(server_addr, b"meshknit/nope/0")
+            .connect(server_addr, b"starmole/nope/0")
             .await
             .is_err()
     );

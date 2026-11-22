@@ -1,7 +1,7 @@
 //! Moves packets between the local tun device and peers.
 //!
 //! Outbound: a packet read from the device is routed by destination to a peer and sent
-//! as datagrams on that peer's `meshknit/tun/1` connection, dialing it on demand. Inbound: a
+//! as datagrams on that peer's `starmole/tun/1` connection, dialing it on demand. Inbound: a
 //! packet from a peer is written to the device only if the peer has the `tun` cap, its
 //! source routes back to that peer, and its destination is this node or a subnet this
 //! node exposes to it.
@@ -23,11 +23,11 @@ use bytes::Bytes;
 use ipnet::IpNet;
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, ConnectionError, SendDatagramError, Side};
-use meshknit_core::audit;
-use meshknit_core::echo::current_path;
-use meshknit_core::framing::{read_frame, write_frame};
-use meshknit_core::policy::{Capability, Policy};
 use serde::{Deserialize, Serialize};
+use starmole_core::audit;
+use starmole_core::echo::current_path;
+use starmole_core::framing::{read_frame, write_frame};
+use starmole_core::policy::{Capability, Policy};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 

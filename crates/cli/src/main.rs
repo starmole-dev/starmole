@@ -10,15 +10,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use iroh::protocol::Router;
-use meshknit_core::config::{Config, ConfigDir};
-use meshknit_core::echo::{self, Echo};
-use meshknit_core::forward::{LocalForward, SocksListen};
-use meshknit_core::network::NetworkId;
-use meshknit_core::{EndpointId, addr, endpoint, keyfile};
-use meshknit_daemon::audit::Entry;
-use meshknit_daemon::ipc::{self, Request, Response};
-use meshknit_proto_fwd::{forward_connection, socks};
-use meshknit_proto_shell::channels::ClientForwards;
+use starmole_core::config::{Config, ConfigDir};
+use starmole_core::echo::{self, Echo};
+use starmole_core::forward::{LocalForward, SocksListen};
+use starmole_core::network::NetworkId;
+use starmole_core::{EndpointId, addr, endpoint, keyfile};
+use starmole_daemon::audit::Entry;
+use starmole_daemon::ipc::{self, Request, Response};
+use starmole_proto_fwd::{forward_connection, socks};
+use starmole_proto_shell::channels::ClientForwards;
 use tokio::net::{TcpListener, TcpStream};
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
@@ -26,17 +26,17 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Parser)]
 #[command(
-    name = "knit",
+    name = "starmole",
     about = "Peer-to-peer connectivity addressed by public key"
 )]
 struct Cli {
-    /// Config directory [default: $XDG_CONFIG_HOME/meshknit, or /etc/meshknit for root]
-    #[arg(long, global = true, env = "KNIT_CONFIG_DIR")]
+    /// Config directory [default: $XDG_CONFIG_HOME/starmole, or /etc/starmole for root]
+    #[arg(long, global = true, env = "STARMOLE_CONFIG_DIR")]
     config_dir: Option<PathBuf>,
 
-    /// Daemon socket [default: your own daemon's in $XDG_RUNTIME_DIR/meshknit or ~/.local/state/meshknit,
-    /// else the system daemon's in /var/run/meshknit]
-    #[arg(long, global = true, env = "KNIT_SOCKET")]
+    /// Daemon socket [default: your own daemon's in $XDG_RUNTIME_DIR/starmole or ~/.local/state/starmole,
+    /// else the system daemon's in /var/run/starmole]
+    #[arg(long, global = true, env = "STARMOLE_SOCKET")]
     socket: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -68,7 +68,7 @@ enum Command {
     /// Revoke a node's certificates, by name or node id (on the node holding the network
     /// key)
     Revoke { node: String },
-    /// Join a network with an invite from `knit invite`
+    /// Join a network with an invite from `starmole invite`
     Join {
         /// The invite, or - for stdin
         token: String,
@@ -94,7 +94,7 @@ enum Command {
         command: Vec<String>,
     },
     /// Run a command on a peer without a PTY, like `ssh host cmd`. Works as
-    /// `rsync -e "knit exec"` or `GIT_SSH_COMMAND="knit exec"`.
+    /// `rsync -e "starmole exec"` or `GIT_SSH_COMMAND="starmole exec"`.
     Exec {
         /// Forward your ssh agent (SSH_AUTH_SOCK) to the command
         #[arg(short = 'A', long)]
@@ -122,7 +122,7 @@ enum Command {
         #[arg(long, default_value = "1080")]
         listen: SocksListen,
     },
-    /// Bring up the tun device (knit0, or utunN on macOS) with this node's overlay address
+    /// Bring up the tun device (starmole0, or utunN on macOS) with this node's overlay address
     Up,
     /// Take the tun device down
     Down,
@@ -181,7 +181,7 @@ enum PeerCommand {
     },
 }
 
-const CONFIG_TEMPLATE: &str = r#"# `knit join` fills in [network] for you. See docs/config.md for everything else.
+const CONFIG_TEMPLATE: &str = r#"# `starmole join` fills in [network] for you. See docs/config.md for everything else.
 # [network]
 # id = "<network id>"
 # relays = ["default"]        # or ["https://relay.example.com", "default"]; [] disables relays
@@ -228,7 +228,7 @@ async fn main() -> Result<()> {
         .with_ansi(std::io::stderr().is_terminal())
         .with_filter(filter);
     let recorder = matches!(cli.command, Command::Daemon)
-        .then(|| meshknit_daemon::audit::Recorder::new(dir.path()).layer());
+        .then(|| starmole_daemon::audit::Recorder::new(dir.path()).layer());
     tracing_subscriber::registry()
         .with(stderr)
         .with(recorder)
@@ -245,7 +245,7 @@ async fn main() -> Result<()> {
             let node = this_node(&dir, &socket).await?.id;
             println!(
                 "{}",
-                meshknit_core::sshcert::openssh_public_key(&node, "knit")
+                starmole_core::sshcert::openssh_public_key(&node, "starmole")
             );
             Ok(())
         }
@@ -266,7 +266,7 @@ async fn main() -> Result<()> {
         Command::Peer {
             command: PeerCommand::Add { name, node, caps },
         } => peer_add(&dir, &socket, &name, node, &caps).await,
-        Command::Daemon => meshknit_daemon::run(dir, socket).await,
+        Command::Daemon => starmole_daemon::run(dir, socket).await,
         Command::Shell {
             forward_agent,
             peer,
@@ -345,7 +345,10 @@ fn init(dir: &ConfigDir) -> Result<()> {
 fn load_identity(dir: &ConfigDir) -> Result<iroh::SecretKey> {
     let path = dir.identity_key();
     if !path.exists() {
-        bail!("no identity at {}, run `knit init` first", path.display());
+        bail!(
+            "no identity at {}, run `starmole init` first",
+            path.display()
+        );
     }
     keyfile::read(&path)
 }
@@ -390,7 +393,7 @@ async fn id(dir: &ConfigDir, socket: &Path) -> Result<()> {
             println!("network {net}");
             println!("overlay {}", addr::overlay_addr(&net, &node));
         }
-        None => println!("network (none, see `knit net init`)"),
+        None => println!("network (none, see `starmole net init`)"),
     }
     Ok(())
 }
@@ -484,7 +487,7 @@ async fn forward(socket: &Path, peer: String, spec: LocalForward) -> Result<()> 
         let (socket, peer, host) = (socket.to_path_buf(), peer.clone(), spec.host.clone());
         let port = spec.port;
         async move {
-            let stream = open_stream(&socket, peer, meshknit_proto_fwd::ALPN).await?;
+            let stream = open_stream(&socket, peer, starmole_proto_fwd::ALPN).await?;
             forward_connection(tcp, stream, &host, port).await
         }
     })
@@ -499,7 +502,7 @@ async fn socks(socket: &Path, peer: String, listen: SocksListen) -> Result<()> {
     accept_until_interrupted(listener, |tcp| {
         let (socket, peer) = (socket.to_path_buf(), peer.clone());
         async move {
-            socks::serve_client(tcp, || open_stream(&socket, peer, meshknit_proto_fwd::ALPN)).await
+            socks::serve_client(tcp, || open_stream(&socket, peer, starmole_proto_fwd::ALPN)).await
         }
     })
     .await
@@ -543,11 +546,11 @@ async fn shell(
     forward_agent: bool,
 ) -> Result<i32> {
     let forwards = client_forwards(forward_agent)?;
-    let (recv, send) = open_stream(socket, peer, meshknit_proto_shell::ALPN)
+    let (recv, send) = open_stream(socket, peer, starmole_proto_shell::ALPN)
         .await?
         .into_split();
     let command = (!command.is_empty()).then_some(command);
-    meshknit_proto_shell::client::run_terminal(recv, send, command, &forwards, user).await
+    starmole_proto_shell::client::run_terminal(recv, send, command, &forwards, user).await
 }
 
 async fn exec(
@@ -558,7 +561,7 @@ async fn exec(
     forward_agent: bool,
     stdin: impl tokio::io::AsyncRead + Unpin + Send + 'static,
 ) -> Result<i32> {
-    use meshknit_proto_shell::exec;
+    use starmole_proto_shell::exec;
     let forwards = client_forwards(forward_agent)?;
     let (recv, send) = open_stream(socket, peer, exec::ALPN).await?.into_split();
     exec::run(
@@ -573,7 +576,7 @@ async fn exec(
     .await
 }
 
-/// Lets SIGPIPE end the process, as it does other command-line tools, so `knit status | head`
+/// Lets SIGPIPE end the process, as it does other command-line tools, so `starmole status | head`
 /// stops quietly instead of panicking on a failed print. The daemon keeps it ignored: a
 /// client hanging up must not kill it.
 fn die_on_closed_pipe() {
@@ -584,18 +587,18 @@ fn die_on_closed_pipe() {
     }
 }
 
-/// Whether this process was started as `knit-ssh`, usually through a link to `knit`.
+/// Whether this process was started as `starmole-ssh`, usually through a link to `starmole`.
 fn invoked_as_ssh() -> bool {
     std::env::args_os().next().is_some_and(|arg0| {
         Path::new(&arg0)
             .file_name()
-            .is_some_and(|name| name == "knit-ssh")
+            .is_some_and(|name| name == "starmole-ssh")
     })
 }
 
 /// Runs a command or shell from an ssh command line; see [`ssh_compat`].
 async fn ssh_mode() -> Result<()> {
-    let socket = match std::env::var_os("KNIT_SOCKET") {
+    let socket = match std::env::var_os("STARMOLE_SOCKET") {
         Some(socket) => PathBuf::from(socket),
         None => ipc::default_socket_path()?,
     };
@@ -607,7 +610,7 @@ async fn ssh_mode() -> Result<()> {
         null_stdin,
     } = ssh_compat::parse(std::env::args().skip(1))?
     else {
-        bail!("knit-ssh has no ssh config to print");
+        bail!("starmole-ssh has no ssh config to print");
     };
     let code = match (command.is_empty(), null_stdin) {
         (true, _) => shell(&socket, host, user, command, forward_agent).await?,
@@ -620,7 +623,7 @@ async fn ssh_mode() -> Result<()> {
             exec(&socket, host, user, command, forward_agent, stdin).await?
         }
     };
-    // As with `knit exec`: tokio's stdin reader may still be blocked on a read.
+    // As with `starmole exec`: tokio's stdin reader may still be blocked on a read.
     std::process::exit(code);
 }
 
@@ -651,7 +654,7 @@ async fn show_log(
             .cloned()
             .unwrap_or_else(|| id.chars().take(10).collect())
     };
-    let cutoff = since.map(|secs| meshknit_core::cert::now().saturating_sub(secs));
+    let cutoff = since.map(|secs| starmole_core::cert::now().saturating_sub(secs));
     let shown: Vec<Entry> = lines
         .iter()
         .filter_map(|line| Entry::from_json(line).ok())
@@ -731,7 +734,7 @@ async fn status(socket: &Path) -> Result<()> {
         .max()
         .unwrap_or(0)
         .max(1);
-    let now = meshknit_core::cert::now();
+    let now = starmole_core::cert::now();
     for peer in &status.peers {
         let name = peer.name.as_deref().unwrap_or("-");
         println!(

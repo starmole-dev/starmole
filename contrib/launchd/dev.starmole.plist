@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  User agent: runs `knit daemon` as you, at login. Install with:
-    sed "s|HOME|$HOME|g" contrib/launchd/dev.meshknit.plist > ~/Library/LaunchAgents/dev.meshknit.plist
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.meshknit.plist
+  User agent: runs `starmole daemon` as you, at login. Install with:
+    sed "s|HOME|$HOME|g" contrib/launchd/dev.starmole.plist > ~/Library/LaunchAgents/dev.starmole.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.starmole.plist
   The tun device needs root, so it stays off under this agent.
 -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>dev.meshknit</string>
+  <string>dev.starmole</string>
   <key>ProgramArguments</key>
   <array>
-    <string>HOME/.local/bin/knit</string>
+    <string>HOME/.local/bin/starmole</string>
     <string>daemon</string>
   </array>
   <key>RunAtLoad</key>
@@ -20,6 +20,6 @@
   <key>KeepAlive</key>
   <true/>
   <key>StandardErrorPath</key>
-  <string>HOME/Library/Logs/meshknit.log</string>
+  <string>HOME/Library/Logs/starmole.log</string>
 </dict>
 </plist>

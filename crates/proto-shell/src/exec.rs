@@ -1,4 +1,4 @@
-//! `meshknit/exec/1`: runs a command without a PTY, with stdin, stdout and stderr kept apart
+//! `starmole/exec/1`: runs a command without a PTY, with stdin, stdout and stderr kept apart
 //! and binary-safe, like ssh's exec mode. One framed bi-stream per command.
 //!
 //! The client sends an [`ExecRequest`], the server answers with a [`ShellReply`]. After
@@ -15,10 +15,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use meshknit_core::audit;
-use meshknit_core::framing::{read_frame, write_frame};
-use meshknit_core::policy::{Capability, Policy};
 use serde::{Deserialize, Serialize};
+use starmole_core::audit;
+use starmole_core::framing::{read_frame, write_frame};
+use starmole_core::policy::{Capability, Policy};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::channels::{ChannelMsg, Channels, ClientForwards, Forward, ServerForwards};
 use crate::{ShellReply, forwarded_env, is_forwarded_env, runner, spawn_frame_reader};
 
-pub const ALPN: &[u8] = b"meshknit/exec/1";
+pub const ALPN: &[u8] = b"starmole/exec/1";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to keep forwarding output after the command exits, for background

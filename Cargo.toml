@@ -8,11 +8,11 @@ edition = "2024"
 rust-version = "1.91"
 
 [workspace.dependencies]
-meshknit-core = { path = "crates/core" }
-meshknit-proto-shell = { path = "crates/proto-shell" }
-meshknit-proto-fwd = { path = "crates/proto-fwd" }
-meshknit-proto-tun = { path = "crates/proto-tun" }
-meshknit-daemon = { path = "crates/daemon" }
+starmole-core = { path = "crates/core" }
+starmole-proto-shell = { path = "crates/proto-shell" }
+starmole-proto-fwd = { path = "crates/proto-fwd" }
+starmole-proto-tun = { path = "crates/proto-tun" }
+starmole-daemon = { path = "crates/daemon" }
 
 anyhow = "1.0.104"
 blake3 = "1.8.7"

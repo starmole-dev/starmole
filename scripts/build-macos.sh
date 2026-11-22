@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Builds a release `knit` on macOS with Nix, linked against the system's libiconv rather than
+# Builds a release `starmole` on macOS with Nix, linked against the system's libiconv rather than
 # one in the Nix store, so the binary keeps working after a garbage collection.
 #
-#   scripts/build-macos.sh      # writes target/release/knit
+#   scripts/build-macos.sh      # writes target/release/starmole
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-nix-shell -p cargo rustc libiconv --run "cargo build --release -p meshknit-cli"
-bin=target/release/knit
+nix-shell -p cargo rustc libiconv --run "cargo build --release -p starmole-cli"
+bin=target/release/starmole
 nix_iconv=$(otool -L "$bin" | awk '/\/nix\/store\/.*libiconv/ {print $1}')
 if [[ -n "$nix_iconv" ]]; then
   install_name_tool -change "$nix_iconv" /usr/lib/libiconv.2.dylib "$bin"

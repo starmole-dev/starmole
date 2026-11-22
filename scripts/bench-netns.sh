@@ -2,30 +2,30 @@
 # Single-host throughput comparison in unprivileged network namespaces: two namespaces
 # joined by a veth pair, and iperf3 across it raw, through kernel WireGuard, through
 # wireguard-go (the userspace WireGuard Tailscale and NetBird build on) and through
-# meshknit's tun. Each run prints throughput and the CPU the whole machine spent on it.
+# starmole's tun. Each run prints throughput and the CPU the whole machine spent on it.
 #
 # Needs unshare/nsenter, ip, iperf3, and wg (wireguard-tools). wireguard-go is
-# optional. BENCH_PERF=dir also records a perf profile of both knit daemons into dir
+# optional. BENCH_PERF=dir also records a perf profile of both starmole daemons into dir
 # (user space only, which works with kernel.perf_event_paranoid=2).
 #
-#   scripts/bench-netns.sh path/to/knit
+#   scripts/bench-netns.sh path/to/starmole
 #
 # BENCH_SECS (default 10) sets the length of each run, BENCH_ONLY a space-separated
-# subset of: veth wg wg1280 wggo knit.
+# subset of: veth wg wg1280 wggo starmole.
 set -euo pipefail
 
 if [[ "${BENCH_INSIDE:-}" != 1 ]]; then
-  knit=$(realpath "${1:-target/release/knit}")
+  starmole=$(realpath "${1:-target/release/starmole}")
   if [[ -n "${BENCH_PERF:-}" ]]; then
     mkdir -p "$BENCH_PERF"
     BENCH_PERF=$(realpath "$BENCH_PERF")
   fi
   exec env BENCH_INSIDE=1 BENCH_PERF="${BENCH_PERF:-}" \
-    unshare --user --map-root-user --net --mount bash "$0" "$knit"
+    unshare --user --map-root-user --net --mount bash "$0" "$starmole"
 fi
-knit=$1
+starmole=$1
 secs=${BENCH_SECS:-10}
-only=${BENCH_ONLY:-veth wg wg1280 wggo knit}
+only=${BENCH_ONLY:-veth wg wg1280 wggo starmole}
 wants() { [[ " $only " == *" $1 "* ]]; }
 
 tmp=$(mktemp -d)
@@ -136,9 +136,9 @@ if wants wggo; then
   fi
 fi
 
-if wants knit; then
-  xa() { "$knit" --config-dir "$tmp/a" --socket "$tmp/a.sock" "$@"; }
-  xb() { in_b "$knit" --config-dir "$tmp/b" --socket "$tmp/b.sock" "$@"; }
+if wants starmole; then
+  xa() { "$starmole" --config-dir "$tmp/a" --socket "$tmp/a.sock" "$@"; }
+  xb() { in_b "$starmole" --config-dir "$tmp/b" --socket "$tmp/b.sock" "$@"; }
   a_id=$(xa init 2>/dev/null)
   b_id=$(xb init 2>/dev/null)
   net=$(xa net init 2>/dev/null)
@@ -169,8 +169,8 @@ EOT
   pids+=($!)
   RUST_LOG=warn xb daemon > "$tmp/b.log" 2>&1 &
   pids+=($!)
-  wait_until "knit0 on a" ip link show knit0
-  wait_until "knit0 on b" in_b ip link show knit0
+  wait_until "starmole0 on a" ip link show starmole0
+  wait_until "starmole0 on b" in_b ip link show starmole0
   wait_until "tun ping" ping -c 1 -W 1 100.64.0.2
   a_pid=$(pgrep -f -- "$tmp/a.sock daemon")
   b_pid=$(pgrep -f -- "$tmp/b.sock daemon")
@@ -197,7 +197,7 @@ EOT
   }
   # Runs iperf3 over the tun. With BENCH_PERF, profiles the daemon named by $2 (a sends,
   # b receives); one perf at a time, as two can exceed the locked-memory limit.
-  knit_run() {
+  starmole_run() {
     local label=$1 side=$2; shift 2
     local ta tb ua ub perf_pid=
     ta=$(threads "$a_pid"); tb=$(threads "$b_pid")
@@ -214,8 +214,8 @@ EOT
     echo "       sender threads:   $(thread_delta "$ta" "$(threads "$a_pid")")"
     echo "       receiver threads: $(thread_delta "$tb" "$(threads "$b_pid")")"
   }
-  knit_run "knit" a
-  [[ -n "$BENCH_PERF" ]] && knit_run "knit" b
-  knit_run "knit-x4" "" -P 4
+  starmole_run "starmole" a
+  [[ -n "$BENCH_PERF" ]] && starmole_run "starmole" b
+  starmole_run "starmole-x4" "" -P 4
   xa status | sed -n '/^tun/,$p'
 fi

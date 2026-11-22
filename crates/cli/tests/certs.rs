@@ -1,4 +1,4 @@
-//! `knit net sign`, `knit invite`, `knit join`, `knit cert install` and `knit cert show` against real
+//! `starmole net sign`, `starmole invite`, `starmole join`, `starmole cert install` and `starmole cert show` against real
 //! config directories.
 
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 fn x(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_knit"))
+    Command::new(env!("CARGO_BIN_EXE_starmole"))
         .arg("--config-dir")
         .arg(dir)
         .args(args)
@@ -15,12 +15,12 @@ fn x(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// Runs `knit` and returns stdout, failing the test with stderr if it fails.
+/// Runs `starmole` and returns stdout, failing the test with stderr if it fails.
 fn ok(dir: &Path, args: &[&str]) -> String {
     let out = x(dir, args);
     assert!(
         out.status.success(),
-        "knit {args:?} failed: {}",
+        "starmole {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap()
@@ -28,7 +28,10 @@ fn ok(dir: &Path, args: &[&str]) -> String {
 
 fn err(dir: &Path, args: &[&str]) -> String {
     let out = x(dir, args);
-    assert!(!out.status.success(), "knit {args:?} should have failed");
+    assert!(
+        !out.status.success(),
+        "starmole {args:?} should have failed"
+    );
     String::from_utf8(out.stderr).unwrap()
 }
 
@@ -63,7 +66,7 @@ fn signed_cert_installs_and_shows() {
         ],
     );
     let cert = cert.trim();
-    assert!(cert.starts_with("knitcert1:"));
+    assert!(cert.starts_with("starmolecert1:"));
 
     let shown = ok(node.path(), &["cert", "install", cert]);
     assert!(shown.contains("build-01"), "{shown}");
@@ -121,19 +124,19 @@ fn signing_needs_the_network_key() {
 #[test]
 fn garbage_is_rejected() {
     let (_, node, _, _) = setup();
-    let stderr = err(node.path(), &["cert", "install", "knitcert1:00ff"]);
+    let stderr = err(node.path(), &["cert", "install", "starmolecert1:00ff"]);
     assert!(stderr.contains("malformed"), "{stderr}");
 }
 
 /// A daemon serving `dir` with its identity, on `dir/d.sock`.
-async fn daemon(dir: &Path) -> meshknit_daemon::Daemon {
-    let dir = meshknit_core::config::ConfigDir::new(dir);
-    let key = meshknit_core::keyfile::read(&dir.identity_key()).unwrap();
-    let listener = meshknit_daemon::bind_socket(&dir.path().join("d.sock"))
+async fn daemon(dir: &Path) -> starmole_daemon::Daemon {
+    let dir = starmole_core::config::ConfigDir::new(dir);
+    let key = starmole_core::keyfile::read(&dir.identity_key()).unwrap();
+    let listener = starmole_daemon::bind_socket(&dir.path().join("d.sock"))
         .await
         .unwrap();
-    let daemon = meshknit_daemon::Daemon::new(
-        meshknit_core::testing::bind_with(key).await,
+    let daemon = starmole_daemon::Daemon::new(
+        starmole_core::testing::bind_with(key).await,
         dir.clone(),
         dir.load_config().unwrap(),
     );
@@ -141,7 +144,7 @@ async fn daemon(dir: &Path) -> meshknit_daemon::Daemon {
     daemon
 }
 
-/// `knit --socket dir/d.sock args`, off the runtime so the daemons keep running.
+/// `starmole --socket dir/d.sock args`, off the runtime so the daemons keep running.
 async fn x_daemon(dir: &Path, args: &[&str]) -> Output {
     let socket = dir.join("d.sock");
     let mut all = vec!["--socket".to_string(), socket.display().to_string()];
@@ -180,7 +183,7 @@ async fn invite_and_join() {
         String::from_utf8_lossy(&out.stderr)
     );
     let token = String::from_utf8(out.stdout).unwrap();
-    assert!(token.starts_with("knit1:"), "{token}");
+    assert!(token.starts_with("starmole1:"), "{token}");
 
     let out = x_daemon(node.path(), &["join", token.trim()]).await;
     assert!(
@@ -246,7 +249,7 @@ async fn delegated_issuer_invites_within_its_limits() {
             "7d",
         ],
     );
-    assert!(cert.starts_with("knitissuer1:"), "{cert}");
+    assert!(cert.starts_with("starmoleissuer1:"), "{cert}");
     let installed = ok(office.path(), &["cert", "install", cert.trim()]);
     assert!(installed.contains("tags      server-*"), "{installed}");
     assert!(office.path().join("issuer.cert").exists());

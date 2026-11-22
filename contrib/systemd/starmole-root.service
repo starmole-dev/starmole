@@ -1,0 +1,17 @@
+# System service: runs `starmole daemon` as root, with its config in /etc/starmole. Sessions run as
+# the users in each rule's `as`. Install with:
+#   sudo install -m 755 starmole /usr/local/bin/starmole
+#   sudo cp contrib/systemd/starmole-root.service /etc/systemd/system/starmole.service
+#   sudo systemctl enable --now starmole
+[Unit]
+Description=starmole daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/starmole daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

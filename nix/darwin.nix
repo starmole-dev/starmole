@@ -9,27 +9,27 @@ self:
 }:
 
 let
-  cfg = config.services.meshknit;
+  cfg = config.services.starmole;
   toml = pkgs.formats.toml { };
-  knit = lib.getExe cfg.package;
+  starmole = lib.getExe cfg.package;
 in
 {
-  options.services.meshknit = {
-    enable = lib.mkEnableOption "the meshknit daemon, as root";
+  options.services.starmole = {
+    enable = lib.mkEnableOption "the starmole daemon, as root";
 
     package = lib.mkOption {
       type = lib.types.package;
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      defaultText = lib.literalExpression "meshknit.packages.\${system}.default";
-      description = "The meshknit package.";
+      defaultText = lib.literalExpression "starmole.packages.\${system}.default";
+      description = "The starmole package.";
     };
 
     settings = lib.mkOption {
       type = lib.types.nullOr toml.type;
       default = null;
       description = ''
-        /etc/meshknit/config.toml, generated and read-only. Set `network.id` and
-        `network.issuer` yourself; `knit join` accepts a config that already names its
+        /etc/starmole/config.toml, generated and read-only. Set `network.id` and
+        `network.issuer` yourself; `starmole join` accepts a config that already names its
         network. Leave null to manage config.toml by hand.
       '';
     };
@@ -38,19 +38,19 @@ in
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
 
-    environment.etc."meshknit/config.toml" = lib.mkIf (cfg.settings != null) {
-      source = toml.generate "meshknit-config.toml" cfg.settings;
+    environment.etc."starmole/config.toml" = lib.mkIf (cfg.settings != null) {
+      source = toml.generate "starmole-config.toml" cfg.settings;
     };
 
-    launchd.daemons.meshknit.serviceConfig = {
+    launchd.daemons.starmole.serviceConfig = {
       ProgramArguments = [
         "/bin/sh"
         "-c"
-        "${knit} init && exec ${knit} daemon"
+        "${starmole} init && exec ${starmole} daemon"
       ];
       RunAtLoad = true;
       KeepAlive = true;
-      StandardErrorPath = "/var/log/meshknit.log";
+      StandardErrorPath = "/var/log/starmole.log";
     };
   };
 }

@@ -1,4 +1,4 @@
-//! Drives the real `knit shell` binary under a PTY, against two in-process daemons.
+//! Drives the real `starmole shell` binary under a PTY, against two in-process daemons.
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
-use meshknit_core::config::{Config, ConfigDir};
-use meshknit_core::testing::{bind_with, loopback_addr};
-use meshknit_daemon::{Daemon, bind_socket};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use starmole_core::config::{Config, ConfigDir};
+use starmole_core::testing::{bind_with, loopback_addr};
+use starmole_daemon::{Daemon, bind_socket};
 use tempfile::TempDir;
 
 async fn start(key: SecretKey, toml: &str, dir: &TempDir) -> Daemon {
@@ -100,7 +100,7 @@ async fn interactive_shell() {
     a.endpoint().address_lookup().unwrap().add(lookup);
 
     let pair = native_pty_system().openpty(size(80, 24)).unwrap();
-    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_knit"));
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_starmole"));
     cmd.args([
         "--socket",
         a_dir.path().join("d.sock").to_str().unwrap(),
@@ -126,7 +126,7 @@ async fn interactive_shell() {
     keys.line("echo SIZE$(stty size | tr ' ' x)END");
     screen.wait_for("SIZE40x120END").await;
 
-    // In raw mode Ctrl-C goes to the remote foreground job instead of killing `knit`.
+    // In raw mode Ctrl-C goes to the remote foreground job instead of killing `starmole`.
     keys.line("sleep 30");
     tokio::time::sleep(Duration::from_millis(300)).await;
     keys.press(b"\x03");

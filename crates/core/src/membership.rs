@@ -1,14 +1,14 @@
 //! Membership by credential: peers swap credentials (certificate chains, or SSH
-//! certificates from a trusted CA) on first contact (`meshknit/cert/2`), and members keep
+//! certificates from a trusted CA) on first contact (`starmole/cert/2`), and members keep
 //! each other up to date on every credential and the revocation list
-//! (`meshknit/certsync/3`). What a node knows is saved, so names and access survive
+//! (`starmole/certsync/3`). What a node knows is saved, so names and access survive
 //! restarts.
 //!
-//! In `meshknit/cert/2` the asker sends its network id and credential. The responder
+//! In `starmole/cert/2` the asker sends its network id and credential. The responder
 //! verifies it against the connection's peer, remembers it, and answers with its own. A
 //! node without a valid credential learns nothing about the responder.
 //!
-//! In `meshknit/certsync/3` the asker sends a digest of what it knows. If the responder's
+//! In `starmole/certsync/3` the asker sends a digest of what it knows. If the responder's
 //! digest matches, it says so and they're done; otherwise the asker sends everything it
 //! knows and the responder answers with the same.
 
@@ -37,9 +37,9 @@ use crate::network::NetworkId;
 use crate::policy::CertCache;
 use crate::sshcert::SshCa;
 
-pub const ALPN: &[u8] = b"meshknit/cert/2";
+pub const ALPN: &[u8] = b"starmole/cert/2";
 /// Members swapping every credential they hold and their revocation list.
-pub const SYNC_ALPN: &[u8] = b"meshknit/certsync/3";
+pub const SYNC_ALPN: &[u8] = b"starmole/certsync/3";
 
 /// Limit for a whole exchange, dial included.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -609,7 +609,7 @@ impl ProtocolHandler for Membership {
     }
 }
 
-/// Serves `meshknit/certsync/3`. Guard it: only members should sync.
+/// Serves `starmole/certsync/3`. Guard it: only members should sync.
 #[derive(Debug, Clone)]
 pub struct SyncHandler(pub Membership);
 

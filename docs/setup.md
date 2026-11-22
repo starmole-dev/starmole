@@ -6,11 +6,11 @@ ports. The same steps work for any number of machines.
 
 ## 1. Install
 
-Build `knit` from the repository (Rust 1.91 or later) and put it on your `PATH`:
+Build `starmole` from the repository (Rust 1.91 or later) and put it on your `PATH`:
 
 ```bash
-cargo build --release -p meshknit-cli
-install -m 755 target/release/knit ~/.local/bin/knit
+cargo build --release -p starmole-cli
+install -m 755 target/release/starmole ~/.local/bin/starmole
 ```
 
 For Linux machines without Rust, `scripts/release.sh` builds tarballs with static x86_64
@@ -23,29 +23,29 @@ only links system libraries. On NixOS, use the module in [Nix](nix.md) instead.
 On every machine:
 
 ```bash
-knit init
+starmole init
 ```
 
-This writes `~/.config/meshknit/identity.key` and prints the node id, the public half. The key never
-leaves the machine; it is the machine's address and identity. `knit id` prints it again.
+This writes `~/.config/starmole/identity.key` and prints the node id, the public half. The key never
+leaves the machine; it is the machine's address and identity. `starmole id` prints it again.
 
 ## 3. Create the network
 
 On the machine that will hold the network key, home here:
 
 ```bash
-knit net init
+starmole net init
 ```
 
-That writes `~/.config/meshknit/network.key` and prints the network id. The network key signs
+That writes `~/.config/starmole/network.key` and prints the network id. The network key signs
 certificates, and whoever has it can let anything into the network, so keep it on one
 machine you trust and back it up somewhere offline. If it's lost, you start a new network.
 
 Only one machine's config directory may hold `network.key`: any daemon that finds it there
 becomes an issuer, and two would sign competing revocation lists. If you copied it around
-while experimenting, move the other copies out of `~/.config/meshknit`.
+while experimenting, move the other copies out of `~/.config/starmole`.
 
-Add the network id to `~/.config/meshknit/config.toml` on home:
+Add the network id to `~/.config/starmole/config.toml` on home:
 
 ```toml
 [network]
@@ -55,23 +55,23 @@ id = "9a41c7f2b0e6d3a8c5f1b7e4d2a9c6f3b8e5d1a7c4f2b9e6d3a8c5f1b7e4d2a9"
 ## 4. Run the daemon
 
 The daemon owns the connections; the CLI talks to it over a Unix socket. Run it in the
-foreground to try things (`knit daemon`), or as a service.
+foreground to try things (`starmole daemon`), or as a service.
 
 On Linux, as a systemd user service:
 
 ```bash
-cp contrib/systemd/meshknit.service ~/.config/systemd/user/
-systemctl --user enable --now meshknit
+cp contrib/systemd/starmole.service ~/.config/systemd/user/
+systemctl --user enable --now starmole
 loginctl enable-linger "$USER"     # keep it running while you're logged out
-journalctl --user -u meshknit -f          # logs
+journalctl --user -u starmole -f          # logs
 ```
 
 On macOS, as a launchd agent:
 
 ```bash
-sed "s|HOME|$HOME|g" contrib/launchd/dev.meshknit.plist > ~/Library/LaunchAgents/dev.meshknit.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.meshknit.plist
-tail -f ~/Library/Logs/meshknit.log
+sed "s|HOME|$HOME|g" contrib/launchd/dev.starmole.plist > ~/Library/LaunchAgents/dev.starmole.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.starmole.plist
+tail -f ~/Library/Logs/starmole.log
 ```
 
 On a machine you mostly reach remotely, linger matters: without it, systemd stops your user
@@ -81,7 +81,7 @@ in again. `loginctl show-user "$USER" -p Linger` tells you whether it's on.
 You can also run it as root, which lets sessions run as other local users and brings the
 tun device to macOS; see [Running the daemon as root](#running-the-daemon-as-root).
 
-`knit status` shows whether it's up.
+`starmole status` shows whether it's up.
 
 ## 5. Certify the first machine
 
@@ -89,8 +89,8 @@ Home needs a certificate of its own before others will talk to it. Since it hold
 network key, it can sign one directly:
 
 ```bash
-knit net sign --name home --tags admin --ipv4 100.64.0.1 | knit cert install -
-knit reload
+starmole net sign --name home --tags admin --ipv4 100.64.0.1 | starmole cert install -
+starmole reload
 ```
 
 `--name` is how other machines refer to it, `--tags` are what access rules match on, and
@@ -102,21 +102,21 @@ knit reload
 On home:
 
 ```console
-$ knit invite --name workstation --tags server --ipv4 100.64.0.2
+$ starmole invite --name workstation --tags server --ipv4 100.64.0.2
 invite for workstation, valid 1h 0m; on the new node run:
-  knit join knit1:4ba8edda0c...
+  starmole join starmole1:4ba8edda0c...
 ```
 
 On the workstation, with its daemon running and nothing in its config yet:
 
 ```console
-$ knit join knit1:4ba8edda0c...
+$ starmole join starmole1:4ba8edda0c...
 joined network 9a41c7f2b0... as workstation
 ```
 
 The invite holds home's node id and relay, so the workstation finds home without any
 address. It works once, within the hour (`--expires` changes that), and the name and tags
-stay with home: editing the token can't get you more. `knit join` writes the certificate,
+stay with home: editing the token can't get you more. `starmole join` writes the certificate,
 sets `[network] id` and `issuer` in `config.toml` (keeping whatever else is in there), and
 reloads the daemon.
 
@@ -144,13 +144,13 @@ caps = ["shell", "exec", "forward"]
 forward = ["127.0.0.1:80", "192.168.1.0/24"]
 ```
 
-Then `knit reload`. From home:
+Then `starmole reload`. From home:
 
 ```bash
-knit shell workstation
-knit exec workstation 'df -h /'
-knit forward workstation 8080:localhost:80
-knit socks workstation                       # SOCKS5 on localhost:1080
+starmole shell workstation
+starmole exec workstation 'df -h /'
+starmole forward workstation 8080:localhost:80
+starmole socks workstation                       # SOCKS5 on localhost:1080
 ```
 
 Selectors are `tag:`, `group:`, `user:`, `name:` and `node:`. Caps are `shell`, `exec`
@@ -178,12 +178,12 @@ A daemon running as root can create the device. One running as you on Linux need
 `CAP_NET_ADMIN` on the binary:
 
 ```bash
-sudo setcap cap_net_admin+ep ~/.local/bin/knit
-systemctl --user restart meshknit
+sudo setcap cap_net_admin+ep ~/.local/bin/starmole
+systemctl --user restart starmole
 ```
 
-`setcap` has to be run again whenever you replace the binary. `knit status` shows the device,
-its addresses, routes and per-peer links; `knit id` prints this machine's overlay address.
+`setcap` has to be run again whenever you replace the binary. `starmole status` shows the device,
+its addresses, routes and per-peer links; `starmole id` prints this machine's overlay address.
 
 Machines only know each other's IPv4 addresses from their certificates, so for IPv4 between
 two machines, both need `--ipv4` in their certificates (or `ipv4` in `[tun]` plus a
@@ -202,27 +202,27 @@ off under the launchd agent above, which runs as you. Run the daemon as root to 
 ## Programs that run ssh
 
 Some programs start ssh themselves and talk to the remote side over its stdin and stdout:
-rsync, git, greed. Link `knit` as `knit-ssh` and point them at it:
+rsync, git, greed. Link `starmole` as `starmole-ssh` and point them at it:
 
 ```bash
-ln -s ~/.local/bin/knit ~/.local/bin/knit-ssh
+ln -s ~/.local/bin/starmole ~/.local/bin/starmole-ssh
 
-rsync -av -e knit-ssh ./notes/ workstation:notes/
-GIT_SSH=knit-ssh git clone workstation:src/repo.git
-GREED_SSH=knit-ssh greed ssh workstation
+rsync -av -e starmole-ssh ./notes/ workstation:notes/
+GIT_SSH=starmole-ssh git clone workstation:src/repo.git
+GREED_SSH=starmole-ssh greed ssh workstation
 ```
 
-`knit-ssh` reads ssh's command line, runs the command through `knit exec`, or opens a shell when
-there is none. Options that only tune ssh's connection (`-p`, `-i`, `-o ConnectTimeout=...`,
+`starmole-ssh` reads ssh's command line, runs the command through `starmole exec`, or opens a
+shell when there is none. Options that only tune ssh's connection (`-p`, `-i`, `-o ConnectTimeout=...`,
 `-T`) are ignored; `-A` and `-o ForwardAgent=yes` forward your agent. A user, as in
 `deploy@workstation` or `-l deploy`, is passed on: a daemon running as root starts the
 session as that user if a rule allows it, and one running as a normal user refuses anyone
 but itself. Port forwarding options (`-L`, `-R`, `-D`) are refused: forwards come from
-`config.toml` or `knit forward`, as below.
+`config.toml` or `starmole forward`, as below.
 
 ## Always-on forwards
 
-`knit forward` lasts until you stop it. For forwards that should always be there, such as the
+`starmole forward` lasts until you stop it. For forwards that should always be there, such as the
 ports a login flow calls back on, add a `[[peer]]` entry for the target machine on the
 machine that wants the ports, with an empty `caps` so it grants nothing:
 
@@ -239,13 +239,13 @@ forward = [
 socks = "1080"             # like ssh -D 1080
 ```
 
-`knit id` on the target prints its node id. The target has to allow `forward` for this
+`starmole id` on the target prints its node id. The target has to allow `forward` for this
 machine and expose the destinations; for a SOCKS proxy that reaches anything the target
 can, that's `forward = ["0.0.0.0/0", "::/0"]` in its `[expose]`.
 
-If an ssh session already holds those ports (`LocalForward` lines), `knit status` lists the
+If an ssh session already holds those ports (`LocalForward` lines), `starmole status` lists the
 forwards as not listening. Close the session, or drop the lines from your ssh config, and
-run `knit reload`.
+run `starmole reload`.
 
 ## Running the daemon as root
 
@@ -254,26 +254,26 @@ after every upgrade. Running it as root, it starts sessions as whichever local u
 allow, and the tun device works on macOS too. Sessions never run as root unless a rule
 lists `root`.
 
-Its config directory is `/etc/meshknit`. To move a machine over, keeping its node id:
+Its config directory is `/etc/starmole`. To move a machine over, keeping its node id:
 
 ```bash
-systemctl --user disable --now meshknit
-sudo mkdir -p /etc/meshknit
-sudo cp -a ~/.config/meshknit/. /etc/meshknit/
-sudo chown -R root:root /etc/meshknit
-mv ~/.config/meshknit ~/.config/meshknit.moved      # so nothing uses the old copy by mistake
-sudo install -m 755 ~/.local/bin/knit /usr/local/bin/knit
-sudo cp contrib/systemd/meshknit-root.service /etc/systemd/system/meshknit.service
-sudo systemctl enable --now meshknit
-journalctl -u meshknit -f                    # logs
+systemctl --user disable --now starmole
+sudo mkdir -p /etc/starmole
+sudo cp -a ~/.config/starmole/. /etc/starmole/
+sudo chown -R root:root /etc/starmole
+mv ~/.config/starmole ~/.config/starmole.moved      # so nothing uses the old copy by mistake
+sudo install -m 755 ~/.local/bin/starmole /usr/local/bin/starmole
+sudo cp contrib/systemd/starmole-root.service /etc/systemd/system/starmole.service
+sudo systemctl enable --now starmole
+journalctl -u starmole -f                    # logs
 ```
 
-On a Mac, unload the agent (`launchctl bootout gui/$(id -u)/dev.meshknit`) and load
-`contrib/launchd/dev.meshknit-root.plist` instead; its comment says how. Logs go to
-`/var/log/meshknit.log`.
+On a Mac, unload the agent (`launchctl bootout gui/$(id -u)/dev.starmole`) and load
+`contrib/launchd/dev.starmole-root.plist` instead; its comment says how. Logs go to
+`/var/log/starmole.log`.
 
 Then say who sessions run as, and let yourself use the daemon without `sudo`, in
-`/etc/meshknit/config.toml`:
+`/etc/starmole/config.toml`:
 
 ```toml
 [daemon]
@@ -285,15 +285,15 @@ caps = ["shell", "exec", "forward", "tun"]
 as = ["john"]
 ```
 
-and `sudo knit reload`. Now `knit shell workstation` opens a shell as john there. With
-`as = ["john", "deploy"]`, `knit shell deploy@workstation` gets you deploy instead, and
-`knit-ssh` passes on `deploy@workstation` and `-l deploy` the same way. A rule without `as`
+and `sudo starmole reload`. Now `starmole shell workstation` opens a shell as john there. With
+`as = ["john", "deploy"]`, `starmole shell deploy@workstation` gets you deploy instead, and
+`starmole-ssh` passes on `deploy@workstation` and `-l deploy` the same way. A rule without `as`
 grants no sessions on a root daemon.
 
-The CLI finds the root daemon at `/var/run/meshknit/daemon.sock` when you don't run one of your
-own. Everyone on the machine can run `knit status` and `knit ping`; everything else is for root and
-the operators. Commands that read the config directory themselves (`knit cert install`,
-`knit net sign`) need `sudo` there.
+The CLI finds the root daemon at `/var/run/starmole/daemon.sock` when you don't run one of your
+own. Everyone on the machine can run `starmole status` and `starmole ping`; everything else is for
+root and the operators. Commands that read the config directory themselves (`starmole cert install`,
+`starmole net sign`) need `sudo` there.
 
 On NixOS, use the module with `runAsRoot = true` (see [Nix](nix.md)).
 
@@ -307,7 +307,7 @@ Neither side needs inbound ports. If a host firewall drops traffic on the tun de
 allow it there. With ufw on the workstation:
 
 ```bash
-sudo ufw allow in on knit0
+sudo ufw allow in on starmole0
 ```
 
 ## Removing a machine
@@ -315,7 +315,7 @@ sudo ufw allow in on knit0
 On home:
 
 ```bash
-knit revoke workstation
+starmole revoke workstation
 ```
 
 Home signs a new revocation list and sends it to a few members right away, and each one
@@ -333,34 +333,35 @@ If one machine shouldn't be the only one that can invite, give another one an is
 certificate. On home:
 
 ```bash
-knit net sign-issuer 51f8a2c9e3... --tags 'server-*' --max-ttl 7d
+starmole net sign-issuer 51f8a2c9e3... --tags 'server-*' --max-ttl 7d
 ```
 
-Install the printed `knitissuer1:` text on that machine with `knit cert install` and `knit reload`.
-It can then `knit invite` and renew machines, but only with tags matching `server-*` and
-certificates of at most 7 days. It can't revoke; `knit revoke` stays with the network key.
+Install the printed `starmoleissuer1:` text on that machine with `starmole cert install` and
+`starmole reload`.
+It can then `starmole invite` and renew machines, but only with tags matching `server-*` and
+certificates of at most 7 days. It can't revoke; `starmole revoke` stays with the network key.
 
 ## Moving from `[[peer]]` entries
 
 Older configs list each peer with its node id and caps. Those keep working next to
 certificates, and a peer gets whatever either grants. Once every machine has a certificate
 and your `[[allow]]` rules cover what the `[[peer]]` entries granted, delete the entries and
-`knit reload`.
+`starmole reload`.
 
 ## Using an SSH certificate authority
 
 If you already hand out short-lived SSH certificates (Vault's SSH secrets engine, step-ca,
-Teleport, or plain `ssh-keygen -s`), knit can use them. A machine's knit key is an ed25519
+Teleport, or plain `ssh-keygen -s`), starmole can use them. A machine's starmole key is an ed25519
 key like any SSH key, so your CA can sign it, and machines that trust the CA accept the
 certificate the way sshd does with `TrustedUserCAKeys`. Logins, roles and lifetimes stay
-in the system you already have; knit only checks the result.
+in the system you already have; starmole only checks the result.
 
 On the machine that wants in, print its key in SSH form and have your CA sign it:
 
 ```bash
-knit id --ssh > ~/.ssh/knit.pub
-ssh-keygen -s ca_key -I alice@example.com -n dev -V +10h ~/.ssh/knit.pub   # or your CA's way
-knit cert install - < ~/.ssh/knit-cert.pub
+starmole id --ssh > ~/.ssh/starmole.pub
+ssh-keygen -s ca_key -I alice@example.com -n dev -V +10h ~/.ssh/starmole.pub   # or your CA's way
+starmole cert install - < ~/.ssh/starmole-cert.pub
 ```
 
 ```console
@@ -383,54 +384,54 @@ caps = ["shell", "exec", "forward"]
 as = ["john"]
 ```
 
-The certificate's key id shows up as the machine's name in `knit status` and `knit log`.
+The certificate's key id shows up as the machine's name in `starmole status` and `starmole log`.
 When it expires, peers drop it; nothing renews it, so getting back in means a fresh
-certificate from your CA, with whatever login that takes. `knit revoke` works on these
+certificate from your CA, with whatever login that takes. `starmole revoke` works on these
 machines too.
 
 ### Signing in with a credential helper
 
-Doing the three steps above every morning gets old. Put the signing in a command and `knit
+Doing the three steps above every morning gets old. Put the signing in a command and `starmole
 login` does all of it:
 
 ```toml
 [credential]
-helper = "vault login -method=oidc -no-print >&2 && vault write -field=signed_key ssh/sign/knit public_key=-"
+helper = "vault login -method=oidc -no-print >&2 && vault write -field=signed_key ssh/sign/starmole public_key=-"
 ```
 
 ```console
-$ knit login
+$ starmole login
 Complete the login via your OIDC provider. Launching browser to: …
 ssh cert   vault-oidc-alice
 principals alice
 signed by  SHA256:uNrLQaXuJEc/L69m1W+451+D0wcF/tc+vLyDQEx1Z0c
 expires    in 9h 59m
-installed /etc/meshknit/ssh.cert
+installed /etc/starmole/ssh.cert
 ```
 
-The helper gets the machine's key on stdin (what `knit id --ssh` prints), and
-`KNIT_NODE_ID` and `KNIT_NETWORK` in its environment. Whatever it prints on stdout gets
+The helper gets the machine's key on stdin (what `starmole id --ssh` prints), and
+`STARMOLE_NODE_ID` and `STARMOLE_NETWORK` in its environment. Whatever it prints on stdout gets
 installed, so it can be any script that ends up with a certificate: your CA's CLI, an
 `ssh-keygen -s` on a box you trust, a curl to an internal service. What it prints on stderr
 goes to your terminal, which is where a browser sign-in or a prompt ends up.
 
 It runs as you, so it uses your tokens and your browser. With the daemon running as root,
-`knit login`, `knit cert install` and `knit id --ssh` work without sudo for root and
+`starmole login`, `starmole cert install` and `starmole id --ssh` work without sudo for root and
 `[daemon] operators`: the daemon installs the certificate. You can put the helper in your
-own `~/.config/meshknit/config.toml` or in the daemon's.
+own `~/.config/starmole/config.toml` or in the daemon's.
 
-The helper is the first of a few places I want things to plug in; [extending knit](extending.md)
+The helper is the first of a few places I want things to plug in; [extending starmole](extending.md)
 has the rest.
 
 A few things to know:
 
 - Only user certificates for the machine's own key count. Certificates with critical
-  options such as `force-command` or `source-address` are refused, since knit can't
+  options such as `force-command` or `source-address` are refused, since starmole can't
   enforce them the way sshd would.
-- An SSH certificate doesn't name a knit network. Every machine that trusts the CA accepts
-  it, so use principals that mean something for knit (a separate Vault role works well),
+- An SSH certificate doesn't name a starmole network. Every machine that trusts the CA accepts
+  it, so use principals that mean something for starmole (a separate Vault role works well),
   rather than ones your jump host also accepts.
-- A machine with both a knit certificate and an SSH one uses the knit one.
+- A machine with both a starmole certificate and an SSH one uses the starmole one.
 
 ## Using your own relay and lookup servers
 
@@ -447,14 +448,14 @@ All machines in a network need the same settings to find each other.
 
 ## When something doesn't work
 
-- `knit status` on both machines: is the peer connected, and over which path?
-- `knit ping workstation` shows the round trip and whether it's direct or relayed.
-- `knit netcheck` reports the NAT type, public addresses and relay latency.
+- `starmole status` on both machines: is the peer connected, and over which path?
+- `starmole ping workstation` shows the round trip and whether it's direct or relayed.
+- `starmole netcheck` reports the NAT type, public addresses and relay latency.
 - A pair of machines that stays on `relay` usually has a hard NAT on one side and no port
   mapping on the other. It still works, only slower; turning on UPnP, PCP or NAT-PMP on
   either router usually gets it direct.
-- `knit log` on the machine being connected to lists denials next to the sessions that
-  worked, by peer name: `knit log --peer laptop --since 1h`.
+- `starmole log` on the machine being connected to lists denials next to the sessions that
+  worked, by peer name: `starmole log --peer laptop --since 1h`.
 - The daemon logs say why a connection was refused: unknown peer, no certificate, a cert
   for another network, or no rule granting the cap.
-- `knit cert show` prints this machine's certificate and whether it's valid.
+- `starmole cert show` prints this machine's certificate and whether it's valid.
