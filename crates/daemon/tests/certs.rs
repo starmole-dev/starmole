@@ -6,8 +6,8 @@ mod common;
 use common::{
     Net, Node, Setup, eventually_exec, exec_on, introduce, reload, spawn, start, why_refused,
 };
+use starmole::ipc::{Request, Response};
 use starmole_core::testing::loopback_addr;
-use starmole_daemon::ipc::{Request, Response};
 use starmole_proto_shell::channels::ClientForwards;
 use starmole_proto_shell::exec::{self, ExecRequest};
 
@@ -217,7 +217,7 @@ async fn members_with_nothing_saved_learn_each_other_from_the_issuer() {
     eventually_exec(&ws, "mac").await;
 }
 
-async fn peers(node: &Node) -> Vec<starmole_daemon::ipc::PeerStatus> {
+async fn peers(node: &Node) -> Vec<starmole::ipc::PeerStatus> {
     match node.request(&Request::Status).await.unwrap() {
         Response::Status(status) => status.peers,
         other => panic!("{other:?}"),
@@ -264,7 +264,7 @@ async fn status_lists_known_members_and_when_they_were_last_connected() {
 
     // ws lists home, which it only synced with, and mac, which it just used.
     let listed = peers(&ws).await;
-    let find = |list: &[starmole_daemon::ipc::PeerStatus], name: &str| {
+    let find = |list: &[starmole::ipc::PeerStatus], name: &str| {
         list.iter()
             .find(|p| p.name.as_deref() == Some(name))
             .cloned()

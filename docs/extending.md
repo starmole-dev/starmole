@@ -10,6 +10,10 @@ plugin runtime and nothing gets loaded into the daemon. The idea is the same as 
 credential helpers or kubectl's exec plugins: a command, a few environment variables, text
 in and text out.
 
+A program can also be a node itself, built on the `starmole` crate, serving protocols of its
+own with the same certificates and rules as everything else. See
+[Building on starmole](library.md).
+
 ## The rule
 
 An extension can tell starmole who a peer is, or say no. It can never let a peer do more than

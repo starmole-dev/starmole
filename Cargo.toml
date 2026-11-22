@@ -12,7 +12,7 @@ starmole-core = { path = "crates/core" }
 starmole-proto-shell = { path = "crates/proto-shell" }
 starmole-proto-fwd = { path = "crates/proto-fwd" }
 starmole-proto-tun = { path = "crates/proto-tun" }
-starmole-daemon = { path = "crates/daemon" }
+starmole = { path = "crates/daemon" }
 
 anyhow = "1.0.104"
 blake3 = "1.8.7"

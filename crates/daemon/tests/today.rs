@@ -9,7 +9,7 @@ mod common;
 use std::net::SocketAddr;
 
 use common::{Net, Node, Setup, eventually_exec, exec_on, introduce, spawn, why_refused};
-use starmole_daemon::ipc::{self, Request, Response};
+use starmole::ipc::{self, Request, Response};
 use starmole_proto_fwd::connect_through;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;

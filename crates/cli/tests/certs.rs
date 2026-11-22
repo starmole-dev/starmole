@@ -129,13 +129,13 @@ fn garbage_is_rejected() {
 }
 
 /// A daemon serving `dir` with its identity, on `dir/d.sock`.
-async fn daemon(dir: &Path) -> starmole_daemon::Daemon {
+async fn daemon(dir: &Path) -> starmole::Daemon {
     let dir = starmole_core::config::ConfigDir::new(dir);
     let key = starmole_core::keyfile::read(&dir.identity_key()).unwrap();
-    let listener = starmole_daemon::bind_socket(&dir.path().join("d.sock"))
+    let listener = starmole::bind_socket(&dir.path().join("d.sock"))
         .await
         .unwrap();
-    let daemon = starmole_daemon::Daemon::new(
+    let daemon = starmole::Daemon::new(
         starmole_core::testing::bind_with(key).await,
         dir.clone(),
         dir.load_config().unwrap(),

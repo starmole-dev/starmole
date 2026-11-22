@@ -10,13 +10,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use iroh::protocol::Router;
+use starmole::audit::Entry;
+use starmole::ipc::{self, Request, Response};
 use starmole_core::config::{Config, ConfigDir};
 use starmole_core::echo::{self, Echo};
 use starmole_core::forward::{LocalForward, SocksListen};
 use starmole_core::network::NetworkId;
 use starmole_core::{EndpointId, addr, endpoint, keyfile};
-use starmole_daemon::audit::Entry;
-use starmole_daemon::ipc::{self, Request, Response};
 use starmole_proto_fwd::{forward_connection, socks};
 use starmole_proto_shell::channels::ClientForwards;
 use tokio::net::{TcpListener, TcpStream};
@@ -228,7 +228,7 @@ async fn main() -> Result<()> {
         .with_ansi(std::io::stderr().is_terminal())
         .with_filter(filter);
     let recorder = matches!(cli.command, Command::Daemon)
-        .then(|| starmole_daemon::audit::Recorder::new(dir.path()).layer());
+        .then(|| starmole::audit::Recorder::new(dir.path()).layer());
     tracing_subscriber::registry()
         .with(stderr)
         .with(recorder)
@@ -266,7 +266,7 @@ async fn main() -> Result<()> {
         Command::Peer {
             command: PeerCommand::Add { name, node, caps },
         } => peer_add(&dir, &socket, &name, node, &caps).await,
-        Command::Daemon => starmole_daemon::run(dir, socket).await,
+        Command::Daemon => starmole::run(dir, socket).await,
         Command::Shell {
             forward_agent,
             peer,

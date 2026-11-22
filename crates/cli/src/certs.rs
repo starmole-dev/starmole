@@ -8,6 +8,7 @@ use std::process::Stdio;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use ipnet::IpNet;
+use starmole::ipc::{self, Request, Response};
 use starmole_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member, Revocations};
 use starmole_core::config::ConfigDir;
 use starmole_core::enroll::InviteSpec;
@@ -15,7 +16,6 @@ use starmole_core::install::{self, Installed};
 use starmole_core::network::NetworkId;
 use starmole_core::sshcert::{SshCert, openssh_public_key};
 use starmole_core::{EndpointId, SecretKey, keyfile};
-use starmole_daemon::ipc::{self, Request, Response};
 use tokio::io::AsyncWriteExt;
 
 use crate::ThisNode;

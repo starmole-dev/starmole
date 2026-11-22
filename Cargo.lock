@@ -3622,6 +3622,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "starmole"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ipnet",
+ "iroh",
+ "serde",
+ "serde_json",
+ "starmole-core",
+ "starmole-proto-fwd",
+ "starmole-proto-shell",
+ "starmole-proto-tun",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "starmole-cli"
 version = "0.1.0"
 dependencies = [
@@ -3632,8 +3651,8 @@ dependencies = [
  "iroh",
  "libc",
  "portable-pty",
+ "starmole",
  "starmole-core",
- "starmole-daemon",
  "starmole-proto-fwd",
  "starmole-proto-shell",
  "tempfile",
@@ -3664,25 +3683,6 @@ dependencies = [
  "toml_edit",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "starmole-daemon"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ipnet",
- "iroh",
- "serde",
- "serde_json",
- "starmole-core",
- "starmole-proto-fwd",
- "starmole-proto-shell",
- "starmole-proto-tun",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

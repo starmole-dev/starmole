@@ -114,6 +114,8 @@ full setup, including the tun device, macOS and taking over from `[[peer]]` entr
 - [Nix](docs/nix.md): the flake, static builds, and NixOS, home-manager and nix-darwin modules.
 - [Extending starmole](docs/extending.md): where other programs plug in, like credential helpers for
   `starmole login`.
+- [Building on starmole](docs/library.md): programs that are nodes themselves, with protocols of
+  their own.
 
 ## Status
 

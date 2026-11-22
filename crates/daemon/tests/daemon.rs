@@ -2,11 +2,11 @@ use std::path::{Path, PathBuf};
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
+use starmole::audit::Entry;
+use starmole::ipc::{self, Request, Response};
+use starmole::{Daemon, bind_socket};
 use starmole_core::config::{Config, ConfigDir};
 use starmole_core::testing::{bind_with, loopback_addr};
-use starmole_daemon::audit::Entry;
-use starmole_daemon::ipc::{self, Request, Response};
-use starmole_daemon::{Daemon, bind_socket};
 use starmole_proto_shell::ShellRequest;
 use starmole_proto_shell::channels::ClientForwards;
 use starmole_proto_shell::client::session;
@@ -307,7 +307,7 @@ async fn log_entries(node: &Node) -> Vec<Entry> {
 /// test runtime is single-threaded, so the daemons' tasks see it too.
 fn record_into(node: &Node) -> tracing::subscriber::DefaultGuard {
     use tracing_subscriber::layer::SubscriberExt;
-    let recorder = starmole_daemon::audit::Recorder::new(node.dir.path()).layer();
+    let recorder = starmole::audit::Recorder::new(node.dir.path()).layer();
     tracing::subscriber::set_default(tracing_subscriber::registry().with(recorder))
 }
 

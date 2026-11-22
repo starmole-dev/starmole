@@ -2,10 +2,10 @@
 //! scripts/tun-netns-test.sh, which runs in unprivileged network namespaces.
 
 use iroh::SecretKey;
+use starmole::ipc::{self, Request, Response};
+use starmole::{Daemon, bind_socket};
 use starmole_core::config::{Config, ConfigDir};
 use starmole_core::testing::bind_with;
-use starmole_daemon::ipc::{self, Request, Response};
-use starmole_daemon::{Daemon, bind_socket};
 use tempfile::TempDir;
 
 async fn start(toml: &str) -> (Daemon, TempDir) {

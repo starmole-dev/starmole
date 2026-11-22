@@ -1,5 +1,6 @@
-//! The per-machine daemon: owns the iroh endpoint, serves protocols to peers, and opens
-//! streams for the local CLI over a Unix socket.
+//! A starmole node: the daemon behind `starmole daemon`, which owns the iroh endpoint, serves
+//! protocols to peers and opens streams for the CLI over a Unix socket. Other programs can
+//! be nodes too, with protocols of their own: see [`Builder`].
 
 mod accept;
 pub mod audit;
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+pub use iroh;
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
     ConnectOptions, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream,
@@ -24,16 +26,18 @@ use iroh::protocol::{DynProtocolHandler, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
 use starmole_core::addr::overlay_addr;
 use starmole_core::cert::{self, CertError, Chain, Claims, Member, Revocations};
-use starmole_core::config::{Config, ConfigDir};
+pub use starmole_core::config::{Config, ConfigDir};
 use starmole_core::echo::{self, Echo};
 use starmole_core::enroll;
 use starmole_core::framing::{read_frame, write_frame};
 use starmole_core::guard::{CLOSE_NOT_ALLOWED, Guarded};
 use starmole_core::identity::Credential;
+pub use starmole_core::identity::Identity;
 use starmole_core::install;
 use starmole_core::membership::{self, Membership, SyncHandler, SyncTask};
 use starmole_core::network::NetworkId;
-use starmole_core::policy::{AllowlistPolicy, Capability, CertCache, CertPolicy, Policy};
+pub use starmole_core::policy::Capability;
+use starmole_core::policy::{AllowlistPolicy, CertCache, CertPolicy, Policy};
 use starmole_core::portmap::{self, PortMap};
 use starmole_core::sshcert::SshCert;
 use starmole_core::{endpoint, keyfile};
@@ -206,12 +210,98 @@ struct Inner {
     this: Weak<Inner>,
 }
 
-impl Daemon {
-    /// Starts serving protocols on an already bound endpoint.
-    pub fn new(endpoint: Endpoint, dir: ConfigDir, config: Config) -> Self {
-        let certs = Arc::new(CertCache::default());
-        let policy = Arc::new(SharedPolicy::new(&config, certs.clone()));
+/// Who may connect to a protocol added with [`Builder::serve`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Any machine, member or not. The handler decides everything itself.
+    Open,
+    /// Members only: machines with a certificate this node accepts, or listed as `[[peer]]`.
+    Members,
+}
+
+/// Tells protocol handlers who a peer is and what this node's rules let it do.
+#[derive(Debug, Clone)]
+pub struct Peers(Arc<SharedPolicy>);
+
+impl Peers {
+    /// What `peer`'s certificate says about it, if it holds one this node accepts.
+    pub fn identity(&self, peer: &EndpointId) -> Option<Identity> {
+        self.0
+            .cache
+            .with_identity(peer, cert::now(), Identity::clone)
+    }
+
+    /// Whether this node's rules let `peer` use `cap`.
+    pub fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
+        self.0.authorize(peer, cap)
+    }
+}
+
+/// A protocol added with [`Builder::serve`], made into a handler once the node's membership exists.
+type Protocol =
+    Box<dyn FnOnce(&Arc<dyn Policy>, &Membership) -> Box<dyn DynProtocolHandler> + Send>;
+
+/// Sets up a node: everything `starmole daemon` does, plus protocols of your own.
+pub struct Builder {
+    dir: ConfigDir,
+    config: Config,
+    policy: Arc<SharedPolicy>,
+    protocols: Vec<(&'static [u8], Protocol)>,
+}
+
+impl Builder {
+    /// A node using the key, certificate and other files in `dir`, configured by `config`.
+    pub fn new(dir: ConfigDir, config: Config) -> Self {
+        let policy = Arc::new(SharedPolicy::new(&config, Arc::default()));
+        Self {
+            dir,
+            config,
+            policy,
+            protocols: Vec::new(),
+        }
+    }
+
+    /// For handlers that need to know who they're talking to.
+    pub fn peers(&self) -> Peers {
+        Peers(self.policy.clone())
+    }
+
+    /// Serves `handler` to peers that connect on `alpn` and that `access` lets in.
+    ///
+    /// # Panics
+    ///
+    /// When the node starts, if `alpn` is one starmole already serves or was added twice.
+    pub fn serve<P: ProtocolHandler>(
+        mut self,
+        alpn: &'static [u8],
+        access: Access,
+        handler: P,
+    ) -> Self {
+        let protocol: Protocol = match access {
+            Access::Open => Box::new(|_, _| Box::new(handler)),
+            Access::Members => Box::new(|policy, membership| guarded(handler, policy, membership)),
+        };
+        self.protocols.push((alpn, protocol));
+        self
+    }
+
+    /// Binds the endpoint with the key in the config directory and starts the node.
+    pub async fn start(self) -> Result<Daemon> {
+        let key = keyfile::read(&self.dir.identity_key())?;
+        let endpoint = endpoint::builder(key, &self.config.network)?.bind().await?;
+        Ok(self.spawn(endpoint))
+    }
+
+    /// Starts the node on an endpoint that's already bound.
+    pub fn spawn(self, endpoint: Endpoint) -> Daemon {
+        let Self {
+            dir,
+            config,
+            policy,
+            protocols,
+        } = self;
         let shared: Arc<dyn Policy> = policy.clone();
+        let certs = policy.cache.clone();
         let membership = Membership::new(endpoint.clone(), certs, Some(dir.known_peers()));
         membership.configure(
             config.network.id,
@@ -231,7 +321,7 @@ impl Daemon {
             .inspect_err(|e| tracing::warn!("static peer addresses unavailable: {e:#}"))
             .ok();
         let tun = Tun::default();
-        let handlers: accept::Handlers = vec![
+        let mut handlers: accept::Handlers = vec![
             (echo::ALPN, guarded(Echo, &shared, &membership)),
             (
                 starmole_proto_shell::ALPN,
@@ -258,6 +348,14 @@ impl Daemon {
             // Unguarded: joining nodes aren't members yet.
             (enroll::ALPN, Box::new(issuer.clone())),
         ];
+        for (alpn, protocol) in protocols {
+            assert!(
+                handlers.iter().all(|(served, _)| *served != alpn),
+                "{} is served already",
+                String::from_utf8_lossy(alpn)
+            );
+            handlers.push((alpn, protocol(&shared, &membership)));
+        }
 
         let wanted = Forwards::wanted(&config);
         let tun_enabled = config.tun.enable;
@@ -297,7 +395,7 @@ impl Daemon {
         let _sync = inner.membership.spawn_sync();
         let _cert_watch = watch_certs(inner.this.clone(), inner.policy.cache.changes());
         let _config_watch = watch_config(inner.this.clone());
-        Self {
+        Daemon {
             inner,
             acceptor,
             _portmap,
@@ -306,6 +404,13 @@ impl Daemon {
             _cert_watch,
             _config_watch,
         }
+    }
+}
+
+impl Daemon {
+    /// Starts `starmole daemon` on an endpoint that's already bound, with nothing added.
+    pub fn new(endpoint: Endpoint, dir: ConfigDir, config: Config) -> Self {
+        Builder::new(dir, config).spawn(endpoint)
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -925,13 +1030,11 @@ pub async fn run(dir: ConfigDir, socket: PathBuf) -> Result<()> {
             key_path.display()
         );
     }
-    let key = keyfile::read(&key_path)?;
     let config = dir.load_config()?;
     let listener = bind_socket(&socket).await?;
-    let ep = endpoint::builder(key, &config.network)?.bind().await?;
-    tracing::info!(node = %ep.id(), socket = %socket.display(), "daemon started");
-
-    let daemon = Daemon::new(ep, dir, config);
+    let daemon = Builder::new(dir, config).start().await?;
+    let node = daemon.endpoint().id();
+    tracing::info!(%node, socket = %socket.display(), "daemon started");
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let result = tokio::select! {
         r = daemon.serve(listener) => r,

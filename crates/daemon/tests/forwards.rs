@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
+use starmole::ipc::{self, ForwardStatus, Request, Response};
+use starmole::{Daemon, bind_socket};
 use starmole_core::config::{Config, ConfigDir};
 use starmole_core::testing::{bind_with, loopback_addr};
-use starmole_daemon::ipc::{self, ForwardStatus, Request, Response};
-use starmole_daemon::{Daemon, bind_socket};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

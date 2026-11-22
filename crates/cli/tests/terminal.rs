@@ -7,9 +7,9 @@ use std::time::Duration;
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use starmole::{Daemon, bind_socket};
 use starmole_core::config::{Config, ConfigDir};
 use starmole_core::testing::{bind_with, loopback_addr};
-use starmole_daemon::{Daemon, bind_socket};
 use tempfile::TempDir;
 
 async fn start(key: SecretKey, toml: &str, dir: &TempDir) -> Daemon {

@@ -11,7 +11,7 @@ ipnet.workspace = true
 libc.workspace = true
 iroh = { workspace = true, features = ["unstable-net-report"] }
 starmole-core.workspace = true
-starmole-daemon.workspace = true
+starmole.workspace = true
 starmole-proto-fwd.workspace = true
 starmole-proto-shell.workspace = true
 tokio.workspace = true

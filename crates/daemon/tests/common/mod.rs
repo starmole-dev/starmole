@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
+use starmole::ipc::{self, Request, Response};
+use starmole::{Builder, Daemon, bind_socket};
 use starmole_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member};
 use starmole_core::config::{Config, ConfigDir};
 use starmole_core::keyfile;
 use starmole_core::network::NetworkId;
 use starmole_core::testing::{bind_with, loopback_addr};
-use starmole_daemon::ipc::{self, Request, Response};
-use starmole_daemon::{Daemon, bind_socket};
 use starmole_proto_shell::channels::ClientForwards;
 use starmole_proto_shell::exec::{self, ExecRequest};
 use tempfile::TempDir;
@@ -103,6 +103,8 @@ pub struct Setup<'a> {
     pub network_key: Option<&'a SecretKey>,
     /// Makes the node an issuer by delegation; given the node's key.
     pub issuer_cert: Option<&'a dyn Fn(&SecretKey) -> Cert>,
+    /// Adds protocols of its own before it starts.
+    pub protocols: Option<Box<dyn FnOnce(Builder) -> Builder>>,
 }
 
 /// Stops `node`'s daemon and starts a new one with the same key and directory.
@@ -141,11 +143,15 @@ pub async fn spawn(setup: Setup<'_>) -> Node {
     std::fs::write(dir.path().join("config.toml"), &setup.config).unwrap();
     let socket = dir.path().join("daemon.sock");
     let listener = bind_socket(&socket).await.unwrap();
-    let daemon = Daemon::new(
-        bind_with(key.clone()).await,
+    let builder = Builder::new(
         ConfigDir::new(dir.path()),
         Config::parse(&setup.config).unwrap(),
     );
+    let builder = match setup.protocols {
+        Some(add) => add(builder),
+        None => builder,
+    };
+    let daemon = builder.spawn(bind_with(key.clone()).await);
     tokio::spawn(daemon.serve(listener));
     Node {
         key,

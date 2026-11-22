@@ -127,4 +127,4 @@ socks = "1080"
 |---|---|
 | `STARMOLE_CONFIG_DIR` | Same as `--config-dir`. |
 | `STARMOLE_SOCKET` | Same as `--socket`: where the CLI finds the daemon. |
-| `RUST_LOG` | Log level for `starmole daemon`, e.g. `info` or `starmole_daemon=debug`. |
+| `RUST_LOG` | Log level for `starmole daemon`, e.g. `info` or `starmole=debug`. |

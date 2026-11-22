@@ -7,9 +7,9 @@ use std::process::{Command, Output, Stdio};
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
+use starmole::{Daemon, bind_socket};
 use starmole_core::config::{Config, ConfigDir};
 use starmole_core::testing::{bind_with, loopback_addr};
-use starmole_daemon::{Daemon, bind_socket};
 use starmole_proto_shell::account::Account;
 use tempfile::TempDir;
 
