@@ -202,6 +202,16 @@ enum AuthCommand {
         /// Node name or id
         node: String,
     },
+    /// Require sign-in at an auth service for users, groups and principals to count
+    Require {
+        /// From this date (2026-12-01, local midnight) or time (2026-12-01T09:00:00+01:00);
+        /// right away if left out
+        #[arg(long, conflicts_with = "off")]
+        from: Option<String>,
+        /// Stop requiring sign-in
+        #[arg(long)]
+        off: bool,
+    },
     /// List the network's auth services
     List,
 }
@@ -301,6 +311,14 @@ async fn main() -> Result<()> {
             AuthCommand::Add(args) => certs::auth_add(&socket, args).await,
             AuthCommand::Remove { node } => {
                 certs::show_policy(&socket, Request::AuthRemove { node }).await
+            }
+            AuthCommand::Require { from, off } => {
+                let from = match (off, from) {
+                    (true, _) => None,
+                    (false, Some(when)) => Some(certs::parse_time(&when)?),
+                    (false, None) => Some(starmole_core::cert::now()),
+                };
+                certs::show_policy(&socket, Request::RequireSignIn { from }).await
             }
             AuthCommand::List => certs::show_policy(&socket, Request::Policy).await,
         },
@@ -833,6 +851,15 @@ fn log_fields(fields: &BTreeMap<String, String>) -> String {
         .join(" ")
 }
 
+/// What to tell someone whose machine has to sign in from `from`.
+fn sign_in_notice(from: u64, now: u64) -> String {
+    if from <= now {
+        return "sign-in required: this machine isn't signed in, run `starmole login`".into();
+    }
+    let when = certs::local_time(from);
+    format!("sign-in required from {when}: run `starmole login` before then")
+}
+
 async fn status(socket: &Path) -> Result<()> {
     let Response::Status(status) = ipc::request(socket, &Request::Status).await? else {
         bail!("unexpected response from daemon");
@@ -841,6 +868,9 @@ async fn status(socket: &Path) -> Result<()> {
     match status.network {
         Some(net) => println!("network {net}"),
         None => println!("network (none)"),
+    }
+    if let Some(from) = status.sign_in_due {
+        println!("{}", sign_in_notice(from, starmole_core::cert::now()));
     }
     if status.peers.is_empty() {
         println!("no peers");

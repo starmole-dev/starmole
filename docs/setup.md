@@ -522,6 +522,30 @@ sign-in isn't renewed. When it runs out, `starmole login` again.
 An auth service can check other kinds of proof with other programs. How to write one is in
 [Extending starmole](extending.md#the-exchange).
 
+### Requiring sign-in
+
+Once people can sign in, you can make it the only way their user and groups count. On home:
+
+```bash
+starmole net auth require --from 2026-12-01
+```
+
+Until then nothing changes, except that machines log `policy.would_refuse` whenever
+something allowed now would be refused after the date, so `starmole log` shows who still
+hasn't signed in. `starmole status` on those machines tells their users:
+
+```text
+sign-in required from 2026-12-01 00:00: run `starmole login` before then
+```
+
+From the date, `user:`, `group:` and `principal:` rules only match certificates from an
+auth service. Names, tags, `node:` rules and `[[peer]]` entries keep working as before, so
+servers that rules match by tag don't notice. Leave out `--from` to require it right away,
+and `starmole net auth require --off` stops requiring it.
+
+A machine that should keep to its own rules whatever the network says sets
+`[policy] follow = false`.
+
 ## Using your own relay and lookup servers
 
 By default machines publish their addresses to n0's public DNS service and use n0's

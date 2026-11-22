@@ -153,6 +153,8 @@ pub struct Config {
     /// Signing machines in, when this machine is an auth service.
     #[serde(default)]
     pub exchange: ExchangeConfig,
+    #[serde(default)]
+    pub policy: PolicyConfig,
 }
 
 impl Config {
@@ -508,6 +510,21 @@ pub fn parse_duration(text: &str) -> Result<u64, String> {
     n.checked_mul(scale)
         .filter(|&secs| secs > 0)
         .ok_or_else(|| format!("duration out of range: {text:?}"))
+}
+
+/// How this machine treats the network policy: `[policy]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PolicyConfig {
+    /// Whether to act on it, such as requiring sign-in. `false` leaves only this machine's
+    /// own rules.
+    pub follow: bool,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self { follow: true }
+    }
 }
 
 /// Signing machines in, on an auth service: `[exchange]`.

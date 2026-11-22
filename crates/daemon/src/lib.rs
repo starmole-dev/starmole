@@ -318,6 +318,7 @@ impl Builder {
             config.network.ssh_ca.clone(),
         );
         membership.set_issuer(config.network.issuer);
+        membership.set_follow(config.policy.follow);
 
         let issuer = enroll::Service::new(membership.clone());
         issuer.set(enrollment::load_issuer(
@@ -652,6 +653,9 @@ impl Inner {
                 let policy = self.issuer.remove_auth(self.resolve(&node)?)?;
                 Ok(Response::Policy(Some(policy)))
             }
+            Request::RequireSignIn { from } => {
+                Ok(Response::Policy(Some(self.issuer.require_sign_in(from)?)))
+            }
             Request::Policy => Ok(Response::Policy(self.membership.policy())),
             Request::WhyRefused { peer } => {
                 let node = self.resolve(&peer)?;
@@ -678,6 +682,7 @@ impl Inner {
             config.network.ssh_ca.clone(),
         );
         self.membership.set_issuer(config.network.issuer);
+        self.membership.set_follow(config.policy.follow);
         self.cert_changed.notify_one();
         if self.issuer.get().map(|issuer| issuer.network()) != config.network.id {
             self.issuer.set(enrollment::load_issuer(
@@ -756,7 +761,7 @@ impl Inner {
     }
 
     /// A peer by `[[peer]]` name, node id, or the name in a certificate this node has
-    /// seen or issued.
+    /// seen or issued, its own included.
     fn resolve(&self, peer: &str) -> Result<EndpointId> {
         let resolved = self
             .config
@@ -774,6 +779,10 @@ impl Inner {
                         .into_iter()
                         .find(|p| p.name == peer)
                         .map(|p| p.node)
+                })
+                .or_else(|| {
+                    let own = self.own_member()?;
+                    (own.name == peer).then(|| self.endpoint.id())
                 })
                 .ok_or(err)
         })
@@ -1001,7 +1010,20 @@ impl Inner {
                     .or_else(|| self.cert_name(&node))
                     .unwrap_or_else(|| node.fmt_short().to_string())
             }),
+            sign_in_due: self.sign_in_due(config.policy.follow),
         }
+    }
+
+    /// When the network requires sign-in and this node's certificate isn't from an auth
+    /// service: the unix time it applies from.
+    fn sign_in_due(&self, follow: bool) -> Option<u64> {
+        let policy = self.membership.policy().filter(|_| follow)?;
+        let from = policy.body.require_sign_in?;
+        let signed_in = match self.membership.own()?.1 {
+            Credential::Chain(chain) => policy.signed_in(&chain),
+            Credential::Ssh(_) => false,
+        };
+        (!signed_in).then_some(from)
     }
 }
 
@@ -1068,7 +1090,8 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
         | Request::Install { .. }
         | Request::WhyRefused { .. }
         | Request::AuthAdd { .. }
-        | Request::AuthRemove { .. } => false,
+        | Request::AuthRemove { .. }
+        | Request::RequireSignIn { .. } => false,
     };
     looks_only
         || uid == 0

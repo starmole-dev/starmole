@@ -69,6 +69,11 @@ pub enum Request {
     AuthRemove {
         node: String,
     },
+    /// Require sign-in from this unix time, or stop requiring it, as the node holding the
+    /// network key.
+    RequireSignIn {
+        from: Option<u64>,
+    },
     /// The newest network policy this node has.
     Policy,
 }
@@ -111,6 +116,8 @@ pub struct Status {
     pub peers: Vec<PeerStatus>,
     pub forwards: Vec<ForwardStatus>,
     pub tun: Option<TunStatus>,
+    /// When the network requires sign-in and this node hasn't: the unix time it applies from.
+    pub sign_in_due: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

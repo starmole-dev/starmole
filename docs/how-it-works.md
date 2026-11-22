@@ -150,9 +150,12 @@ certificates, removes their tun routes and closes their connections.
 
 The network policy spreads the same way. It's what the network key says about the network
 as a whole, signed and numbered like the revocation list, so a newer one replaces an older
-one and nobody can forge or roll one back. For now it lists the network's auth services:
-nodes that machines sign in to for a certificate. `starmole net auth add` on the machine
-holding the network key adds one, and `starmole net auth list` anywhere shows them.
+one and nobody can forge or roll one back. It lists the network's auth services:
+nodes that machines sign in to for a certificate, and whether signing in is required. When
+it is, users, groups and principals only count from a certificate an auth service signed.
+`starmole net auth add` on the machine holding the network key adds an auth service,
+`starmole net auth require` requires sign-in, and `starmole net auth list` anywhere shows
+both.
 
 ## The tun device
 

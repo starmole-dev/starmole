@@ -2,9 +2,9 @@
 
 mod common;
 
-use common::{Net, Node, Setup, introduce, spawn};
+use common::{Net, Node, Setup, eventually_exec, exec_on, introduce, reload, spawn};
 use starmole::ipc::{self, Request, Response};
-use starmole_core::cert::{Chain, Claims, IssuerLimits};
+use starmole_core::cert::{Chain, Claims, IssuerLimits, Member};
 use starmole_core::exchange::{self, Hello};
 
 /// Takes proof `letmein`, says hello, asks for a code and wants `42`.
@@ -54,7 +54,11 @@ impl Mesh {
         let (name, tags, config) = member(
             "auth",
             &[],
-            format!("[exchange.verifiers]\ntest = \"sh {}\"\n", script.display()),
+            format!(
+                "[exchange.verifiers]\ntest = \"sh {}\"\n\
+                 [[allow]]\nfrom = [\"group:eng\"]\ncaps = [\"exec\"]\n",
+                script.display()
+            ),
         );
         let auth = spawn(Setup {
             config,
@@ -62,10 +66,16 @@ impl Mesh {
             ..Setup::default()
         })
         .await;
-        let (name, tags, config) = member("laptop", &["laptop"], String::new());
+        let (_, _, config) = member("laptop", &[], String::new());
+        let laptop_claims = || Member {
+            name: "laptop".into(),
+            tags: vec!["laptop".into()],
+            groups: vec!["eng".into()],
+            ..Member::default()
+        };
         let laptop = spawn(Setup {
             config,
-            cert: Some(&|k| net.sign_named(k, name, tags, 3_600)),
+            cert: Some(&|k| net.sign_member(k, laptop_claims(), 3_600)),
             ..Setup::default()
         })
         .await;
@@ -213,4 +223,49 @@ async fn a_removed_auth_service_stops_signing() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("isn't an auth service"), "{err}");
+}
+
+#[tokio::test]
+async fn once_sign_in_is_required_only_a_signed_in_machine_gets_its_groups() {
+    let m = Mesh::start().await;
+    // The laptop's certificate from home says group eng, which the auth node lets exec.
+    eventually_exec(&m.laptop, &m.auth.id()).await;
+
+    let request = Request::RequireSignIn {
+        from: Some(starmole_core::cert::now()),
+    };
+    let Response::Policy(Some(policy)) = m.home.request(&request).await.unwrap() else {
+        panic!("not required");
+    };
+    let mut refused = false;
+    for _ in 0..50 {
+        refused = m.auth.request(&Request::Policy).await.unwrap()
+            == Response::Policy(Some(policy.clone()))
+            && exec_on(&m.laptop, &m.auth.id()).await.is_err();
+        if refused {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        refused,
+        "home's certificate should no longer count for group eng"
+    );
+    let Response::Status(status) = m.laptop.request(&Request::Status).await.unwrap() else {
+        panic!("no status");
+    };
+    assert!(
+        status.sign_in_due.is_some(),
+        "the laptop is told to sign in"
+    );
+
+    let (_, chain) = m.sign_in("test", "letmein", "42").await.unwrap();
+    std::fs::write(m.laptop.path().join("cert"), chain.to_text()).unwrap();
+    let config = std::fs::read_to_string(m.laptop.path().join("config.toml")).unwrap();
+    reload(&m.laptop, &config).await;
+    eventually_exec(&m.laptop, &m.auth.id()).await;
+    let Response::Status(status) = m.laptop.request(&Request::Status).await.unwrap() else {
+        panic!("no status");
+    };
+    assert_eq!(status.sign_in_due, None);
 }

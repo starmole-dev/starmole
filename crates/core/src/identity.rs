@@ -8,7 +8,7 @@ use std::net::Ipv4Addr;
 use serde::{Deserialize, Serialize};
 
 use crate::EndpointId;
-use crate::cert::{CertError, Chain, Member, Revocations};
+use crate::cert::{Cert, CertError, CertId, Chain, Member, Revocations};
 use crate::network::NetworkId;
 use crate::sshcert::{SshCa, SshCert};
 
@@ -65,6 +65,8 @@ pub struct Verified {
     pub identity: Identity,
     /// Unix time it stops being valid.
     pub not_after: u64,
+    /// The issuer certificate it was signed under, for chains an issuer signed.
+    pub issued_under: Option<CertId>,
 }
 
 impl Credential {
@@ -86,6 +88,7 @@ impl Credential {
                 Ok(Verified {
                     identity: Identity::from(member),
                     not_after,
+                    issued_under: chain.issuer.as_ref().map(Cert::id),
                 })
             }
             Self::Ssh(cert) => {
@@ -101,6 +104,7 @@ impl Credential {
                         ipv4: None,
                     },
                     not_after: claims.not_after,
+                    issued_under: None,
                 })
             }
         }

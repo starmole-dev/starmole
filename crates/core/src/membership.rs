@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -147,6 +147,8 @@ struct Inner {
     /// member, so rounds include it until its own certificate is known.
     issuer: Mutex<Option<EndpointId>>,
     sync_now: Arc<Notify>,
+    /// Whether to act on the network policy: `[policy] follow`.
+    follow: AtomicBool,
 }
 
 /// Set while the node is configured for a network.
@@ -202,6 +204,7 @@ impl Membership {
             next: AtomicUsize::new(0),
             issuer: Mutex::default(),
             sync_now: Arc::default(),
+            follow: AtomicBool::new(true),
         }))
     }
 
@@ -220,10 +223,11 @@ impl Membership {
             self.clear_failures();
             return;
         };
-        let fresh = {
+        let (fresh, new_own) = {
             let mut state = self.0.state.write().expect("membership lock poisoned");
             let kept = state.take().filter(|old| old.network == network);
             let fresh = kept.is_none();
+            let new_own = own.is_some() && kept.as_ref().is_none_or(|old| old.own != own);
             let (revocations, policy) = kept.map_or_else(
                 || (Revocations::new(network), None),
                 |old| (old.revocations, old.policy),
@@ -235,7 +239,7 @@ impl Membership {
                 ssh_cas,
                 policy,
             });
-            fresh
+            (fresh, new_own)
         };
         if fresh {
             self.0.certs.clear();
@@ -245,6 +249,28 @@ impl Membership {
         }
         self.revalidate();
         self.clear_failures();
+        self.apply_policy();
+        // A new certificate of its own, as after a sign-in, should reach the others now.
+        if new_own {
+            self.sync_soon();
+        }
+    }
+
+    /// Whether to act on the network policy, as `[policy] follow` says.
+    pub fn set_follow(&self, follow: bool) {
+        self.0.follow.store(follow, Ordering::Relaxed);
+        self.apply_policy();
+    }
+
+    /// Hands what the network policy requires of people to the cert cache, unless this node
+    /// doesn't follow the policy.
+    fn apply_policy(&self) {
+        let state = self.0.state.read().expect("membership lock poisoned");
+        let policy = state.as_ref().and_then(|state| state.policy.as_ref());
+        let follow = self.0.follow.load(Ordering::Relaxed);
+        self.0
+            .certs
+            .set_sign_in(policy.filter(|_| follow).and_then(NetworkPolicy::sign_in));
     }
 
     /// This node's network and credential, if it has both.
@@ -275,6 +301,7 @@ impl Membership {
             state.take_policy(policy)?
         };
         if taken {
+            self.apply_policy();
             self.save();
             self.sync_soon();
         }
@@ -468,6 +495,7 @@ impl Membership {
             self.revalidate();
         }
         if revoked || new_policy {
+            self.apply_policy();
             self.save();
         } else {
             self.save_if_changed();
@@ -765,6 +793,7 @@ mod tests {
                 network: self.id,
                 version,
                 auth: Vec::new(),
+                require_sign_in: None,
             };
             NetworkPolicy::sign(body, &self.key).unwrap()
         }

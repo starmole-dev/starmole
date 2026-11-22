@@ -58,6 +58,11 @@ impl Net {
             tags: tags.iter().map(|t| t.to_string()).collect(),
             ..Member::default()
         };
+        self.sign_member(node, member, ttl)
+    }
+
+    /// A member cert for `node` with `member`'s claims, valid for `ttl` seconds.
+    pub fn sign_member(&self, node: &SecretKey, member: Member, ttl: u64) -> Chain {
         let body = CertBody::new(
             self.id,
             self.key.public(),

@@ -130,6 +130,12 @@ from = ["group:eng"]
 caps = ["service:grafana"]
 ```
 
+## `[policy]`
+
+| Key | Default | What |
+|---|---|---|
+| `follow` | `true` | Whether this machine acts on the network policy, such as a requirement to sign in. `false` keeps only this machine's own rules. |
+
 ## `[exchange]`
 
 On an auth service: how machines sign in. See [Extending starmole](extending.md#the-exchange).

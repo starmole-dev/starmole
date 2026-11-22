@@ -1,12 +1,13 @@
 //! The network policy: what the network key says about the network as a whole, beyond who
 //! is a member. It spreads with the certificates, and a newer version replaces an older
-//! one. For now it names the network's auth services.
+//! one. It names the network's auth services, and whether people have to sign in at one.
 
 use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
-use crate::cert::{Cert, CertError, signed_message};
+use crate::cert::{Cert, CertError, Chain, signed_message};
 use crate::network::NetworkId;
+use crate::policy::SignIn;
 
 const POLICY_DOMAIN: &[u8] = b"starmole/policy/v1";
 
@@ -26,6 +27,9 @@ pub struct PolicyBody {
     /// Higher replaces lower.
     pub version: u64,
     pub auth: Vec<AuthService>,
+    /// Unix time from which people must sign in at an auth service for their user, groups and
+    /// principals to count. `None` when they needn't.
+    pub require_sign_in: Option<u64>,
 }
 
 /// A [`PolicyBody`] signed by the network key.
@@ -36,6 +40,27 @@ pub struct NetworkPolicy {
 }
 
 impl NetworkPolicy {
+    /// Whether `chain` came from a sign-in: signed under one of the auth services' issuer
+    /// certificates.
+    pub fn signed_in(&self, chain: &Chain) -> bool {
+        chain.issuer.as_ref().is_some_and(|issuer| {
+            let id = issuer.id();
+            self.body.auth.iter().any(|service| service.cert.id() == id)
+        })
+    }
+
+    /// What this policy requires of people, if anything.
+    pub fn sign_in(&self) -> Option<SignIn> {
+        let from = self.body.require_sign_in?;
+        let auth = self
+            .body
+            .auth
+            .iter()
+            .map(|service| service.cert.id())
+            .collect();
+        Some(SignIn { from, auth })
+    }
+
     pub fn sign(body: PolicyBody, network_key: &SecretKey) -> Result<Self, CertError> {
         if NetworkId::new(network_key.public()) != body.network {
             return Err(CertError::WrongSigningKey);
@@ -67,6 +92,7 @@ mod tests {
             network: NetworkId::new(key.public()),
             version,
             auth: Vec::new(),
+            require_sign_in: None,
         };
         NetworkPolicy::sign(body, key).unwrap()
     }
@@ -100,6 +126,7 @@ mod tests {
             network: NetworkId::new(key.public()),
             version: 1,
             auth: Vec::new(),
+            require_sign_in: None,
         };
         assert_eq!(
             NetworkPolicy::sign(body, &other).unwrap_err(),

@@ -115,13 +115,10 @@ impl Inner {
             return CHECK;
         };
         // A certificate from a sign-in isn't renewed: when it runs out, the person signs in again.
-        let signed_in = self.membership.policy().is_some_and(|policy| {
-            policy
-                .body
-                .auth
-                .iter()
-                .any(|service| service.node == chain.member.body.issuer)
-        });
+        let signed_in = self
+            .membership
+            .policy()
+            .is_some_and(|policy| policy.signed_in(&chain));
         if signed_in {
             return CHECK;
         }

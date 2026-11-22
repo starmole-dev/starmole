@@ -21,6 +21,7 @@
 //! | `enroll.refused` | `reason` |
 //! | `exchange.issued` | `kind`, `name` |
 //! | `exchange.refused` | `kind`, `reason` |
+//! | `policy.would_refuse` | `cap`, `from` |
 
 /// The tracing target of connection log events.
 pub const TARGET: &str = "starmole::audit";

@@ -28,7 +28,7 @@ use starmole_core::cert::{self, Cert, CertBody, Chain, Claims as CertClaims, Mem
 use starmole_core::config::ExchangeConfig;
 use starmole_core::exchange::{Answer, Hello, Step};
 use starmole_core::framing::{read_frame, write_frame};
-use starmole_core::identity::Credential;
+use starmole_core::identity::{Credential, Trust};
 use starmole_core::membership::Membership;
 use starmole_core::policy::CertCache;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -276,7 +276,14 @@ impl ExchangeServer {
         if let Some(list) = self.membership.revocations() {
             revocations.update(list)?;
         }
-        chain.verify(&network, &peer, now, &revocations)?;
+        // Taking it now lets the machine use it here right away, before any sync.
+        let trust = Trust {
+            network: &network,
+            revocations: &revocations,
+            ssh_cas: &[],
+        };
+        self.certs
+            .insert(Credential::Chain(chain.clone()), &trust, &peer, now)?;
         Ok(chain)
     }
 }

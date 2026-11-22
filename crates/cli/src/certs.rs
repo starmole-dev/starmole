@@ -258,19 +258,56 @@ pub async fn auth_add(socket: &Path, args: AuthAddArgs) -> Result<()> {
 
 /// Sends `request` and prints the network policy that comes back.
 pub async fn show_policy(socket: &Path, request: Request) -> Result<()> {
-    let auth = match ipc::request(socket, &request).await? {
-        Response::Policy(policy) => policy.map(|policy| policy.body.auth).unwrap_or_default(),
+    let (auth, require) = match ipc::request(socket, &request).await? {
+        Response::Policy(policy) => policy.map_or_else(Default::default, |policy| {
+            (policy.body.auth, policy.body.require_sign_in)
+        }),
         other => bail!("unexpected response: {other:?}"),
     };
+    match require {
+        Some(from) if from > cert::now() => println!("sign-in required from {}", local_time(from)),
+        Some(_) => println!("sign-in required"),
+        None => println!("sign-in not required"),
+    }
     if auth.is_empty() {
         println!("no auth services");
     }
-    for (i, service) in auth.iter().enumerate() {
-        let gap = if i == 0 { "" } else { "\n" };
-        println!("{gap}auth service, takes {}", service.kinds.join(", "));
+    for service in &auth {
+        println!("\nauth service, takes {}", service.kinds.join(", "));
         print!("{}", describe_issuer(&service.cert));
     }
     Ok(())
+}
+
+/// Unix time as local date and time, to the minute.
+pub(crate) fn local_time(unix: u64) -> String {
+    chrono::DateTime::from_timestamp(unix as i64, 0)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| unix.to_string())
+}
+
+/// `2026-12-01` (local midnight) or an RFC 3339 time, as unix time.
+pub(crate) fn parse_time(text: &str) -> Result<u64> {
+    use chrono::TimeZone;
+    let time = match chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+        Ok(date) => chrono::Local
+            .from_local_datetime(&date.and_time(chrono::NaiveTime::MIN))
+            .earliest()
+            .context("that date has no midnight here")?
+            .timestamp(),
+        Err(_) => chrono::DateTime::parse_from_rfc3339(text)
+            .with_context(|| {
+                format!(
+                    "{text:?} isn't a date like 2026-12-01 or a time like 2026-12-01T09:00:00+01:00"
+                )
+            })?
+            .timestamp(),
+    };
+    u64::try_from(time).context("that's before 1970")
 }
 
 /// Signs an issuer cert: `node` may then invite and renew members within the limits.
@@ -669,6 +706,23 @@ mod tests {
         assert!(failed.unwrap_err().to_string().contains("failed"));
         let silent = run_helper("true", &node, None).await;
         assert!(silent.unwrap_err().to_string().contains("nothing"));
+    }
+
+    #[test]
+    fn times_are_dates_or_rfc_3339() {
+        assert_eq!(parse_time("2026-12-01T09:00:00Z").unwrap(), 1_796_115_600);
+        assert_eq!(
+            parse_time("2026-12-01T10:00:00+01:00").unwrap(),
+            1_796_115_600
+        );
+        let midnight = parse_time("2026-12-01").unwrap();
+        assert!(
+            midnight.abs_diff(1_796_083_200) <= 14 * 3_600,
+            "local midnight: {midnight}"
+        );
+        for bad in ["", "tomorrow", "2026-13-01", "1969-01-01T00:00:00Z"] {
+            assert!(parse_time(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -466,9 +466,9 @@ impl Issuer {
         );
         let cert = Cert::sign(body, &self.key)?;
         let mut state = self.lock();
-        let policy = self.revise_policy(&mut state, now, |auth| {
-            auth.retain(|service| service.node != node);
-            auth.push(AuthService { node, kinds, cert });
+        let policy = self.revise_policy(&mut state, now, |body| {
+            body.auth.retain(|service| service.node != node);
+            body.auth.push(AuthService { node, kinds, cert });
         })?;
         self.save(&state)?;
         Ok(policy)
@@ -479,6 +479,15 @@ impl Issuer {
     pub fn remove_auth(&self, node: EndpointId, now: u64) -> Result<NetworkPolicy> {
         self.need_network_key("removing an auth service")?;
         let mut state = self.lock();
+        let last_needed = state.policy.as_ref().is_some_and(|p| {
+            p.body.require_sign_in.is_some() && p.body.auth.iter().all(|s| s.node == node)
+        });
+        if last_needed {
+            bail!(
+                "sign-in is required and this is the last auth service: add another, or stop \
+                 requiring sign-in with `starmole net auth require --off`"
+            );
+        }
         let revoked = state
             .policy
             .iter()
@@ -487,9 +496,26 @@ impl Issuer {
             .map(|s| (Revoked::Cert(s.cert.id()), s.cert.body.not_after))
             .with_context(|| format!("{} isn't an auth service", node.fmt_short()))?;
         self.revise(&mut state, now, |entries| entries.push(revoked))?;
-        let policy = self.revise_policy(&mut state, now, |auth| {
-            auth.retain(|service| service.node != node)
+        let policy = self.revise_policy(&mut state, now, |body| {
+            body.auth.retain(|service| service.node != node)
         })?;
+        self.save(&state)?;
+        Ok(policy)
+    }
+
+    /// Requires people to sign in at an auth service from `from` (unix time), or stops
+    /// requiring it with `None`. Needs the network key.
+    pub fn require_sign_in(&self, from: Option<u64>, now: u64) -> Result<NetworkPolicy> {
+        self.need_network_key("requiring sign-in")?;
+        let mut state = self.lock();
+        let has_auth = state
+            .policy
+            .as_ref()
+            .is_some_and(|p| !p.body.auth.is_empty());
+        if from.is_some() && !has_auth {
+            bail!("add an auth service first: `starmole net auth add`");
+        }
+        let policy = self.revise_policy(&mut state, now, |body| body.require_sign_in = from)?;
         self.save(&state)?;
         Ok(policy)
     }
@@ -506,25 +532,26 @@ impl Issuer {
         Ok(())
     }
 
-    /// Signs the next version of the network policy with the auth services `edit` leaves.
+    /// Signs the next version of the network policy, as `edit` leaves it.
     fn revise_policy(
         &self,
         state: &mut State,
         now: u64,
-        edit: impl FnOnce(&mut Vec<AuthService>),
+        edit: impl FnOnce(&mut PolicyBody),
     ) -> Result<NetworkPolicy> {
-        let (version, mut auth) = state
-            .policy
-            .as_ref()
-            .map_or((0, Vec::new()), |p| (p.body.version, p.body.auth.clone()));
-        edit(&mut auth);
-        let body = PolicyBody {
-            network: self.network,
-            // The clock as a floor, so a policy signed after losing the issuer state still
-            // replaces the last one members saw.
-            version: (version + 1).max(now),
-            auth,
-        };
+        let mut body = state.policy.as_ref().map_or_else(
+            || PolicyBody {
+                network: self.network,
+                version: 0,
+                auth: Vec::new(),
+                require_sign_in: None,
+            },
+            |policy| policy.body.clone(),
+        );
+        edit(&mut body);
+        // The clock as a floor, so a policy signed after losing the issuer state still
+        // replaces the last one members saw.
+        body.version = (body.version + 1).max(now);
         let policy = NetworkPolicy::sign(body, &self.key)?;
         state.policy = Some(policy.clone());
         Ok(policy)
@@ -657,6 +684,14 @@ impl Service {
     ) -> Result<NetworkPolicy> {
         let issuer = self.get().context("this node isn't an issuer")?;
         let policy = issuer.add_auth(node, kinds, limits, ttl, cert::now())?;
+        self.publish(&issuer);
+        Ok(policy)
+    }
+
+    /// Requires sign-in, or stops, through the issuer. See [`Issuer::require_sign_in`].
+    pub fn require_sign_in(&self, from: Option<u64>) -> Result<NetworkPolicy> {
+        let issuer = self.get().context("this node isn't an issuer")?;
+        let policy = issuer.require_sign_in(from, cert::now())?;
         self.publish(&issuer);
         Ok(policy)
     }
@@ -1100,6 +1135,36 @@ mod tests {
         // It all survives a restart.
         let again = Issuer::open(issuer.key.clone(), dir.path().join("issuer")).unwrap();
         assert_eq!(again.policy(), issuer.policy());
+    }
+
+    #[test]
+    fn sign_in_needs_an_auth_service_and_keeps_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let err = issuer.require_sign_in(Some(0), 0).unwrap_err();
+        assert!(
+            err.to_string().contains("add an auth service first"),
+            "{err}"
+        );
+
+        let auth = node();
+        issuer
+            .add_auth(auth, vec!["ssh".into()], IssuerLimits::default(), DAY, 0)
+            .unwrap();
+        let policy = issuer.require_sign_in(Some(DAY), 0).unwrap();
+        assert_eq!(policy.body.require_sign_in, Some(DAY));
+        let err = issuer.remove_auth(auth, 0).unwrap_err();
+        assert!(err.to_string().contains("last auth service"), "{err}");
+
+        assert_eq!(
+            issuer
+                .require_sign_in(None, 0)
+                .unwrap()
+                .body
+                .require_sign_in,
+            None
+        );
+        assert!(issuer.remove_auth(auth, 0).is_ok());
     }
 
     #[test]

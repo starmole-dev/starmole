@@ -9,7 +9,8 @@ use ipnet::IpNet;
 use tokio::sync::watch;
 
 use crate::EndpointId;
-use crate::cert::{self, CertError, MAX_SKEW};
+use crate::audit;
+use crate::cert::{self, CertError, CertId, MAX_SKEW};
 use crate::config::{AllowRule, CapName, Config, Selector};
 use crate::forward::ExposeRule;
 use crate::identity::{Credential, Identity, Trust, Verified};
@@ -143,6 +144,28 @@ pub struct CertCache {
     held: RwLock<HashMap<EndpointId, Held>>,
     /// Bumped whenever the set of credentials changes.
     changed: watch::Sender<u64>,
+    /// Set when the network requires sign-in.
+    sign_in: RwLock<Option<SignIn>>,
+}
+
+/// A network's requirement that people sign in: from when, and at which auth services.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignIn {
+    /// Unix time it applies from.
+    pub from: u64,
+    /// The auth services' issuer certificates: only certificates signed under one of these
+    /// count as signed in.
+    pub auth: Vec<CertId>,
+}
+
+/// Whether a peer's user, groups and principals count, which they don't when the network
+/// requires sign-in and its credential isn't from an auth service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum People {
+    Count,
+    /// They count until this unix time, then not.
+    CountUntil(u64),
+    Ignored,
 }
 
 impl Default for CertCache {
@@ -150,6 +173,7 @@ impl Default for CertCache {
         Self {
             held: RwLock::default(),
             changed: watch::Sender::new(0),
+            sign_in: RwLock::default(),
         }
     }
 }
@@ -201,6 +225,37 @@ impl CertCache {
         let held = self.read();
         let entry = held.get(peer).filter(|h| h.valid_at(now))?;
         Some(f(&entry.verified.identity))
+    }
+
+    /// Sets what the network requires of people, from its policy.
+    pub fn set_sign_in(&self, sign_in: Option<SignIn>) {
+        *self.sign_in.write().expect("cert cache lock poisoned") = sign_in;
+    }
+
+    /// Runs `f` on `peer`'s identity and whether its user, groups and principals count, if it
+    /// has a credential that hasn't expired at `now`.
+    pub fn with_people<T>(
+        &self,
+        peer: &EndpointId,
+        now: u64,
+        f: impl FnOnce(&Identity, People) -> T,
+    ) -> Option<T> {
+        let held = self.read();
+        let entry = held.get(peer).filter(|h| h.valid_at(now))?;
+        let sign_in = self.sign_in.read().expect("cert cache lock poisoned");
+        let signed_in = |sign_in: &SignIn| {
+            entry
+                .verified
+                .issued_under
+                .is_some_and(|id| sign_in.auth.contains(&id))
+        };
+        let people = match sign_in.as_ref() {
+            None => People::Count,
+            Some(sign_in) if signed_in(sign_in) => People::Count,
+            Some(sign_in) if now < sign_in.from => People::CountUntil(sign_in.from),
+            Some(_) => People::Ignored,
+        };
+        Some(f(&entry.verified.identity, people))
     }
 
     /// The node holding a valid credential with name `name`, if any.
@@ -269,12 +324,14 @@ impl CertCache {
 }
 
 impl Selector {
-    fn matches(&self, peer: &EndpointId, identity: &Identity) -> bool {
+    /// Whether this matches `peer`, with `identity` from its credential. Users, groups and
+    /// principals only match when `people` count.
+    fn matches(&self, peer: &EndpointId, identity: &Identity, people: bool) -> bool {
         match self {
             Selector::Tag(tag) => identity.tags.contains(tag),
-            Selector::Group(group) => identity.groups.contains(group),
-            Selector::User(user) => identity.user.as_ref() == Some(user),
-            Selector::Principal(principal) => identity.principals.contains(principal),
+            Selector::Group(group) => people && identity.groups.contains(group),
+            Selector::User(user) => people && identity.user.as_ref() == Some(user),
+            Selector::Principal(principal) => people && identity.principals.contains(principal),
             Selector::Name(name) => identity.name == *name,
             Selector::Node(node) => node == peer,
             Selector::Member => true,
@@ -312,25 +369,46 @@ impl Policy for CertPolicy {
 
     fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
         self.certs
-            .with_identity(peer, cert::now(), |identity| {
-                let has = |test: &dyn Fn(&CapName) -> bool| {
-                    self.rules.iter().any(|rule| {
-                        rule.caps.iter().any(test)
-                            && rule.from.iter().any(|s| s.matches(peer, identity))
-                    })
+            .with_people(peer, cert::now(), |identity, people| {
+                let allowed = |count: bool| {
+                    let has = |test: &dyn Fn(&CapName) -> bool| {
+                        self.rules.iter().any(|rule| {
+                            rule.caps.iter().any(test)
+                                && rule.from.iter().any(|s| s.matches(peer, identity, count))
+                        })
+                    };
+                    grants(has, cap, &self.expose, &self.routes)
                 };
-                grants(has, cap, &self.expose, &self.routes)
+                match people {
+                    People::Count => allowed(true),
+                    People::Ignored => allowed(false),
+                    People::CountUntil(from) => {
+                        let allowed_now = allowed(true);
+                        if allowed_now && !allowed(false) {
+                            tracing::warn!(
+                                target: audit::TARGET,
+                                event = "policy.would_refuse",
+                                %peer,
+                                ?cap,
+                                from,
+                                "allowed, but won't be once sign-in is required"
+                            );
+                        }
+                        allowed_now
+                    }
+                }
             })
             .unwrap_or(false)
     }
 
     fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String> {
         self.certs
-            .with_identity(peer, cert::now(), |identity| {
+            .with_people(peer, cert::now(), |identity, people| {
+                let count = people != People::Ignored;
                 let matching = self
                     .rules
                     .iter()
-                    .filter(|rule| rule.from.iter().any(|s| s.matches(peer, identity)))
+                    .filter(|rule| rule.from.iter().any(|s| s.matches(peer, identity, count)))
                     .map(|rule| (&rule.caps[..], &rule.users[..]));
                 users_granted(matching, cap)
             })
@@ -502,8 +580,8 @@ mod tests {
     mod certs {
         use super::*;
         use crate::cert::{
-            Cert, CertBody, Chain, Claims, Member, RevocationBody, RevocationList, Revocations,
-            Revoked,
+            Cert, CertBody, Chain, Claims, IssuerLimits, Member, RevocationBody, RevocationList,
+            Revocations, Revoked,
         };
         use crate::network::NetworkId;
 
@@ -653,6 +731,80 @@ mod tests {
                 net.certs.credential(&node).unwrap()
             };
             assert_eq!(kept(&a, &b), kept(&b, &a));
+        }
+
+        #[test]
+        fn once_sign_in_is_required_only_signed_in_people_count() {
+            let net = net();
+            let p = policy(
+                &net,
+                "[[allow]]\nfrom = [\"group:eng\"]\ncaps = [\"exec\"]\n\
+                 [[allow]]\nfrom = [\"tag:server\"]\ncaps = [\"tun\"]",
+            );
+            let member = Member {
+                groups: vec!["eng".into()],
+                ..tagged(&["server"])
+            };
+            let now = cert::now();
+            // Signed under an issuer certificate, as a sign-in at an auth service is.
+            let (auth_key, peer) = (SecretKey::generate(), node());
+            let limits = IssuerLimits {
+                max_ttl: 86_400,
+                tags: vec!["server".into()],
+                groups: vec!["eng".into()],
+                ..IssuerLimits::default()
+            };
+            let issuer_cert = |key: &SecretKey| {
+                let body = CertBody::new(
+                    net.id,
+                    net.key.public(),
+                    key.public(),
+                    now - 60,
+                    86_400,
+                    Claims::Issuer(limits.clone()),
+                );
+                Cert::sign(body, &net.key).unwrap()
+            };
+            let issuer = issuer_cert(&auth_key);
+            let body = CertBody::new(
+                net.id,
+                auth_key.public(),
+                peer,
+                now - 60,
+                3_600,
+                Claims::Member(member),
+            );
+            let chain = Chain {
+                member: Cert::sign(body, &auth_key).unwrap(),
+                issuer: Some(issuer.clone()),
+            };
+            let revocations = Revocations::new(net.id);
+            net.certs
+                .insert(
+                    Credential::Chain(chain),
+                    &net.trust(&revocations),
+                    &peer,
+                    now,
+                )
+                .unwrap();
+            let require = |from, auth| net.certs.set_sign_in(Some(SignIn { from, auth }));
+
+            // Not under an auth service's certificate: groups stop counting, tags don't.
+            let unrelated = issuer_cert(&SecretKey::generate()).id();
+            require(now - 1, vec![unrelated]);
+            assert!(!p.authorize(&peer, &Capability::Exec));
+            assert!(p.authorize(&peer, &Capability::Tun));
+
+            // Before the date they still count.
+            require(now + 3_600, vec![unrelated]);
+            assert!(p.authorize(&peer, &Capability::Exec));
+
+            // A credential from an auth service counts.
+            require(now - 1, vec![issuer.id()]);
+            assert!(p.authorize(&peer, &Capability::Exec));
+
+            net.certs.set_sign_in(None);
+            assert!(p.authorize(&peer, &Capability::Exec));
         }
 
         #[test]
