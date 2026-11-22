@@ -20,6 +20,12 @@ extensions: a peer whose identity checks out against something this machine trus
 what this machine's rules allow. An identity provider, a policy engine or a hosted service
 can only narrow that.
 
+There's one place where something other than the machine has a say, and it's the one
+knit already has: whoever signs certificates decides who is in which group. Machines decide
+what a group may do. The network key bounds the signer, since an issuer certificate lists
+the tags and groups it may hand out and for how long, and machines refuse anything outside
+that.
+
 ## The seams
 
 Five places where something can plug in. Only the first exists today.
@@ -45,14 +51,21 @@ exit means it didn't work.
 The helper runs as you, with your browser and your tokens. The daemon never runs it and
 never holds what it signs in with.
 
-### 2. Checking a peer's credential (planned)
+### 2. Trading proof for a certificate (planned)
 
-Today a node accepts certificates from its network key and SSH certificates from CAs in
-`[network] ssh_ca`. A verifier would add other kinds, such as OIDC tokens, X.509 or SPIFFE,
-by turning a credential the daemon doesn't know into an identity: a name, groups and
-principals that `[[allow]]` rules match like any other. It would be a command or a
-long-running program on the socket, configured per machine, so the machine decides which
-verifiers it trusts.
+A machine joins with a bare certificate, or none, and can't do anything: no rule matches it.
+To get access it goes to an issuer on the network, shows it something (a sign-in at your
+identity provider, an SSH certificate, a passkey, someone's approval) and gets a short-lived
+certificate back with the groups that proof is worth. From then on every machine checks
+that certificate like any other, offline.
+
+The issuer runs a verifier for each kind of proof. That keeps OIDC, passkeys and whatever
+else comes along on the issuers, which are few, while the other machines keep checking one
+kind of certificate. The issuer only has to be up when someone signs in. See
+[the exchange](#the-exchange) below.
+
+Machines that should work without an issuer can still trust an SSH CA directly with
+`[network] ssh_ca`.
 
 ### 3. Saying no (planned)
 
@@ -74,3 +87,79 @@ server. Rules and time-limited grants could spread the same way. You keep policy
 repository, sign it with the network key, and every machine picks it up within seconds and
 checks the signature before using it. A machine's own `config.toml` still decides whether it
 takes signed policy at all.
+
+## The exchange
+
+How seam 2 would work. Nothing here is built yet.
+
+### On the issuer
+
+A machine holding the network key or an issuer certificate serves `meshknit/exchange/1` when
+it has verifiers configured:
+
+```toml
+[exchange]
+ttl = "10h"
+
+[exchange.verifiers]
+oidc = "knit-verify-oidc --issuer https://sso.example.com/realms/eng --audience knit"
+ssh = "builtin"
+```
+
+`knit-verify-oidc` and `oidc-device-login` below are made-up names for programs that would
+sit next to knit.
+
+Anyone may connect, the way anyone may redeem an invite; the proof is what counts. A
+request carries the network id, the kind of proof and the proof itself. The asker's node id
+comes from the connection, so the certificate can only ever be for the key that asked.
+
+The issuer runs the verifier for that kind with the proof on stdin and `KNIT_PEER` (the
+asker's node id) in its environment. The verifier prints what the proof is worth, as JSON:
+
+```json
+{ "name": "alice-laptop", "user": "alice", "groups": ["eng", "oncall"], "ttl": 36000 }
+```
+
+or exits non-zero to refuse. The issuer then signs a member certificate for the asker with
+those claims, cut down to what its own issuer certificate allows and to `[exchange] ttl`.
+Every exchange shows up in `knit log` as `exchange.issued` or `exchange.refused`, with the
+kind and who it was for.
+
+A verifier is a program like the credential helper, so checking Keycloak tokens, GitHub
+sign-ins or approvals in a chat channel are separate programs, not part of knit.
+
+### On the machine signing in
+
+`knit login` gets the proof from a command and sends it to `[network] issuer`:
+
+```toml
+[credential]
+exchange = { kind = "oidc", proof = "oidc-device-login --client knit" }
+```
+
+It installs the certificate it gets back, the same as one from `knit cert install`.
+
+### What I still need to decide
+
+- Proof that isn't bound to the key. An SSH certificate names the key it's for. An OIDC
+  token usually doesn't, so a stolen token would get the thief a certificate for their own
+  key until it expires. Short token lifetimes and a knit-only audience help; putting the node
+  id in the token's `nonce`, where the identity provider allows it, fixes it.
+- Renewal. Certificates from an exchange shouldn't renew themselves the way invited ones do,
+  or ten hours of access would never end. They'd be marked as exchanged, and running out
+  means signing in again.
+- Tighter limits. An issuer certificate says whether its holder may name users at all, not
+  which ones. For an exchange that a third party runs, it should be able to say "users ending
+  in @example.com" or "only group contractors".
+- One-time access. A certificate that lasts fifteen minutes gets close. Real one-time access
+  would need the machine being reached to remember what it has already let in, and that's
+  for later.
+
+### A hosted exchange
+
+This is also how a hosted service could hand out access without being able to get in on its
+own. You sign it an issuer certificate with your network key that only allows, say,
+`group:contractors` for at most an hour, and your machines' rules give that group very
+little. The service can't hand out anything beyond that, because every machine checks the
+issuer certificate. Within those limits it could sign in as anyone it likes, and that's the
+part you'd have to trust it with.
