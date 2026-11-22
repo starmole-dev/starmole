@@ -540,7 +540,8 @@ pub struct AllowRule {
 }
 
 /// Matches certificate claims: `tag:server`, `group:ops`, `user:alice@corp`,
-/// `name:laptop`, `principal:deploy` (from an SSH certificate) or `node:<id>`.
+/// `name:laptop`, `principal:deploy` (from an SSH certificate), `node:<id>`, or `member` for
+/// anyone with a certificate this node accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selector {
     Tag(String),
@@ -550,12 +551,17 @@ pub enum Selector {
     Principal(String),
     Name(String),
     Node(EndpointId),
+    /// Any member: a peer with a certificate this node accepts.
+    Member,
 }
 
 impl FromStr for Selector {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "member" {
+            return Ok(Self::Member);
+        }
         let (kind, value) = s
             .split_once(':')
             .filter(|(_, value)| !value.is_empty())
@@ -574,7 +580,7 @@ impl FromStr for Selector {
             ),
             other => {
                 return Err(format!(
-                    "selector {s:?}: unknown kind {other:?} (use tag, group, user, name, principal or node)"
+                    "selector {s:?}: unknown kind {other:?} (use tag, group, user, name, principal, node, or member alone)"
                 ));
             }
         })

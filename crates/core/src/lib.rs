@@ -17,6 +17,7 @@ pub mod install;
 pub mod keyfile;
 pub mod membership;
 pub mod network;
+pub mod network_policy;
 pub mod policy;
 pub mod portmap;
 pub mod sshcert;

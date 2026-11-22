@@ -97,7 +97,7 @@ presented; both end up as the same set of claims.
 When two machines meet, they swap certificates over `starmole/cert/2`. The side that's asked only
 answers after the asker's certificate checks out, so a stranger learns nothing.
 
-Members also keep each other up to date over `starmole/certsync/3`: every few minutes each
+Members also keep each other up to date over `starmole/certsync/4`: every few minutes each
 daemon syncs with a few other members. It first sends a hash of everything it knows (all
 certificates and the revocation list). If the other side has the same hash, that's it,
 which is what happens most rounds. Otherwise they swap everything. So a machine knows the
@@ -145,6 +145,12 @@ longer members, each until its last certificate would have expired anyway. A new
 a higher serial number and replaces older ones. It spreads through the same sync as the
 certificates, and is pushed as soon as it changes. A machine that gets it drops the revoked
 certificates, removes their tun routes and closes their connections.
+
+The network policy spreads the same way. It's what the network key says about the network
+as a whole, signed and numbered like the revocation list, so a newer one replaces an older
+one and nobody can forge or roll one back. For now it lists the network's auth services:
+nodes that machines sign in to for a certificate. `starmole net auth add` on the machine
+holding the network key adds one, and `starmole net auth list` anywhere shows them.
 
 ## The tun device
 

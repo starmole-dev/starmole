@@ -277,6 +277,7 @@ impl Selector {
             Selector::Principal(principal) => identity.principals.contains(principal),
             Selector::Name(name) => identity.name == *name,
             Selector::Node(node) => node == peer,
+            Selector::Member => true,
         }
     }
 }
@@ -652,6 +653,19 @@ mod tests {
                 net.certs.credential(&node).unwrap()
             };
             assert_eq!(kept(&a, &b), kept(&b, &a));
+        }
+
+        #[test]
+        fn member_matches_anyone_with_a_certificate() {
+            let net = net();
+            let p = policy(
+                &net,
+                "[[allow]]\nfrom = [\"member\"]\ncaps = [\"service:status\"]",
+            );
+            let status = Capability::Service("status".into());
+            assert!(p.authorize(&admit(&net, tagged(&[])), &status));
+            assert!(!p.authorize(&admit(&net, tagged(&[])), &Capability::Shell));
+            assert!(!p.authorize(&node(), &status), "no certificate");
         }
 
         #[test]

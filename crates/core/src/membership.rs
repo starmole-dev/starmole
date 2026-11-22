@@ -34,12 +34,13 @@ use crate::guard::Admission;
 use crate::identity::{Credential, Trust};
 use crate::keyfile;
 use crate::network::NetworkId;
+use crate::network_policy::NetworkPolicy;
 use crate::policy::CertCache;
 use crate::sshcert::SshCa;
 
 pub const ALPN: &[u8] = b"starmole/cert/2";
 /// Members swapping every credential they hold and their revocation list.
-pub const SYNC_ALPN: &[u8] = b"starmole/certsync/3";
+pub const SYNC_ALPN: &[u8] = b"starmole/certsync/4";
 
 /// A peer's reason for not taking this node's credential.
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +79,7 @@ struct Known {
     network: NetworkId,
     credentials: Vec<Credential>,
     revocations: Option<RevocationList>,
+    policy: Option<NetworkPolicy>,
 }
 
 impl Known {
@@ -91,6 +93,7 @@ impl Known {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&encode(&self.network));
         hasher.update(&encode(&self.revocations));
+        hasher.update(&encode(&self.policy));
         for credential in &credentials {
             hasher.update(&(credential.len() as u64).to_be_bytes());
             hasher.update(credential);
@@ -154,6 +157,8 @@ struct State {
     own: Option<Credential>,
     revocations: Revocations,
     ssh_cas: Vec<SshCa>,
+    /// The newest network policy seen.
+    policy: Option<NetworkPolicy>,
 }
 
 impl State {
@@ -162,7 +167,17 @@ impl State {
             network: self.network,
             credentials,
             revocations: self.revocations.list().cloned(),
+            policy: self.policy.clone(),
         }
+    }
+
+    /// Takes `policy` if it's newer than the one held. Returns whether it was taken.
+    fn take_policy(&mut self, policy: NetworkPolicy) -> Result<bool, CertError> {
+        let newer = policy.replaces(&self.network, self.policy.as_ref())?;
+        if newer {
+            self.policy = Some(policy);
+        }
+        Ok(newer)
     }
 
     fn trust(&self) -> Trust<'_> {
@@ -209,12 +224,16 @@ impl Membership {
             let mut state = self.0.state.write().expect("membership lock poisoned");
             let kept = state.take().filter(|old| old.network == network);
             let fresh = kept.is_none();
-            let revocations = kept.map_or_else(|| Revocations::new(network), |old| old.revocations);
+            let (revocations, policy) = kept.map_or_else(
+                || (Revocations::new(network), None),
+                |old| (old.revocations, old.policy),
+            );
             *state = Some(State {
                 network,
                 own,
                 revocations,
                 ssh_cas,
+                policy,
             });
             fresh
         };
@@ -239,6 +258,27 @@ impl Membership {
     pub fn revocations(&self) -> Option<RevocationList> {
         let state = self.0.state.read().expect("membership lock poisoned");
         state.as_ref()?.revocations.list().cloned()
+    }
+
+    /// The newest network policy this node has.
+    pub fn policy(&self) -> Option<NetworkPolicy> {
+        let state = self.0.state.read().expect("membership lock poisoned");
+        state.as_ref()?.policy.clone()
+    }
+
+    /// Takes `policy` if it's newer than the one held and tells other members soon. Returns
+    /// whether it was taken.
+    pub fn update_policy(&self, policy: NetworkPolicy) -> Result<bool> {
+        let taken = {
+            let mut state = self.0.state.write().expect("membership lock poisoned");
+            let state = state.as_mut().context("no network configured")?;
+            state.take_policy(policy)?
+        };
+        if taken {
+            self.save();
+            self.sync_soon();
+        }
+        Ok(taken)
     }
 
     /// Takes `list` if it is newer than the one held, drops what it revokes and tells
@@ -397,11 +437,17 @@ impl Membership {
     fn merge(&self, known: Known) {
         let me = self.0.endpoint.id();
         let before = self.certs_version();
-        let revoked = {
+        let (revoked, new_policy) = {
             let mut state = self.0.state.write().expect("membership lock poisoned");
             let Some(state) = state.as_mut().filter(|s| s.network == known.network) else {
                 return;
             };
+            let new_policy = known.policy.is_some_and(|policy| {
+                state.take_policy(policy).unwrap_or_else(|e| {
+                    tracing::warn!("ignoring a network policy from a peer: {e}");
+                    false
+                })
+            });
             let revoked = known.revocations.is_some_and(|list| {
                 state.revocations.update(list).unwrap_or_else(|e| {
                     tracing::warn!("ignoring a revocation list from a peer: {e}");
@@ -415,18 +461,20 @@ impl Membership {
                     let _ = self.0.certs.insert(credential, &trust, &subject, now);
                 }
             }
-            revoked
+            (revoked, new_policy)
         };
         let learned = self.certs_version() != before;
         if revoked {
             self.revalidate();
+        }
+        if revoked || new_policy {
             self.save();
         } else {
             self.save_if_changed();
         }
         // Pass news on now, so new members and revocations spread in seconds rather than
         // sync rounds. It stops once the members synced with already know the same.
-        if revoked || learned {
+        if revoked || new_policy || learned {
             self.sync_soon();
         }
     }
@@ -667,6 +715,7 @@ mod tests {
 
     use super::*;
     use crate::cert::{Cert, CertBody, Chain, Claims, Member, RevocationBody, Revoked};
+    use crate::network_policy::PolicyBody;
     use crate::testing::{bind_with, loopback_addr};
 
     struct Net {
@@ -709,6 +758,15 @@ mod tests {
                 entries: vec![(Revoked::Key(node.public()), cert::now() + 3_600)],
             };
             RevocationList::sign(body, &self.key).unwrap()
+        }
+
+        fn policy(&self, version: u64) -> NetworkPolicy {
+            let body = PolicyBody {
+                network: self.id,
+                version,
+                auth: Vec::new(),
+            };
+            NetworkPolicy::sign(body, &self.key).unwrap()
         }
     }
 
@@ -787,6 +845,12 @@ mod tests {
                 .update_revocations(net.revoke(0, &work.key))
                 .unwrap()
         );
+
+        // The network policy spreads the same way, and only forward.
+        assert!(home.membership.update_policy(net.policy(2)).unwrap());
+        work.membership.sync_with(home.id()).await.unwrap();
+        assert_eq!(work.membership.policy(), Some(net.policy(2)));
+        assert!(!work.membership.update_policy(net.policy(1)).unwrap());
     }
 
     #[tokio::test]
@@ -828,6 +892,7 @@ mod tests {
             network: net.id,
             credentials: credentials.into_iter().map(Credential::Chain).collect(),
             revocations,
+            policy: None,
         };
         let (ca, cb) = (net.chain(&a, "a"), net.chain(&b, "b"));
         let digest = known(vec![ca.clone(), cb.clone()], None).digest();
@@ -837,6 +902,11 @@ mod tests {
             digest,
             known(vec![ca.clone(), cb.clone()], Some(net.revoke(1, &a))).digest()
         );
+        let with_policy = Known {
+            policy: Some(net.policy(1)),
+            ..known(vec![ca.clone(), cb.clone()], None)
+        };
+        assert_ne!(digest, with_policy.digest());
         let other = Known {
             network: Net::new().id,
             ..known(vec![ca, cb], None)
@@ -897,6 +967,7 @@ mod tests {
                 Credential::Chain(net.chain(&gone, "gone")),
             ],
             revocations: Some(net.revoke(1, &gone)),
+            policy: Some(net.policy(1)),
         };
         home.membership.merge(known);
         assert!(home.knows(&work));
@@ -907,6 +978,7 @@ mod tests {
         assert!(again.0.certs.credential(&work.id()).is_some());
         assert!(again.0.certs.credential(&gone.public()).is_none());
         assert_eq!(again.revocations().unwrap().body.serial, 1);
+        assert_eq!(again.policy().unwrap().body.version, 1);
 
         // Configured for another network, nothing carries over.
         again.configure(Some(Net::new().id), None, vec![]);

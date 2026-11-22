@@ -620,6 +620,22 @@ impl Inner {
                     path: path.display().to_string(),
                 })
             }
+            Request::AuthAdd {
+                node,
+                kinds,
+                limits,
+                ttl,
+            } => {
+                let policy = self
+                    .issuer
+                    .add_auth(self.resolve(&node)?, kinds, limits, ttl)?;
+                Ok(Response::Policy(Some(policy)))
+            }
+            Request::AuthRemove { node } => {
+                let policy = self.issuer.remove_auth(self.resolve(&node)?)?;
+                Ok(Response::Policy(Some(policy)))
+            }
+            Request::Policy => Ok(Response::Policy(self.membership.policy())),
             Request::WhyRefused { peer } => {
                 let node = self.resolve(&peer)?;
                 if self.turned_away(node) {
@@ -1019,7 +1035,7 @@ pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
 /// (`me`) and `operators` may do anything; others may only look.
 fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool {
     let looks_only = match request {
-        Request::Status | Request::Ping { .. } => true,
+        Request::Status | Request::Ping { .. } | Request::Policy => true,
         Request::OpenStream { .. }
         | Request::Reload
         | Request::TunUp
@@ -1029,7 +1045,9 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
         | Request::Join { .. }
         | Request::Log { .. }
         | Request::Install { .. }
-        | Request::WhyRefused { .. } => false,
+        | Request::WhyRefused { .. }
+        | Request::AuthAdd { .. }
+        | Request::AuthRemove { .. } => false,
     };
     looks_only
         || uid == 0

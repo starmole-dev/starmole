@@ -178,7 +178,7 @@ fn from_text(prefix: &str, text: &str) -> Result<Vec<u8>, CertError> {
     hex::decode(text).ok_or_else(|| CertError::Malformed("not hex".into()))
 }
 
-fn signed_message(domain: &[u8], body: &impl Serialize) -> Vec<u8> {
+pub(crate) fn signed_message(domain: &[u8], body: &impl Serialize) -> Vec<u8> {
     let mut message = domain.to_vec();
     message.extend(postcard::to_stdvec(body).expect("bodies always serialize"));
     message

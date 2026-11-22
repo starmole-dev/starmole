@@ -181,6 +181,25 @@ enum NetCommand {
     Sign(certs::SignArgs),
     /// Sign an issuer certificate, letting a node invite members within limits
     SignIssuer(certs::SignIssuerArgs),
+    /// Auth services: nodes machines sign in to for certificates
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    /// Make a node an auth service, signing within the limits given (on the node holding
+    /// the network key)
+    Add(certs::AuthAddArgs),
+    /// Stop a node being an auth service and revoke what it signed
+    Remove {
+        /// Node name or id
+        node: String,
+    },
+    /// List the network's auth services
+    List,
 }
 
 #[derive(Subcommand)]
@@ -272,6 +291,15 @@ async fn main() -> Result<()> {
         Command::Net {
             command: NetCommand::SignIssuer(args),
         } => certs::sign_issuer(&dir, args),
+        Command::Net {
+            command: NetCommand::Auth { command },
+        } => match command {
+            AuthCommand::Add(args) => certs::auth_add(&socket, args).await,
+            AuthCommand::Remove { node } => {
+                certs::show_policy(&socket, Request::AuthRemove { node }).await
+            }
+            AuthCommand::List => certs::show_policy(&socket, Request::Policy).await,
+        },
         Command::Cert { command } => certs::run(&dir, &socket, command).await,
         Command::Login => certs::login(&dir, &socket).await,
         Command::Invite(args) => certs::invite(&socket, args).await,

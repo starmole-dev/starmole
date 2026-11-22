@@ -11,9 +11,11 @@ use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
+use starmole_core::cert::IssuerLimits;
 use starmole_core::enroll::InviteSpec;
 use starmole_core::framing::{read_frame, write_frame};
 use starmole_core::network::NetworkId;
+use starmole_core::network_policy::NetworkPolicy;
 use starmole_proto_tun::engine::LinkPath;
 use tokio::net::UnixStream;
 
@@ -56,6 +58,19 @@ pub enum Request {
     WhyRefused {
         peer: String,
     },
+    /// Make `node` an auth service, as the node holding the network key.
+    AuthAdd {
+        node: String,
+        kinds: Vec<String>,
+        limits: IssuerLimits,
+        ttl: u64,
+    },
+    /// Stop `node` being an auth service, as the node holding the network key.
+    AuthRemove {
+        node: String,
+    },
+    /// The newest network policy this node has.
+    Policy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +100,7 @@ pub enum Response {
     },
     /// What to tell the user about being turned away.
     Refused(String),
+    Policy(Option<NetworkPolicy>),
     Error(String),
 }
 

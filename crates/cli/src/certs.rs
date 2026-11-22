@@ -73,6 +73,25 @@ pub struct SignArgs {
 pub struct SignIssuerArgs {
     /// Node id of the issuer
     node: EndpointId,
+    #[command(flatten)]
+    limits: LimitArgs,
+}
+
+/// A new auth service.
+#[derive(Args)]
+pub struct AuthAddArgs {
+    /// Node name or id
+    node: String,
+    /// Kinds of proof it takes, like ssh
+    #[arg(long, value_delimiter = ',', required = true)]
+    kinds: Vec<String>,
+    #[command(flatten)]
+    limits: LimitArgs,
+}
+
+/// What an issuer may sign, and how long its own certificate lasts.
+#[derive(Args)]
+pub struct LimitArgs {
     /// Tags it may grant; a trailing * matches by prefix, e.g. server-*
     #[arg(long, value_delimiter = ',')]
     tags: Vec<String>,
@@ -91,6 +110,19 @@ pub struct SignIssuerArgs {
     /// Lifetime of the issuer certificate itself
     #[arg(long, default_value = "365d", value_parser = parse_duration)]
     ttl: u64,
+}
+
+impl LimitArgs {
+    pub fn into_limits(self) -> (IssuerLimits, u64) {
+        let limits = IssuerLimits {
+            max_ttl: self.max_ttl,
+            tags: self.tags,
+            groups: self.groups,
+            users: self.users,
+            nets: self.nets,
+        };
+        (limits, self.ttl)
+    }
 }
 
 /// An invite for a new node, redeemed with `starmole join`.
@@ -211,22 +243,49 @@ pub async fn join(socket: &Path, token: &str) -> Result<()> {
     }
 }
 
+/// Makes a node an auth service through the daemon holding the network key.
+pub async fn auth_add(socket: &Path, args: AuthAddArgs) -> Result<()> {
+    let (limits, ttl) = args.limits.into_limits();
+    let request = Request::AuthAdd {
+        node: args.node,
+        kinds: args.kinds,
+        limits,
+        ttl,
+    };
+    show_policy(socket, request).await
+}
+
+/// Sends `request` and prints the network policy that comes back.
+pub async fn show_policy(socket: &Path, request: Request) -> Result<()> {
+    let policy = match ipc::request(socket, &request).await? {
+        Response::Policy(Some(policy)) => policy,
+        Response::Policy(None) => {
+            println!("no network policy yet");
+            return Ok(());
+        }
+        other => bail!("unexpected response: {other:?}"),
+    };
+    println!("network policy version {}", policy.body.version);
+    if policy.body.auth.is_empty() {
+        println!("no auth services");
+    }
+    for service in &policy.body.auth {
+        println!("\nauth service, takes {}", service.kinds.join(", "));
+        print!("{}", describe_issuer(&service.cert));
+    }
+    Ok(())
+}
+
 /// Signs an issuer cert: `node` may then invite and renew members within the limits.
 pub fn sign_issuer(dir: &ConfigDir, args: SignIssuerArgs) -> Result<()> {
     let key = network_key(dir)?;
-    let limits = IssuerLimits {
-        max_ttl: args.max_ttl,
-        tags: args.tags,
-        groups: args.groups,
-        users: args.users,
-        nets: args.nets,
-    };
+    let (limits, ttl) = args.limits.into_limits();
     let body = CertBody::new(
         NetworkId::new(key.public()),
         key.public(),
         args.node,
         cert::now(),
-        args.ttl,
+        ttl,
         Claims::Issuer(limits),
     );
     let cert = Cert::sign(body, &key)?;

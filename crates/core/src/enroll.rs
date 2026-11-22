@@ -23,6 +23,7 @@ use crate::cert::{
 use crate::framing::{read_frame, write_frame};
 use crate::membership::Membership;
 use crate::network::NetworkId;
+use crate::network_policy::{AuthService, NetworkPolicy, PolicyBody};
 use crate::{hex, keyfile};
 
 pub const ALPN: &[u8] = b"starmole/enroll/1";
@@ -199,6 +200,8 @@ struct State {
     issued: BTreeMap<String, Issued>,
     /// The newest list this issuer signed.
     revocations: Option<RevocationList>,
+    /// The newest network policy this issuer signed.
+    policy: Option<NetworkPolicy>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -433,6 +436,91 @@ impl Issuer {
         Ok(node)
     }
 
+    /// Makes `node` an auth service for proofs of `kinds`, signing it an issuer certificate
+    /// with `limits` for `ttl` seconds. Replaces what `node` had. Needs the network key.
+    pub fn add_auth(
+        &self,
+        node: EndpointId,
+        kinds: Vec<String>,
+        limits: IssuerLimits,
+        ttl: u64,
+        now: u64,
+    ) -> Result<NetworkPolicy> {
+        self.need_network_key("adding an auth service")?;
+        let body = CertBody::new(
+            self.network,
+            self.key.public(),
+            node,
+            now,
+            ttl,
+            Claims::Issuer(limits),
+        );
+        let cert = Cert::sign(body, &self.key)?;
+        let mut state = self.lock();
+        let policy = self.revise_policy(&mut state, now, |auth| {
+            auth.retain(|service| service.node != node);
+            auth.push(AuthService { node, kinds, cert });
+        })?;
+        self.save(&state)?;
+        Ok(policy)
+    }
+
+    /// Stops `node` being an auth service and revokes its issuer certificate, so what it
+    /// signed stops working too.
+    pub fn remove_auth(&self, node: EndpointId, now: u64) -> Result<NetworkPolicy> {
+        self.need_network_key("removing an auth service")?;
+        let mut state = self.lock();
+        let revoked = state
+            .policy
+            .iter()
+            .flat_map(|p| &p.body.auth)
+            .find(|s| s.node == node)
+            .map(|s| (Revoked::Cert(s.cert.id()), s.cert.body.not_after))
+            .with_context(|| format!("{} isn't an auth service", node.fmt_short()))?;
+        self.revise(&mut state, now, |entries| entries.push(revoked))?;
+        let policy = self.revise_policy(&mut state, now, |auth| {
+            auth.retain(|service| service.node != node)
+        })?;
+        self.save(&state)?;
+        Ok(policy)
+    }
+
+    /// The newest network policy this issuer signed.
+    pub fn policy(&self) -> Option<NetworkPolicy> {
+        self.lock().policy.clone()
+    }
+
+    fn need_network_key(&self, what: &str) -> Result<()> {
+        if self.issuer_cert.is_some() {
+            bail!("{what} needs the network key: run it on the node that holds it");
+        }
+        Ok(())
+    }
+
+    /// Signs the next version of the network policy with the auth services `edit` leaves.
+    fn revise_policy(
+        &self,
+        state: &mut State,
+        now: u64,
+        edit: impl FnOnce(&mut Vec<AuthService>),
+    ) -> Result<NetworkPolicy> {
+        let (version, mut auth) = state
+            .policy
+            .as_ref()
+            .map_or((0, Vec::new()), |p| (p.body.version, p.body.auth.clone()));
+        edit(&mut auth);
+        let body = PolicyBody {
+            network: self.network,
+            // The clock as a floor, so a policy signed after losing the issuer state still
+            // replaces the last one members saw.
+            version: (version + 1).max(now),
+            auth,
+        };
+        let policy = NetworkPolicy::sign(body, &self.key)?;
+        state.policy = Some(policy.clone());
+        Ok(policy)
+    }
+
     /// The newest revocation list this issuer signed.
     pub fn revocations(&self) -> Option<RevocationList> {
         self.lock().revocations.clone()
@@ -550,6 +638,28 @@ impl Service {
         self.issuer.read().expect("issuer lock poisoned").clone()
     }
 
+    /// Adds or replaces an auth service through the issuer. See [`Issuer::add_auth`].
+    pub fn add_auth(
+        &self,
+        node: EndpointId,
+        kinds: Vec<String>,
+        limits: IssuerLimits,
+        ttl: u64,
+    ) -> Result<NetworkPolicy> {
+        let issuer = self.get().context("this node isn't an issuer")?;
+        let policy = issuer.add_auth(node, kinds, limits, ttl, cert::now())?;
+        self.publish(&issuer);
+        Ok(policy)
+    }
+
+    /// Removes an auth service through the issuer. See [`Issuer::remove_auth`].
+    pub fn remove_auth(&self, node: EndpointId) -> Result<NetworkPolicy> {
+        let issuer = self.get().context("this node isn't an issuer")?;
+        let policy = issuer.remove_auth(node, cert::now())?;
+        self.publish(&issuer);
+        Ok(policy)
+    }
+
     /// Revokes a node through the issuer, if this node is one. See [`Issuer::revoke`].
     pub fn revoke(&self, name_or_node: &str) -> Result<EndpointId> {
         let issuer = self.get().context("this node isn't an issuer")?;
@@ -563,6 +673,11 @@ impl Service {
             && let Err(e) = self.membership.update_revocations(list)
         {
             tracing::warn!("revocation list not applied: {e:#}");
+        }
+        if let Some(policy) = issuer.policy()
+            && let Err(e) = self.membership.update_policy(policy)
+        {
+            tracing::warn!("network policy not applied: {e:#}");
         }
     }
 
@@ -922,6 +1037,69 @@ mod tests {
         admin.member.tags = vec!["admin".into()];
         let err = issuer.invite(admin, addr(), 0).unwrap_err();
         assert!(format!("{err:#}").contains("tag admin"), "{err:#}");
+    }
+
+    #[test]
+    fn auth_services_are_added_to_the_policy_and_removing_one_revokes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let auth = node();
+        let limits = IssuerLimits {
+            max_ttl: DAY,
+            groups: vec!["eng".into()],
+            ..IssuerLimits::default()
+        };
+        let policy = issuer
+            .add_auth(auth, vec!["ssh".into()], limits.clone(), 365 * DAY, 0)
+            .unwrap();
+        assert_eq!(policy.body.version, 1);
+        let entry = &policy.body.auth[0];
+        assert_eq!(
+            (entry.node, entry.kinds.as_slice()),
+            (auth, ["ssh".to_string()].as_slice())
+        );
+        assert_eq!(
+            entry.cert.verify_issuer(&issuer.network(), &auth, DAY),
+            Ok(&limits)
+        );
+
+        // Adding it again replaces the entry.
+        let policy = issuer
+            .add_auth(auth, vec!["oidc".into()], limits, DAY, 0)
+            .unwrap();
+        assert_eq!((policy.body.version, policy.body.auth.len()), (2, 1));
+        let cert = policy.body.auth[0].cert.clone();
+
+        let policy = issuer.remove_auth(auth, 0).unwrap();
+        assert_eq!((policy.body.version, policy.body.auth.len()), (3, 0));
+        let mut revoked = Revocations::new(issuer.network());
+        revoked.update(issuer.revocations().unwrap()).unwrap();
+        assert!(
+            revoked
+                .list()
+                .unwrap()
+                .body
+                .entries
+                .iter()
+                .any(|(r, _)| *r == Revoked::Cert(cert.id()))
+        );
+        assert!(
+            issuer.remove_auth(auth, 0).is_err(),
+            "not an auth service any more"
+        );
+
+        // It all survives a restart.
+        let again = Issuer::open(issuer.key.clone(), dir.path().join("issuer")).unwrap();
+        assert_eq!(again.policy(), issuer.policy());
+    }
+
+    #[test]
+    fn only_the_network_key_names_auth_services() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = delegated(&dir)
+            .add_auth(node(), vec!["ssh".into()], IssuerLimits::default(), DAY, 0)
+            .unwrap_err();
+        assert!(err.to_string().contains("network key"), "{err}");
     }
 
     #[test]
