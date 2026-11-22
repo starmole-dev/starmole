@@ -247,6 +247,45 @@ If an ssh session already holds those ports (`LocalForward` lines), `starmole st
 forwards as not listening. Close the session, or drop the lines from your ssh config, and
 run `starmole reload`.
 
+## Offering services
+
+A service is something on a machine that others reach by name instead of by port. On the
+workstation, to offer the Grafana that listens on its loopback to my own machines:
+
+```toml
+[services.grafana]
+connect = "127.0.0.1:3000"
+
+[[allow]]
+from = ["tag:admin"]
+caps = ["service:grafana"]
+```
+
+From the laptop:
+
+```console
+$ starmole services workstation
+grafana
+$ starmole open workstation/grafana --port 3000
+grafana on workstation at 127.0.0.1:3000 (Ctrl-C to stop)
+```
+
+The difference from a forward is that the workstation decides what's reachable and under
+which name, per service, and nothing else behind it is. A machine without the cap is told
+there's no such service, the same as for one that doesn't exist.
+
+A service can also learn who's connecting. With `identity = true`, the program behind it
+gets one line of JSON before anything else:
+
+```json
+{"node":"8ef4e52d...","name":"laptop","tags":["admin"],"user":null,"groups":[],"principals":[],"ipv4":null}
+```
+
+A machine let in by a `[[peer]]` entry rather than a certificate only gets its `node`.
+That's how a program can tell people apart without passwords of its own. Only point it at
+a program that expects the line and listens on loopback or a Unix socket, so nothing else
+can connect to it and send a line of its own.
+
 ## Running the daemon as root
 
 A daemon running as you can only start sessions as you, and on Linux it needs `setcap` again

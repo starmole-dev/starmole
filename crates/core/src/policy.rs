@@ -22,6 +22,8 @@ pub enum Capability {
     Forward(SocketAddr),
     Tun,
     Route(IpNet),
+    /// Opening the service with this name.
+    Service(String),
 }
 
 pub trait Policy: Send + Sync + Debug + 'static {
@@ -43,7 +45,7 @@ fn users_granted<'a>(
 ) -> Vec<String> {
     let mut users: Vec<String> = Vec::new();
     for (caps, listed) in entries {
-        if grants(|c| caps.contains(&c), cap, &[], &[]) {
+        if grants(|test| caps.iter().any(test), cap, &[], &[]) {
             for user in listed {
                 if !users.contains(user) {
                     users.push(user.clone());
@@ -54,21 +56,27 @@ fn users_granted<'a>(
     users
 }
 
-/// Whether holding the caps `has` grants `cap`, given what this node exposes.
+/// Whether holding the caps `has` grants `cap`, given what this node exposes. `has` says
+/// whether any cap held matches a test.
 fn grants(
-    has: impl Fn(CapName) -> bool,
+    has: impl Fn(&dyn Fn(&CapName) -> bool) -> bool,
     cap: &Capability,
     expose: &[ExposeRule],
     routes: &[IpNet],
 ) -> bool {
     match cap {
-        Capability::Shell => has(CapName::Shell),
-        Capability::Exec => has(CapName::Exec) || has(CapName::Shell),
+        Capability::Shell => has(&|c| *c == CapName::Shell),
+        Capability::Exec => has(&|c| matches!(c, CapName::Exec | CapName::Shell)),
         Capability::Forward(addr) => {
-            has(CapName::Forward) && expose.iter().any(|rule| rule.allows(addr))
+            has(&|c| *c == CapName::Forward) && expose.iter().any(|rule| rule.allows(addr))
         }
-        Capability::Tun => has(CapName::Tun),
-        Capability::Route(net) => has(CapName::Tun) && routes.iter().any(|r| r.contains(net)),
+        Capability::Tun => has(&|c| *c == CapName::Tun),
+        Capability::Route(net) => {
+            has(&|c| *c == CapName::Tun) && routes.iter().any(|r| r.contains(net))
+        }
+        Capability::Service(name) => {
+            has(&|c| matches!(c, CapName::Service(s) if s == "*" || s == name))
+        }
     }
 }
 
@@ -104,7 +112,12 @@ impl Policy for AllowlistPolicy {
         let Some((caps, _)) = self.peers.get(peer) else {
             return false;
         };
-        grants(|c| caps.contains(&c), cap, &self.expose, &self.routes)
+        grants(
+            |test| caps.iter().any(test),
+            cap,
+            &self.expose,
+            &self.routes,
+        )
     }
 
     fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String> {
@@ -299,9 +312,9 @@ impl Policy for CertPolicy {
     fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
         self.certs
             .with_identity(peer, cert::now(), |identity| {
-                let has = |c: CapName| {
+                let has = |test: &dyn Fn(&CapName) -> bool| {
                     self.rules.iter().any(|rule| {
-                        rule.caps.contains(&c)
+                        rule.caps.iter().any(test)
                             && rule.from.iter().any(|s| s.matches(peer, identity))
                     })
                 };
@@ -366,6 +379,17 @@ mod tests {
         assert!(p.users(&ops, &Capability::Shell).is_empty(), "exec only");
         assert!(p.users(&other, &Capability::Exec).is_empty());
         assert!(p.users(&node(), &Capability::Exec).is_empty());
+    }
+
+    #[test]
+    fn a_service_cap_grants_that_service_and_star_grants_all() {
+        let (one, all) = (node(), node());
+        let p = policy(&[(one, r#"["service:grafana"]"#), (all, r#"["service:*"]"#)]);
+        let service = |name: &str| Capability::Service(name.into());
+        assert!(p.authorize(&one, &service("grafana")));
+        assert!(!p.authorize(&one, &service("db")));
+        assert!(!p.authorize(&one, &Capability::Shell));
+        assert!(p.authorize(&all, &service("grafana")) && p.authorize(&all, &service("db")));
     }
 
     #[test]

@@ -32,7 +32,7 @@ that.
 
 ## The seams
 
-Five places where something can plug in. Only the first exists today.
+Six places where something can plug in. The first two exist today.
 
 ### 1. Getting this node's credential
 
@@ -55,7 +55,18 @@ exit means it didn't work.
 The helper runs as you, with your browser and your tokens. The daemon never runs it and
 never holds what it signs in with.
 
-### 2. Trading proof for a certificate (planned)
+### 2. Offering something by name
+
+A program on a machine becomes a service with a few lines under `[services.<name>]`, and
+members with a `service:<name>` cap open it with `starmole open machine/name`. With
+`identity = true` the program gets a line of JSON saying who's connecting before their
+data, so it can treat people differently without any login of its own. See
+[setup](setup.md#offering-services).
+
+A program can also be a whole node and serve protocols of its own; see
+[Building on starmole](library.md).
+
+### 3. Trading proof for a certificate (planned)
 
 A machine joins with a bare certificate, or none, and can't do anything: no rule matches it.
 To get access it goes to an issuer on the network, shows it something (a sign-in at your
@@ -71,20 +82,20 @@ kind of certificate. The issuer only has to be up when someone signs in. See
 Machines that should work without an issuer can still trust an SSH CA directly with
 `[network] ssh_ca`.
 
-### 3. Saying no (planned)
+### 4. Saying no (planned)
 
 An authorizer is asked after the local rules have said yes, with the peer's identity and what
 it wants to do: a shell as which user, a forward to where. It answers yes or no. This is
 where OPA, Cedar or a script that checks an on-call schedule would go. It can't widen
 anything, so a broken or compromised authorizer can only lock people out.
 
-### 4. Watching what happens (planned)
+### 5. Watching what happens (planned)
 
 The connection log as a stream over the socket: the same JSON lines `starmole log` reads,
 as they happen. A traffic view, a forwarder to your SIEM or alerts on odd connections all
 read from it.
 
-### 5. Policy for many machines (planned)
+### 6. Policy for many machines (planned)
 
 Revocation lists already spread through the network signed by the network key, without a
 server. Rules and time-limited grants could spread the same way. You keep policy in a
@@ -94,7 +105,7 @@ takes signed policy at all.
 
 ## The exchange
 
-How seam 2 would work. Nothing here is built yet.
+How seam 3 would work. Nothing here is built yet.
 
 ### On the issuer
 

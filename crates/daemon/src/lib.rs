@@ -7,6 +7,7 @@ pub mod audit;
 mod enrollment;
 mod forwards;
 pub mod ipc;
+pub mod services;
 mod tun;
 
 use std::collections::{BTreeSet, HashMap};
@@ -52,6 +53,7 @@ use tokio::sync::Notify;
 use crate::accept::{Acceptor, Hooks};
 use crate::forwards::Forwards;
 use crate::ipc::{PeerStatus, Request, Response, Status};
+use crate::services::{ServiceServer, Services};
 use crate::tun::Tun;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -204,6 +206,8 @@ struct Inner {
     last_seen: Arc<Mutex<HashMap<EndpointId, u64>>>,
     forwards: Forwards,
     tun: Tun,
+    /// `[services]` from config, shared with the service server.
+    services: Services,
     /// Peer `addrs` from config.
     static_addrs: Option<MemoryLookup>,
     /// For handing to tasks that must not keep the daemon alive.
@@ -321,6 +325,7 @@ impl Builder {
             .inspect_err(|e| tracing::warn!("static peer addresses unavailable: {e:#}"))
             .ok();
         let tun = Tun::default();
+        let services: Services = Arc::new(RwLock::new(config.services.clone()));
         let mut handlers: accept::Handlers = vec![
             (echo::ALPN, guarded(Echo, &shared, &membership)),
             (
@@ -338,6 +343,17 @@ impl Builder {
             (
                 starmole_proto_tun::ALPN,
                 guarded(tun.server.clone(), &shared, &membership),
+            ),
+            (
+                services::ALPN,
+                guarded(
+                    ServiceServer {
+                        services: services.clone(),
+                        policy: policy.clone(),
+                    },
+                    &shared,
+                    &membership,
+                ),
             ),
             (
                 membership::SYNC_ALPN,
@@ -372,6 +388,7 @@ impl Builder {
             last_seen: Arc::default(),
             forwards: Forwards::default(),
             tun,
+            services,
             static_addrs,
             this: this.clone(),
         });
@@ -637,6 +654,7 @@ impl Inner {
             ));
         }
         self.forwards.apply(Forwards::wanted(&config), &self.this);
+        *self.services.write().expect("services lock poisoned") = config.services.clone();
         let want_tun = self.tun.is_up() || config.tun.enable;
         *self.config.write().expect("config lock poisoned") = config;
         if want_tun {

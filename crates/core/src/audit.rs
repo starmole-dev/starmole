@@ -14,6 +14,9 @@
 //! | `forward.open` | `target` |
 //! | `forward.close` | `target`, `up`, `down` |
 //! | `tun.denied` | |
+//! | `service.denied` | `service` |
+//! | `service.open` | `service` |
+//! | `service.close` | `service`, `up`, `down` |
 //! | `enroll.issued` | `name` |
 //! | `enroll.refused` | `reason` |
 

@@ -13,7 +13,7 @@ use crate::network::NetworkId;
 use crate::sshcert::{SshCa, SshCert};
 
 /// What rules can match about a peer.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Identity {
     pub name: String,
     /// Machine roles, e.g. `server`.

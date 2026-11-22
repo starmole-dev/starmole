@@ -240,3 +240,18 @@ pub async fn why_refused(node: &Node, peer: &str) -> String {
         other => panic!("not turned away: {other:?}"),
     }
 }
+
+/// A TCP server on loopback that sends back whatever it gets.
+pub async fn echo_server() -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut read, mut write) = tcp.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+    addr
+}

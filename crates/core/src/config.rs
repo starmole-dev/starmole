@@ -1,6 +1,6 @@
 //! On-disk configuration: `config.toml` plus key files in one directory.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -147,6 +147,9 @@ pub struct Config {
     pub daemon: DaemonConfig,
     #[serde(default)]
     pub credential: CredentialConfig,
+    /// What this machine offers peers by name, under `[services.<name>]`.
+    #[serde(default)]
+    pub services: BTreeMap<String, Service>,
 }
 
 impl Config {
@@ -160,12 +163,7 @@ impl Config {
         let mut names = HashSet::new();
         let mut nodes = HashSet::new();
         for peer in &self.peers {
-            if peer.name.is_empty()
-                || !peer
-                    .name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            {
+            if !is_name(&peer.name) {
                 bail!(
                     "peer name {:?} may only contain letters, digits, -, _ and .",
                     peer.name
@@ -183,6 +181,11 @@ impl Config {
             }
             if peer.name.parse::<EndpointId>().is_ok() {
                 bail!("peer name {:?} looks like a node id", peer.name);
+            }
+        }
+        for name in self.services.keys() {
+            if !is_name(name) {
+                bail!("service name {name:?} may only contain letters, digits, -, _ and .");
             }
         }
         let mut listens = HashSet::new();
@@ -451,13 +454,76 @@ pub struct TunConfig {
 }
 
 /// Capabilities a peer can be granted in `config.toml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[serde(try_from = "String")]
 pub enum CapName {
     Shell,
     Exec,
     Forward,
     Tun,
+    /// `service:<name>`, or `service:*` for every service.
+    Service(String),
+}
+
+impl TryFrom<String> for CapName {
+    type Error = String;
+
+    fn try_from(cap: String) -> Result<Self, String> {
+        Ok(match cap.as_str() {
+            "shell" => Self::Shell,
+            "exec" => Self::Exec,
+            "forward" => Self::Forward,
+            "tun" => Self::Tun,
+            _ => match cap.strip_prefix("service:") {
+                Some(name) if name == "*" || is_name(name) => Self::Service(name.to_string()),
+                _ => {
+                    return Err(format!(
+                        "unknown cap {cap:?}: expected shell, exec, forward, tun or service:<name>"
+                    ));
+                }
+            },
+        })
+    }
+}
+
+/// Whether `name` works as a peer or service name: letters, digits, -, _ and ..
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Something this machine offers peers by name.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    /// Where its connections go.
+    pub connect: ServiceAddr,
+    /// Whether to send who's connecting, as one line of JSON, before their data.
+    #[serde(default)]
+    pub identity: bool,
+}
+
+/// `HOST:PORT`, or the path of a Unix socket.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum ServiceAddr {
+    Tcp(SocketAddr),
+    Unix(PathBuf),
+}
+
+impl TryFrom<String> for ServiceAddr {
+    type Error = String;
+
+    fn try_from(addr: String) -> Result<Self, String> {
+        if addr.starts_with('/') {
+            return Ok(Self::Unix(addr.into()));
+        }
+        addr.parse().map(Self::Tcp).map_err(|_| {
+            format!("connect = {addr:?} should be IP:PORT, like 127.0.0.1:3000, or a socket path")
+        })
+    }
 }
 
 /// An `[[allow]]` rule: peers whose certificate matches any selector in `from` get
@@ -884,6 +950,47 @@ mod tests {
         assert!(Config::parse(&format!("{peer}socks = \"x\"")).is_err());
         assert!(Config::parse("[expose]\nforward = [\"localhost:22\"]").is_err());
         assert!(Config::parse("[expose]\nnope = []").is_err());
+    }
+
+    #[test]
+    fn services_and_their_caps_parse() {
+        let net = format!("[network]\nid = \"{}\"\n", NetworkId::new(node()));
+        let c = Config::parse(&format!(
+            "{net}[[allow]]\nfrom = [\"tag:a\"]\ncaps = [\"service:grafana\", \"service:*\"]\n\
+             [services.grafana]\nconnect = \"127.0.0.1:3000\"\n\
+             [services.app]\nconnect = \"/run/app.sock\"\nidentity = true\n",
+        ))
+        .unwrap();
+        assert_eq!(
+            c.allow[0].caps,
+            [
+                CapName::Service("grafana".into()),
+                CapName::Service("*".into())
+            ]
+        );
+        assert_eq!(
+            c.services["grafana"].connect,
+            ServiceAddr::Tcp("127.0.0.1:3000".parse().unwrap())
+        );
+        assert!(!c.services["grafana"].identity);
+        assert_eq!(
+            c.services["app"].connect,
+            ServiceAddr::Unix("/run/app.sock".into())
+        );
+        assert!(c.services["app"].identity);
+
+        let allow = |cap: &str| format!("{net}[[allow]]\nfrom = [\"tag:a\"]\ncaps = [\"{cap}\"]");
+        for bad in ["service:", "service:a b", "services:x", "teleport"] {
+            assert!(Config::parse(&allow(bad)).is_err(), "{bad}");
+        }
+        for bad in [
+            "[services.grafana]\nconnect = \"localhost:3000\"",
+            "[services.grafana]\nconnect = \"3000\"",
+            "[services.\"a b\"]\nconnect = \"127.0.0.1:1\"",
+            "[services.grafana]\nconnect = \"127.0.0.1:1\"\nnope = 1",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

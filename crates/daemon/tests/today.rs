@@ -8,11 +8,12 @@ mod common;
 
 use std::net::SocketAddr;
 
-use common::{Net, Node, Setup, eventually_exec, exec_on, introduce, spawn, why_refused};
+use common::{
+    Net, Node, Setup, echo_server, eventually_exec, exec_on, introduce, spawn, why_refused,
+};
 use starmole::ipc::{self, Request, Response};
 use starmole_proto_fwd::connect_through;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
 const HOME: &str = r#"
 [tun]
@@ -129,20 +130,6 @@ async fn forward(from: &Node, peer: &str, to: SocketAddr) -> anyhow::Result<Vec<
     let mut echoed = Vec::new();
     stream.read_to_end(&mut echoed).await?;
     Ok(echoed)
-}
-
-async fn echo_server() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut tcp, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let (mut read, mut write) = tcp.split();
-                let _ = tokio::io::copy(&mut read, &mut write).await;
-            });
-        }
-    });
-    addr
 }
 
 fn denied(result: anyhow::Result<Vec<u8>>) -> String {

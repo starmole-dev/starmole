@@ -56,7 +56,7 @@ rule that matches it; nothing matches by default.
 | Key | What |
 |---|---|
 | `from` | Selectors, any of which may match: `tag:server`, `group:ops`, `user:alice@example.com`, `name:workstation`, `principal:deploy` (a principal in an SSH certificate), or `node:<node id>`. |
-| `caps` | `shell`, `exec`, `forward`, `tun`. `shell` includes `exec`. |
+| `caps` | `shell`, `exec`, `forward`, `tun`, and `service:<name>` to open one of this machine's [services](#servicesname), or `service:*` for all of them. `shell` includes `exec`. |
 | `as` | Local users shells and commands may run as, when the daemon runs as root. The first is the default; `starmole shell deploy@host` picks another. Root is allowed only when listed, as in `as = ["root"]`. A daemon running as a normal user runs everything as itself and ignores this. |
 
 `[[allow]]` needs `[network] id`.
@@ -102,12 +102,33 @@ socks = "1080"
 |---|---|
 | `name` | What to call it in commands. Can't look like a node id. |
 | `node` | Its node id. |
-| `caps` | What it may do here: `shell`, `exec`, `forward`, `tun`. |
+| `caps` | What it may do here: `shell`, `exec`, `forward`, `tun`, `service:<name>`, `service:*`. |
 | `as` | Local users it may run as, as in `[[allow]]`. |
 | `ipv4` | Its IPv4 address on the tun device, if it has one. |
 | `addrs` | Addresses to dial it at directly, e.g. on a LAN without address lookup. |
 | `forward` | Always-on local forwards through it: `[BIND:]LPORT:HOST:RPORT`, as in `ssh -L`. A port that's taken shows as an error in `starmole status` and is retried until it frees up. |
 | `socks` | An always-on SOCKS5 proxy through it, on `PORT` or `ADDR:PORT`. |
+
+## `[services.<name>]`
+
+Something this machine offers peers by name, like `grafana`. Peers need a `service:<name>`
+cap to open it, with `starmole open thismachine/grafana`. One that may not open it is told
+the same as for a service that doesn't exist, and `starmole services` only lists what the
+asker may open.
+
+| Key | What |
+|---|---|
+| `connect` | Where connections go: `IP:PORT`, like `127.0.0.1:3000`, or the path of a Unix socket. |
+| `identity` | `true` to send who's connecting as one line of JSON before their data: `node`, and from their certificate `name`, `tags`, `user`, `groups`, `principals` and `ipv4`. A peer listed under `[[peer]]` without a certificate gets just `node`. Default `false`. Only use it with a program that expects the line, and that only listens on loopback or a Unix socket, so nobody else can send one. |
+
+```toml
+[services.grafana]
+connect = "127.0.0.1:3000"
+
+[[allow]]
+from = ["group:eng"]
+caps = ["service:grafana"]
+```
 
 ## `[daemon]`
 

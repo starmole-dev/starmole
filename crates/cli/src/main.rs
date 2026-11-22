@@ -12,6 +12,7 @@ use clap::{Parser, Subcommand};
 use iroh::protocol::Router;
 use starmole::audit::Entry;
 use starmole::ipc::{self, Request, Response};
+use starmole::services;
 use starmole_core::config::{Config, ConfigDir};
 use starmole_core::echo::{self, Echo};
 use starmole_core::forward::{LocalForward, SocksListen};
@@ -121,6 +122,19 @@ enum Command {
         /// Port or address to listen on
         #[arg(long, default_value = "1080")]
         listen: SocksListen,
+    },
+    /// Open a service a peer offers on a local port, until interrupted
+    Open {
+        /// `PEER/SERVICE`, like workstation/grafana
+        target: String,
+        /// Local port to listen on [default: any free one]
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
+    /// List the services a peer offers this machine
+    Services {
+        /// Peer name or node id
+        peer: String,
     },
     /// Bring up the tun device (starmole0, or utunN on macOS) with this node's overlay address
     Up,
@@ -289,6 +303,17 @@ async fn main() -> Result<()> {
         }
         Command::Forward { peer, spec } => forward(&socket, peer, spec).await,
         Command::Socks { peer, listen } => socks(&socket, peer, listen).await,
+        Command::Open { target, port } => open(&socket, &target, port).await,
+        Command::Services { peer } => {
+            let offered = explain(&socket, &peer, offered(&socket, &peer).await).await?;
+            if offered.is_empty() {
+                eprintln!("{peer} offers no services to this machine");
+            }
+            for name in offered {
+                println!("{name}");
+            }
+            Ok(())
+        }
         Command::Up => {
             ipc::request(&socket, &Request::TunUp).await?;
             eprintln!("tun up");
@@ -507,6 +532,46 @@ async fn socks(socket: &Path, peer: String, listen: SocksListen) -> Result<()> {
         async move {
             let opened = || open_stream(&socket, peer.clone(), starmole_proto_fwd::ALPN);
             explain(&socket, &peer, socks::serve_client(tcp, opened).await).await
+        }
+    })
+    .await
+}
+
+/// The services `peer` offers this machine.
+async fn offered(socket: &Path, peer: &str) -> Result<Vec<String>> {
+    let mut stream = open_stream(socket, peer.to_string(), services::ALPN).await?;
+    services::list(&mut stream).await
+}
+
+/// Listens on `port` and opens `target` (`PEER/SERVICE`) for each connection.
+async fn open(socket: &Path, target: &str, port: u16) -> Result<()> {
+    let (peer, service) = target
+        .split_once('/')
+        .context("expected PEER/SERVICE, like workstation/grafana")?;
+    // Find out now rather than on the first connection.
+    let offered = explain(socket, peer, offered(socket, peer).await).await?;
+    if !offered.iter().any(|name| name == service) {
+        bail!(
+            "{peer} doesn't offer {service} to this machine; `starmole services {peer}` lists what it does"
+        );
+    }
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .with_context(|| format!("listening on port {port}"))?;
+    eprintln!(
+        "{service} on {peer} at {} (Ctrl-C to stop)",
+        listener.local_addr()?
+    );
+    accept_until_interrupted(listener, |mut tcp| {
+        let (socket, peer, service) = (socket.to_path_buf(), peer.to_string(), service.to_string());
+        async move {
+            let result = async {
+                let mut stream = open_stream(&socket, peer.clone(), services::ALPN).await?;
+                services::open(&mut stream, &service).await?;
+                tokio::io::copy_bidirectional(&mut tcp, &mut stream).await?;
+                Ok(())
+            };
+            explain(&socket, &peer, result.await).await
         }
     })
     .await

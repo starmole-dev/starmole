@@ -1,0 +1,151 @@
+//! Services: things a machine offers peers by name, with who's asking passed along.
+
+mod common;
+
+use common::{Net, Node, echo_server, introduce, reload, start};
+use starmole::ipc::{self, Request, Response};
+use starmole::services;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+
+const LAPTOPS_GET_ECHO: &str = "[[allow]]\nfrom = [\"tag:laptop\"]\ncaps = [\"service:echo\"]\n";
+
+async fn stream(from: &Node, peer: &Node) -> anyhow::Result<UnixStream> {
+    let request = Request::OpenStream {
+        peer: peer.id(),
+        alpn: services::ALPN.to_vec(),
+    };
+    let (response, stream) = ipc::call(&from.socket, &request).await?;
+    anyhow::ensure!(response == Response::StreamOpened, "{response:?}");
+    Ok(stream)
+}
+
+async fn open(from: &Node, peer: &Node, name: &str) -> anyhow::Result<UnixStream> {
+    let mut stream = stream(from, peer).await?;
+    services::open(&mut stream, name).await?;
+    Ok(stream)
+}
+
+async fn roundtrip(mut stream: UnixStream) -> Vec<u8> {
+    stream.write_all(b"ping").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut back = Vec::new();
+    stream.read_to_end(&mut back).await.unwrap();
+    back
+}
+
+/// A server offering `services` (TOML under `[services]`) to laptops by `rules`, and a laptop.
+async fn pair(services: &str, rules: &str) -> (Node, Node) {
+    let net = Net::new();
+    let server = start(
+        &net,
+        Some(&|k| net.sign(k, &["server"])),
+        &format!("{rules}\n{services}"),
+    )
+    .await;
+    let laptop = start(
+        &net,
+        Some(&|k| net.sign_named(k, "laptop", &["laptop"], 3_600)),
+        "",
+    )
+    .await;
+    introduce(&laptop, &server);
+    (server, laptop)
+}
+
+#[tokio::test]
+async fn a_member_with_the_cap_opens_a_service_by_name() {
+    let echo = echo_server().await;
+    let (server, laptop) = pair(
+        &format!("[services.echo]\nconnect = \"{echo}\""),
+        LAPTOPS_GET_ECHO,
+    )
+    .await;
+    let stream = open(&laptop, &server, "echo").await.unwrap();
+    assert_eq!(roundtrip(stream).await, b"ping");
+}
+
+#[tokio::test]
+async fn without_the_cap_a_service_looks_the_same_as_one_that_doesnt_exist() {
+    let echo = echo_server().await;
+    let config =
+        format!("[services.echo]\nconnect = \"{echo}\"\n[services.other]\nconnect = \"{echo}\"");
+    let (server, laptop) = pair(&config, LAPTOPS_GET_ECHO).await;
+    let denied = open(&laptop, &server, "other")
+        .await
+        .unwrap_err()
+        .to_string();
+    let missing = open(&laptop, &server, "nothing")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        denied.replace("other", "X"),
+        missing.replace("nothing", "X"),
+        "{denied} / {missing}"
+    );
+    assert!(denied.contains("no service called other"), "{denied}");
+}
+
+#[tokio::test]
+async fn the_list_only_has_what_the_asker_may_open() {
+    let echo = echo_server().await;
+    let config =
+        format!("[services.echo]\nconnect = \"{echo}\"\n[services.other]\nconnect = \"{echo}\"");
+    let (server, laptop) = pair(&config, LAPTOPS_GET_ECHO).await;
+    let mut stream = stream(&laptop, &server).await.unwrap();
+    assert_eq!(services::list(&mut stream).await.unwrap(), ["echo"]);
+}
+
+#[tokio::test]
+async fn a_service_can_be_told_who_is_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let config = format!(
+        "[services.app]\nconnect = \"{}\"\nidentity = true",
+        path.display()
+    );
+    let (server, laptop) = pair(&config, LAPTOPS_GET_ECHO.replace("echo", "*").as_str()).await;
+    let _stream = open(&laptop, &server, "app").await.unwrap();
+    let (backend, _) = listener.accept().await.unwrap();
+    let mut first = String::new();
+    BufReader::new(backend).read_line(&mut first).await.unwrap();
+    let who: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(who["node"], laptop.id());
+    assert_eq!(who["name"], "laptop");
+    assert_eq!(who["tags"], serde_json::json!(["laptop"]));
+}
+
+#[tokio::test]
+async fn a_service_that_isnt_running_says_so() {
+    let free = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let (server, laptop) = pair(
+        &format!("[services.echo]\nconnect = \"{free}\""),
+        LAPTOPS_GET_ECHO,
+    )
+    .await;
+    let err = open(&laptop, &server, "echo")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("isn't running there"), "{err}");
+}
+
+#[tokio::test]
+async fn services_added_on_reload_are_offered() {
+    let echo = echo_server().await;
+    let (server, laptop) = pair("", LAPTOPS_GET_ECHO).await;
+    assert!(open(&laptop, &server, "echo").await.is_err());
+    let config = std::fs::read_to_string(server.path().join("config.toml")).unwrap();
+    reload(
+        &server,
+        &format!("{config}\n[services.echo]\nconnect = \"{echo}\"\n"),
+    )
+    .await;
+    let stream = open(&laptop, &server, "echo").await.unwrap();
+    assert_eq!(roundtrip(stream).await, b"ping");
+}

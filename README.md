@@ -35,6 +35,9 @@ network's key signs, so adding a machine doesn't mean editing every other machin
   run ssh themselves: `GREED_SSH=starmole-ssh`, `rsync -e starmole-ssh`, `GIT_SSH=starmole-ssh`.
 - `starmole forward` and `starmole socks`: local port forwards and a SOCKS5 proxy through a peer,
   one-off or always on.
+- Services: a machine offers things by name (`[services.grafana]`), and others open them with
+  `starmole open workstation/grafana`. The program behind a service can be told who's
+  connecting.
 - `starmole up`: a tun device with an IPv6 address per machine (and IPv4 if you want), so normal
   programs can reach peers. Peers can expose subnets behind them.
 - Invites: `starmole invite` on one machine, `starmole join` on the new one. Certificates renew
