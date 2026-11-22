@@ -52,6 +52,10 @@ pub enum Request {
     Install {
         text: String,
     },
+    /// Why `peer` turned this node away, if it did: asked after a stream to it failed.
+    WhyRefused {
+        peer: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +83,8 @@ pub enum Response {
     Installed {
         path: String,
     },
+    /// What to tell the user about being turned away.
+    Refused(String),
     Error(String),
 }
 

@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::cert::{self, RevocationList, Revocations};
+use crate::cert::{self, CertError, RevocationList, Revocations};
 use crate::framing::{read_frame, write_frame};
 use crate::guard::Admission;
 use crate::identity::{Credential, Trust};
@@ -40,6 +40,11 @@ use crate::sshcert::SshCa;
 pub const ALPN: &[u8] = b"starmole/cert/2";
 /// Members swapping every credential they hold and their revocation list.
 pub const SYNC_ALPN: &[u8] = b"starmole/certsync/3";
+
+/// A peer's reason for not taking this node's credential.
+#[derive(Debug, thiserror::Error)]
+#[error("peer refused: {0}")]
+pub struct Refused(pub String);
 
 /// Limit for a whole exchange, dial included.
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -262,10 +267,7 @@ impl Membership {
             }
             failed.remove(&peer);
         }
-        let result = tokio::time::timeout(TIMEOUT, self.exchange(peer))
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
-        match result {
+        match self.check(peer).await {
             Ok(()) => tracing::debug!(peer = %peer.fmt_short(), "learned certificate"),
             Err(e) => {
                 tracing::debug!(peer = %peer.fmt_short(), "no certificate exchange: {e:#}");
@@ -276,7 +278,16 @@ impl Membership {
                     .insert(peer, Instant::now());
             }
         }
+    }
+
+    /// Swaps credentials with `peer` now. Fails with [`Refused`] when the peer won't take this
+    /// node's credential.
+    pub async fn check(&self, peer: EndpointId) -> Result<()> {
+        let result = tokio::time::timeout(TIMEOUT, self.exchange(peer))
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
         self.save_if_changed();
+        result
     }
 
     /// Sets the issuer to sync with while this node doesn't know it as a member yet, as
@@ -488,7 +499,7 @@ impl Membership {
         conn.close(0u32.into(), b"done");
         let credential = match reply {
             Reply::Credential(credential) => *credential,
-            Reply::Refused(why) => bail!("peer refused: {why}"),
+            Reply::Refused(why) => return Err(Refused(why).into()),
         };
         let state = self.0.state.read().expect("membership lock poisoned");
         let state = state
@@ -522,10 +533,12 @@ impl Membership {
     fn answer(&self, peer: EndpointId, hello: Hello) -> Reply {
         let state = self.0.state.read().expect("membership lock poisoned");
         let Some((state, own)) = state.as_ref().and_then(|s| Some((s, s.own.as_ref()?))) else {
-            return Reply::Refused("no certificate here".into());
+            return Reply::Refused(
+                "it has no certificate itself, so only its [[peer]] entries get in".into(),
+            );
         };
         if hello.network != state.network {
-            return Reply::Refused("another network".into());
+            return Reply::Refused(refusal(&CertError::WrongNetwork));
         }
         match self
             .0
@@ -533,7 +546,7 @@ impl Membership {
             .insert(hello.credential, &state.trust(), &peer, cert::now())
         {
             Ok(_) => Reply::Credential(Box::new(own.clone())),
-            Err(e) => Reply::Refused(e.to_string()),
+            Err(e) => Reply::Refused(refusal(&e)),
         }
     }
 
@@ -566,6 +579,20 @@ impl Membership {
         self.merge(theirs);
         send.stopped().await?;
         Ok(())
+    }
+}
+
+/// Why a peer's credential was refused, as its owner should read it.
+fn refusal(e: &CertError) -> String {
+    match e {
+        CertError::Expired => "this machine's certificate has expired".into(),
+        CertError::NotYetValid => {
+            "this machine's certificate isn't valid yet; check its clock".into()
+        }
+        CertError::Revoked(_) => "this machine's certificate is revoked".into(),
+        CertError::RevokedKey(_) => "this machine's key is revoked".into(),
+        CertError::WrongNetwork => "this machine's certificate is for another network".into(),
+        other => format!("this machine's certificate doesn't check out: {other}"),
     }
 }
 

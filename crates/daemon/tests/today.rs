@@ -8,7 +8,7 @@ mod common;
 
 use std::net::SocketAddr;
 
-use common::{Net, Node, Setup, eventually_exec, exec_on, introduce, spawn};
+use common::{Net, Node, Setup, eventually_exec, exec_on, introduce, spawn, why_refused};
 use starmole_daemon::ipc::{self, Request, Response};
 use starmole_proto_fwd::connect_through;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -207,10 +207,8 @@ async fn machines_without_a_cert_are_turned_away() {
     .await;
     m.introduce(&stranger);
     for peer in [&m.home, &m.workstation, &m.mac] {
-        let refused = denied(exec_on(&stranger, &peer.id()).await);
-        assert!(
-            refused.contains("closed the stream before replying"),
-            "{refused}"
-        );
+        assert!(exec_on(&stranger, &peer.id()).await.is_err());
+        let why = why_refused(&stranger, &peer.id()).await;
+        assert!(why.contains("no valid certificate"), "{why}");
     }
 }

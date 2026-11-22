@@ -7,7 +7,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use iroh::protocol::Router;
 use starmole_core::config::{Config, ConfigDir};
@@ -487,8 +487,11 @@ async fn forward(socket: &Path, peer: String, spec: LocalForward) -> Result<()> 
         let (socket, peer, host) = (socket.to_path_buf(), peer.clone(), spec.host.clone());
         let port = spec.port;
         async move {
-            let stream = open_stream(&socket, peer, starmole_proto_fwd::ALPN).await?;
-            forward_connection(tcp, stream, &host, port).await
+            let result = async {
+                let stream = open_stream(&socket, peer.clone(), starmole_proto_fwd::ALPN).await?;
+                forward_connection(tcp, stream, &host, port).await
+            };
+            explain(&socket, &peer, result.await).await
         }
     })
     .await
@@ -502,7 +505,8 @@ async fn socks(socket: &Path, peer: String, listen: SocksListen) -> Result<()> {
     accept_until_interrupted(listener, |tcp| {
         let (socket, peer) = (socket.to_path_buf(), peer.clone());
         async move {
-            socks::serve_client(tcp, || open_stream(&socket, peer, starmole_proto_fwd::ALPN)).await
+            let opened = || open_stream(&socket, peer.clone(), starmole_proto_fwd::ALPN);
+            explain(&socket, &peer, socks::serve_client(tcp, opened).await).await
         }
     })
     .await
@@ -546,11 +550,14 @@ async fn shell(
     forward_agent: bool,
 ) -> Result<i32> {
     let forwards = client_forwards(forward_agent)?;
-    let (recv, send) = open_stream(socket, peer, starmole_proto_shell::ALPN)
-        .await?
-        .into_split();
-    let command = (!command.is_empty()).then_some(command);
-    starmole_proto_shell::client::run_terminal(recv, send, command, &forwards, user).await
+    let session = async {
+        let (recv, send) = open_stream(socket, peer.clone(), starmole_proto_shell::ALPN)
+            .await?
+            .into_split();
+        let command = (!command.is_empty()).then_some(command);
+        starmole_proto_shell::client::run_terminal(recv, send, command, &forwards, user).await
+    };
+    explain(socket, &peer, session.await).await
 }
 
 async fn exec(
@@ -563,17 +570,33 @@ async fn exec(
 ) -> Result<i32> {
     use starmole_proto_shell::exec;
     let forwards = client_forwards(forward_agent)?;
-    let (recv, send) = open_stream(socket, peer, exec::ALPN).await?.into_split();
-    exec::run(
-        recv,
-        send,
-        &exec::ExecRequest::new(command, forwards.forwards(), user),
-        &forwards,
-        stdin,
-        tokio::io::stdout(),
-        tokio::io::stderr(),
-    )
-    .await
+    let run = async {
+        let (recv, send) = open_stream(socket, peer.clone(), exec::ALPN)
+            .await?
+            .into_split();
+        exec::run(
+            recv,
+            send,
+            &exec::ExecRequest::new(command, forwards.forwards(), user),
+            &forwards,
+            stdin,
+            tokio::io::stdout(),
+            tokio::io::stderr(),
+        )
+        .await
+    };
+    explain(socket, &peer, run.await).await
+}
+
+/// `result`, or when it failed because `peer` turned this machine away, the daemon's
+/// explanation of why and what to do about it.
+async fn explain<T>(socket: &Path, peer: &str, result: Result<T>) -> Result<T> {
+    let Err(err) = result else { return result };
+    let request = Request::WhyRefused { peer: peer.into() };
+    match ipc::request(socket, &request).await {
+        Ok(Response::Refused(why)) => Err(anyhow!(why)),
+        _ => Err(err),
+    }
 }
 
 /// Lets SIGPIPE end the process, as it does other command-line tools, so `starmole status | head`

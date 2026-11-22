@@ -3,7 +3,9 @@
 
 mod common;
 
-use common::{Net, Node, Setup, eventually_exec, exec_on, introduce, reload, spawn, start};
+use common::{
+    Net, Node, Setup, eventually_exec, exec_on, introduce, reload, spawn, start, why_refused,
+};
 use starmole_core::testing::loopback_addr;
 use starmole_daemon::ipc::{Request, Response};
 use starmole_proto_shell::channels::ClientForwards;
@@ -52,6 +54,8 @@ async fn peer_without_cert_is_rejected() {
     let stranger = start(&net, None, "").await;
     introduce(&stranger, &server);
     assert!(exec_on(&stranger, &server.id()).await.is_err());
+    let why = why_refused(&stranger, &server.id()).await;
+    assert!(why.contains("no valid certificate"), "{why}");
 }
 
 #[tokio::test]
@@ -67,6 +71,39 @@ async fn cert_from_another_network_is_rejected() {
     let intruder = start(&net, Some(&|k| other.sign(k, &["laptop"])), "").await;
     introduce(&intruder, &server);
     assert!(exec_on(&intruder, &server.id()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_machine_in_another_network_is_told_so() {
+    let (net, other) = (Net::new(), Net::new());
+    let server = start(
+        &net,
+        Some(&|k| net.sign(k, &["server"])),
+        SERVER_ALLOWS_LAPTOPS,
+    )
+    .await;
+    let intruder = start(&other, Some(&|k| other.sign(k, &["laptop"])), "").await;
+    introduce(&intruder, &server);
+    introduce(&server, &intruder);
+    assert!(exec_on(&intruder, &server.id()).await.is_err());
+    let why = why_refused(&intruder, &server.id()).await;
+    assert!(why.contains("another network"), "{why}");
+}
+
+#[tokio::test]
+async fn a_machine_that_was_let_in_is_not_told_it_was_turned_away() {
+    let net = Net::new();
+    let server = start(
+        &net,
+        Some(&|k| net.sign(k, &["server"])),
+        SERVER_ALLOWS_LAPTOPS,
+    )
+    .await;
+    let laptop = start(&net, Some(&|k| net.sign(k, &["laptop"])), "").await;
+    introduce(&laptop, &server);
+    exec_on(&laptop, &server.id()).await.unwrap();
+    let request = Request::WhyRefused { peer: server.id() };
+    assert_eq!(laptop.request(&request).await.unwrap(), Response::Done);
 }
 
 #[tokio::test]

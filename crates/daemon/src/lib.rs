@@ -17,7 +17,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
-    ConnectOptions, Connection, QuicTransportConfig, RecvStream, SendStream, WeakConnectionHandle,
+    ConnectOptions, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream,
+    WeakConnectionHandle,
 };
 use iroh::protocol::{DynProtocolHandler, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
@@ -497,6 +498,14 @@ impl Inner {
                     path: path.display().to_string(),
                 })
             }
+            Request::WhyRefused { peer } => {
+                let node = self.resolve(&peer)?;
+                if self.turned_away(node) {
+                    Ok(Response::Refused(self.why_refused(&peer, node).await))
+                } else {
+                    Ok(Response::Done)
+                }
+            }
         }
     }
 
@@ -617,6 +626,63 @@ impl Inner {
     ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
         let conn = self.connection(self.resolve(peer)?, alpn).await?;
         Ok(conn.open_bi().await?)
+    }
+
+    /// Whether `peer` closed a connection from this node because it isn't let in. Tun
+    /// connections are left out: they're closed the same way when only the tun cap is
+    /// missing.
+    fn turned_away(&self, peer: EndpointId) -> bool {
+        let conns = self.conns.lock().expect("conns lock poisoned");
+        conns.iter().any(|((node, alpn), conn)| {
+            *node == peer
+                && alpn != starmole_proto_tun::ALPN
+                && matches!(
+                    conn.close_reason(),
+                    Some(ConnectionError::ApplicationClosed(close))
+                        if close.error_code == CLOSE_NOT_ALLOWED.into()
+                )
+        })
+    }
+
+    /// Why `peer` turned this node away, and what to do about it: from this node's own state
+    /// when that explains it, else by swapping certificates with `peer` again.
+    async fn why_refused(&self, name: &str, peer: EndpointId) -> String {
+        if self.membership.own().is_none() {
+            let config = self.config.read().expect("config lock poisoned");
+            return if config.network.id.is_none() {
+                format!(
+                    "{name} turned this machine away: it isn't in a network. Join one with \
+                     `starmole join <invite>`, or ask {name}'s owner to add this machine as a \
+                     [[peer]] (`starmole id` prints its id)."
+                )
+            } else {
+                let get_one = if config.credential.helper.is_some() {
+                    "Get a new one with `starmole login`."
+                } else {
+                    "Get a new one with an invite: `starmole join <invite>`."
+                };
+                format!(
+                    "{name} turned this machine away: this machine has no valid certificate. \
+                     `starmole cert show` says why. {get_one}"
+                )
+            };
+        }
+        match self.membership.check(peer).await {
+            Ok(()) => format!(
+                "{name} turned this machine away, but has taken its certificate now. Try again."
+            ),
+            Err(e) => match e.downcast_ref::<membership::Refused>() {
+                Some(membership::Refused(why)) => {
+                    // The peer chose this text: keep it short and free of terminal escapes.
+                    let why: String = why.chars().filter(|c| !c.is_control()).take(200).collect();
+                    format!(
+                        "{name} turned this machine away: {why}. `starmole cert show` shows this \
+                         machine's certificate."
+                    )
+                }
+                None => format!("{name} turned this machine away (not allowed)."),
+            },
+        }
     }
 
     /// A new `starmole/fwd/1` stream to `peer`.
@@ -839,7 +905,8 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
         | Request::Revoke { .. }
         | Request::Join { .. }
         | Request::Log { .. }
-        | Request::Install { .. } => false,
+        | Request::Install { .. }
+        | Request::WhyRefused { .. } => false,
     };
     looks_only
         || uid == 0

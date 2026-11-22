@@ -225,3 +225,12 @@ pub async fn reload(node: &Node, config: &str) {
         Response::Reloaded
     );
 }
+
+/// What `node`'s daemon tells its user about being turned away by `peer`.
+pub async fn why_refused(node: &Node, peer: &str) -> String {
+    let request = Request::WhyRefused { peer: peer.into() };
+    match node.request(&request).await.unwrap() {
+        Response::Refused(why) => why,
+        other => panic!("not turned away: {other:?}"),
+    }
+}

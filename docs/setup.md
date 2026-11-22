@@ -448,6 +448,19 @@ All machines in a network need the same settings to find each other.
 
 ## When something doesn't work
 
+When a machine turns yours away, `starmole shell`, `exec`, `forward` and `socks` say why and
+what to do, for example:
+
+```text
+workstation turned this machine away: this machine's key is revoked. `starmole cert show`
+shows this machine's certificate.
+```
+
+When your own machine can tell what's wrong, such as having no certificate at all, it
+says so. Otherwise it asks the machine that said no, which answers with its reason: an
+expired or revoked certificate, one for another network, or one it has no reason to
+trust.
+
 - `starmole status` on both machines: is the peer connected, and over which path?
 - `starmole ping workstation` shows the round trip and whether it's direct or relayed.
 - `starmole netcheck` reports the NAT type, public addresses and relay latency.

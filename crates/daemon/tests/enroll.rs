@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Net, Node, Setup, exec_on, introduce, restart, spawn};
+use common::{Net, Node, Setup, exec_on, introduce, restart, spawn, why_refused};
 use starmole_core::cert::{Chain, Member};
 use starmole_core::config::Config;
 use starmole_core::enroll::InviteSpec;
@@ -267,6 +267,8 @@ async fn revoked_node_is_dropped_by_every_member() {
     .await;
     // And work can't get back in with its revoked certificate.
     assert!(ping(&work, &home.id()).await.is_err());
+    let why = why_refused(&work, &home.id()).await;
+    assert!(why.contains("revoked"), "{why}");
 }
 
 #[tokio::test]
