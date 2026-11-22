@@ -131,8 +131,8 @@ impl Inner {
     }
 
     /// Renews with this node's own issuer if it has one and it can, or else with the
-    /// configured `[network] issuer`. A delegated issuer can't renew its own cert when
-    /// that cert claims more than its limits allow; the network key's holder can.
+    /// configured `[network] issuer`. An issuer only renews certs it signed, so a delegated
+    /// issuer's own cert, signed by the network key, is renewed by the key's holder.
     async fn renew(&self, network: NetworkId, chain: Chain) -> Result<()> {
         let me = self.endpoint.id();
         let local = self

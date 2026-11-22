@@ -385,7 +385,13 @@ impl Issuer {
 
     /// Re-signs a node's certificate with the claims on record for its name. A valid
     /// certificate for a name with no record (signed by hand) creates the record.
+    ///
+    /// Only certificates this issuer signed are renewed. Others, like the short ones an auth
+    /// service hands out after a sign-in, would otherwise last forever.
     pub fn renew(&self, node: EndpointId, chain: &Chain, now: u64) -> Result<Chain> {
+        if chain.member.body.issuer != self.key.public() {
+            bail!("this issuer only renews certificates it signed itself");
+        }
         let mut state = self.lock();
         let member = chain
             .verify(&self.network, &node, now, &state.revoked(self.network))?
@@ -1100,6 +1106,40 @@ mod tests {
             .add_auth(node(), vec!["ssh".into()], IssuerLimits::default(), DAY, 0)
             .unwrap_err();
         assert!(err.to_string().contains("network key"), "{err}");
+    }
+
+    #[test]
+    fn issuers_only_renew_what_they_signed() {
+        let (root_dir, delegated_dir) =
+            (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = issuer(&root_dir);
+        let key = SecretKey::generate();
+        let limits = IssuerLimits {
+            max_ttl: DAY,
+            tags: vec!["server".into()],
+            ..IssuerLimits::default()
+        };
+        let body = CertBody::new(
+            root.network(),
+            root.key.public(),
+            key.public(),
+            0,
+            DAY,
+            Claims::Issuer(limits),
+        );
+        let cert = Cert::sign(body, &root.key).unwrap();
+        let other = Issuer::delegated(key, cert, delegated_dir.path().join("issuer"), 0).unwrap();
+
+        let n = node();
+        let invite = other.invite(spec("a"), addr(), 0).unwrap();
+        let chain = other.redeem(n, &invite.secret, 0).unwrap();
+        let err = root.renew(n, &chain, 60).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("only renews certificates it signed"),
+            "{err}"
+        );
+        assert!(other.renew(n, &chain, 60).is_ok());
     }
 
     #[test]

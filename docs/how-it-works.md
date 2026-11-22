@@ -136,7 +136,9 @@ of the new machine never moves, and the token can't be edited to ask for more.
 
 Renewal uses the same protocol: a machine with a valid certificate asks its issuer for a
 new one at two thirds of the lifetime, and gets the claims on record for its name. An
-expired certificate can't be renewed; that machine needs a new invite.
+expired certificate can't be renewed; that machine needs a new invite. An issuer only
+renews certificates it signed itself, so a short certificate from one issuer can't be
+turned into a long one by another.
 
 ## Revocation
 
