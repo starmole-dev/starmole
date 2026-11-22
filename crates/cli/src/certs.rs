@@ -258,20 +258,16 @@ pub async fn auth_add(socket: &Path, args: AuthAddArgs) -> Result<()> {
 
 /// Sends `request` and prints the network policy that comes back.
 pub async fn show_policy(socket: &Path, request: Request) -> Result<()> {
-    let policy = match ipc::request(socket, &request).await? {
-        Response::Policy(Some(policy)) => policy,
-        Response::Policy(None) => {
-            println!("no network policy yet");
-            return Ok(());
-        }
+    let auth = match ipc::request(socket, &request).await? {
+        Response::Policy(policy) => policy.map(|policy| policy.body.auth).unwrap_or_default(),
         other => bail!("unexpected response: {other:?}"),
     };
-    println!("network policy version {}", policy.body.version);
-    if policy.body.auth.is_empty() {
+    if auth.is_empty() {
         println!("no auth services");
     }
-    for service in &policy.body.auth {
-        println!("\nauth service, takes {}", service.kinds.join(", "));
+    for (i, service) in auth.iter().enumerate() {
+        let gap = if i == 0 { "" } else { "\n" };
+        println!("{gap}auth service, takes {}", service.kinds.join(", "));
         print!("{}", describe_issuer(&service.cert));
     }
     Ok(())

@@ -472,6 +472,56 @@ A few things to know:
   rather than ones your jump host also accepts.
 - A machine with both a starmole certificate and an SSH one uses the starmole one.
 
+## Signing in at an auth service
+
+Trusting a CA on every machine works for a few machines. Past that, it's easier to have one
+machine check SSH certificates and hand out short starmole certificates in return: an auth
+service. The other machines only need to trust the network key, as before, and the rules
+match users and groups instead of principals.
+
+On home, which holds the network key, make the workstation an auth service that may hand
+out users and the groups `alice` and `eng`, for up to 12 hours:
+
+```bash
+starmole net auth add workstation --kinds ssh --users --groups alice,eng --max-ttl 12h
+```
+
+On the workstation, point it at the CA:
+
+```toml
+[exchange.verifiers]
+ssh = "starmole-verify-ssh --ca /etc/starmole/user_ca.pub"
+```
+
+`starmole-verify-ssh` comes with starmole. It accepts an SSH certificate for the key signing
+in, from one of the CAs in the file, and turns its principals into groups, the first one
+also the user. The starmole certificate lasts no longer than the SSH one.
+
+On the laptop, keep the same `[credential] helper` as above and run `starmole login`. It
+finds the auth service in the network policy, sends the SSH certificate from the helper as
+the proof, and installs the certificate it gets back:
+
+```console
+$ starmole login
+Complete the login via your OIDC provider. Launching browser to: …
+cert      3f0c9a1d7e2b4c58a6e1f0b2d9c4a7e3
+network   9a41c7f2b0e6d3a8c5f1b7e4d2a9c6f3b8e5d1a7c4f2b9e6d3a8c5f1b7e4d2a9
+node      c07e4b1d9a2f6e8b3d5c1a7f4e9b2d6c8a3f5e1b7d9c2a4f6e8b1d3c5a7f9e2b
+name      laptop
+groups    alice, eng
+user      alice
+signed by issuer 51f8a2c9e3 (8d2e4f6a1c3b5d7e9f0a2c4e6b8d0f1a)
+expires   in 9h 59m
+installed /home/alice/.config/starmole/cert
+```
+
+The laptop keeps its name, and its tags if the auth service may hand them out (`--tags` on
+`net auth add`); the user and groups come from the sign-in. A certificate from a
+sign-in isn't renewed. When it runs out, `starmole login` again.
+
+An auth service can check other kinds of proof with other programs. How to write one is in
+[Extending starmole](extending.md#the-exchange).
+
 ## Using your own relay and lookup servers
 
 By default machines publish their addresses to n0's public DNS service and use n0's

@@ -19,6 +19,8 @@ rustPlatform.buildRustPackage {
   cargoBuildFlags = [
     "-p"
     "starmole-cli"
+    "-p"
+    "starmole-verify-ssh"
   ];
 
   # The tests need network namespaces, ptys and local accounts the build sandbox doesn't have.
