@@ -150,6 +150,9 @@ pub struct Config {
     /// What this machine offers peers by name, under `[services.<name>]`.
     #[serde(default)]
     pub services: BTreeMap<String, Service>,
+    /// Signing machines in, when this machine is an auth service.
+    #[serde(default)]
+    pub exchange: ExchangeConfig,
 }
 
 impl Config {
@@ -484,6 +487,57 @@ impl TryFrom<String> for CapName {
             },
         })
     }
+}
+
+/// `30d`, `12h`, `15m`, `45s` or plain seconds.
+pub fn parse_duration(text: &str) -> Result<u64, String> {
+    let (number, unit) = match text.char_indices().last() {
+        Some((i, c)) if c.is_ascii_alphabetic() => (&text[..i], Some(c)),
+        _ => (text, None),
+    };
+    let n: u64 = number
+        .parse()
+        .map_err(|_| format!("not a duration: {text:?} (try 30d, 12h, 15m)"))?;
+    let scale = match unit {
+        None | Some('s') => 1,
+        Some('m') => 60,
+        Some('h') => 3_600,
+        Some('d') => 86_400,
+        Some(other) => return Err(format!("unknown unit {other:?} (use d, h, m or s)")),
+    };
+    n.checked_mul(scale)
+        .filter(|&secs| secs > 0)
+        .ok_or_else(|| format!("duration out of range: {text:?}"))
+}
+
+/// Signing machines in, on an auth service: `[exchange]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExchangeConfig {
+    /// Longest certificate a sign-in gets, in seconds.
+    #[serde(default = "default_exchange_ttl", deserialize_with = "duration")]
+    pub ttl: u64,
+    /// The command that checks each kind of proof, by kind.
+    #[serde(default)]
+    pub verifiers: BTreeMap<String, String>,
+}
+
+impl Default for ExchangeConfig {
+    fn default() -> Self {
+        Self {
+            ttl: default_exchange_ttl(),
+            verifiers: BTreeMap::new(),
+        }
+    }
+}
+
+fn default_exchange_ttl() -> u64 {
+    12 * 3_600
+}
+
+fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    parse_duration(&text).map_err(serde::de::Error::custom)
 }
 
 /// Whether `name` works as a peer or service name: letters, digits, -, _ and ..
@@ -956,6 +1010,39 @@ mod tests {
         assert!(Config::parse(&format!("{peer}socks = \"x\"")).is_err());
         assert!(Config::parse("[expose]\nforward = [\"localhost:22\"]").is_err());
         assert!(Config::parse("[expose]\nnope = []").is_err());
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("30d"), Ok(30 * 86_400));
+        assert_eq!(parse_duration("12h"), Ok(12 * 3_600));
+        assert_eq!(parse_duration("15m"), Ok(900));
+        assert_eq!(parse_duration("45s"), Ok(45));
+        assert_eq!(parse_duration("3600"), Ok(3600));
+        for bad in [
+            "",
+            "d",
+            "0",
+            "0d",
+            "1w",
+            "-1d",
+            "1.5h",
+            "99999999999999999999d",
+        ] {
+            assert!(parse_duration(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn exchange_settings_parse() {
+        assert_eq!(Config::parse("").unwrap().exchange.ttl, 12 * 3_600);
+        let c = Config::parse(
+            "[exchange]\nttl = \"4h\"\n[exchange.verifiers]\nssh = \"verify --ca x\"",
+        )
+        .unwrap();
+        assert_eq!(c.exchange.ttl, 4 * 3_600);
+        assert_eq!(c.exchange.verifiers["ssh"], "verify --ca x");
+        assert!(Config::parse("[exchange]\nttl = \"soon\"").is_err());
     }
 
     #[test]

@@ -453,6 +453,9 @@ impl Issuer {
         now: u64,
     ) -> Result<NetworkPolicy> {
         self.need_network_key("adding an auth service")?;
+        if kinds.is_empty() {
+            bail!("an auth service needs at least one kind of proof");
+        }
         let body = CertBody::new(
             self.network,
             self.key.public(),

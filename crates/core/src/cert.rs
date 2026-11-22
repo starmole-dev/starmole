@@ -332,6 +332,21 @@ impl Chain {
 }
 
 impl IssuerLimits {
+    /// `member` with whatever these limits don't allow taken out.
+    pub fn cut(&self, mut member: Member) -> Member {
+        let in_nets = |net: &IpNet| self.nets.iter().any(|allowed| allowed.contains(net));
+        member.tags.retain(|tag| matches_any(&self.tags, tag));
+        member
+            .groups
+            .retain(|group| matches_any(&self.groups, group));
+        member.user = member.user.filter(|_| self.users);
+        member.ipv4 = member
+            .ipv4
+            .filter(|ip| in_nets(&IpNet::from(IpAddr::V4(*ip))));
+        member.routes.retain(in_nets);
+        member
+    }
+
     fn allow(&self, cert: &Cert, member: &Member) -> Result<(), CertError> {
         let beyond = |what: String| Err(CertError::BeyondIssuer(what));
         let ttl = cert.body.not_after.saturating_sub(cert.body.not_before);
@@ -904,6 +919,33 @@ mod tests {
                 "{junk:?}"
             );
         }
+    }
+
+    #[test]
+    fn cutting_to_limits_leaves_only_what_they_allow() {
+        let member = Member {
+            name: "laptop".into(),
+            tags: vec!["server-1".into(), "admin".into()],
+            user: Some("alice".into()),
+            groups: vec!["ops".into(), "root".into()],
+            ipv4: Some("10.0.0.1".parse().unwrap()),
+            routes: vec![
+                "100.64.1.0/24".parse().unwrap(),
+                "10.0.0.0/8".parse().unwrap(),
+            ],
+        };
+        let cut = limits().cut(member.clone());
+        assert_eq!(cut.name, "laptop");
+        assert_eq!(cut.tags, ["server-1"]);
+        assert_eq!(cut.groups, ["ops"]);
+        assert_eq!(cut.user.as_deref(), Some("alice"));
+        assert_eq!(cut.ipv4, None);
+        assert_eq!(cut.routes, ["100.64.1.0/24".parse::<IpNet>().unwrap()]);
+        let no_users = IssuerLimits {
+            users: false,
+            ..limits()
+        };
+        assert_eq!(no_users.cut(member).user, None);
     }
 
     #[test]

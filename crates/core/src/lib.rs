@@ -8,6 +8,7 @@ pub mod congestion;
 pub mod echo;
 pub mod endpoint;
 pub mod enroll;
+pub mod exchange;
 pub mod forward;
 pub mod framing;
 pub mod guard;

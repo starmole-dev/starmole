@@ -19,6 +19,8 @@
 //! | `service.close` | `service`, `up`, `down` |
 //! | `enroll.issued` | `name` |
 //! | `enroll.refused` | `reason` |
+//! | `exchange.issued` | `kind`, `name` |
+//! | `exchange.refused` | `kind`, `reason` |
 
 /// The tracing target of connection log events.
 pub const TARGET: &str = "starmole::audit";

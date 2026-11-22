@@ -32,7 +32,7 @@ that.
 
 ## The seams
 
-Six places where something can plug in. The first two exist today.
+Six places where something can plug in. The first three exist today.
 
 ### 1. Getting this node's credential
 
@@ -66,17 +66,17 @@ data, so it can treat people differently without any login of its own. See
 A program can also be a whole node and serve protocols of its own; see
 [Building on starmole](library.md).
 
-### 3. Trading proof for a certificate (planned)
+### 3. Trading proof for a certificate
 
 A machine joins with a bare certificate, or none, and can't do anything: no rule matches it.
-To get access it goes to an issuer on the network, shows it something (a sign-in at your
+To get access it goes to an auth service on the network, shows it something (a sign-in at your
 identity provider, an SSH certificate, a passkey, someone's approval) and gets a short-lived
 certificate back with the groups that proof is worth. From then on every machine checks
 that certificate like any other, offline.
 
-The issuer runs a verifier for each kind of proof. That keeps OIDC, passkeys and whatever
-else comes along on the issuers, which are few, while the other machines keep checking one
-kind of certificate. The issuer only has to be up when someone signs in. See
+The auth service runs a verifier for each kind of proof. That keeps OIDC, passkeys and
+whatever else comes along on the auth services, which are few, while the other machines keep
+checking one kind of certificate. The auth service only has to be up when someone signs in. See
 [the exchange](#the-exchange) below.
 
 Machines that should work without an issuer can still trust an SSH CA directly with
@@ -105,70 +105,80 @@ takes signed policy at all.
 
 ## The exchange
 
-How seam 3 would work. Nothing here is built yet.
+How seam 3 works.
 
-### On the issuer
+### Naming an auth service
 
-A machine holding the network key or an issuer certificate serves `starmole/exchange/1` when
-it has verifiers configured:
+On the machine holding the network key:
+
+```bash
+starmole net auth add auth --kinds ssh --groups 'eng,oncall' --users --max-ttl 12h
+```
+
+That signs `auth` an issuer certificate with those limits and puts it in the network policy,
+which every machine has within seconds. `starmole net auth list` shows the auth services and
+what each may sign. `starmole net auth remove auth` takes one out and revokes its issuer
+certificate, so what it signed stops working too.
+
+### On the auth service
+
+It needs a verifier for each kind it takes:
 
 ```toml
 [exchange]
-ttl = "10h"
+ttl = "12h"     # the longest certificate a sign-in gets; 12h is the default
 
 [exchange.verifiers]
-oidc = "starmole-verify-oidc --issuer https://sso.example.com/realms/eng --audience starmole"
-ssh = "builtin"
+ssh = "starmole-verify-ssh --ca /etc/starmole/user_ca.pub"
 ```
 
-`starmole-verify-oidc` and `oidc-device-login` below are made-up names for programs that would
-sit next to starmole.
+Anyone may connect, the way anyone may redeem an invite; the proof is what counts. The
+certificate is always for the key that connected.
 
-Anyone may connect, the way anyone may redeem an invite; the proof is what counts. A
-request carries the network id, the kind of proof and the proof itself. The asker's node id
-comes from the connection, so the certificate can only ever be for the key that asked.
+A verifier is any program. It gets `{"proof": "..."}` as its first line on stdin, and
+`STARMOLE_PEER` (the node id signing in), `STARMOLE_NETWORK` and `STARMOLE_KIND` in its
+environment. It answers with one JSON object per line:
 
-The issuer runs the verifier for that kind with the proof on stdin and `STARMOLE_PEER` (the
-asker's node id) in its environment. The verifier prints what the proof is worth, as JSON:
+| Line | Meaning |
+|---|---|
+| `{"show": "Sign in at https://sso.example.com/device with code WDJB-MJHT"}` | shown to the person signing in |
+| `{"ask": {"text": "One-time code", "secret": true}}` | asked of them; the answer comes back on stdin as `{"answer": "492817"}` |
+| `{"claims": {"user": "alice", "groups": ["eng"], "ttl": 3600}}` | the proof checks out |
+| `{"refuse": "not in the eng team"}` | it doesn't |
 
-```json
-{ "name": "alice-laptop", "user": "alice", "groups": ["eng", "oncall"], "ttl": 36000 }
-```
+`claims` may have `user`, `groups`, `tags` and `ttl` (seconds). The auth service
+keeps the name, tags and addresses of the machine's current certificate, adds the claims,
+cuts the result down to what its issuer certificate allows and to `[exchange] ttl`, and
+signs. A device-flow sign-in at an identity provider is a verifier that shows a URL and
+waits; one that checks a password and a one-time code asks twice. Either way the program
+runs on the auth service, so the machines signing in need nothing but `starmole login`.
 
-or exits non-zero to refuse. The issuer then signs a member certificate for the asker with
-those claims, cut down to what its own issuer certificate allows and to `[exchange] ttl`.
-Every exchange shows up in `starmole log` as `exchange.issued` or `exchange.refused`, with the
-kind and who it was for.
-
-A verifier is a program like the credential helper, so checking Keycloak tokens, GitHub
-sign-ins or approvals in a chat channel are separate programs, not part of starmole.
+Every sign-in shows up in `starmole log` as `exchange.issued` or `exchange.refused`, with
+the kind and the name or reason. At most 16 run at once.
 
 ### On the machine signing in
 
-`starmole login` gets the proof from a command and sends it to `[network] issuer`:
-
-```toml
-[credential]
-exchange = { kind = "oidc", proof = "oidc-device-login --client starmole" }
+```console
+$ starmole login
 ```
 
-It installs the certificate it gets back, the same as one from `starmole cert install`.
+It finds the auth service in the network policy. If `[credential] helper` is set, its
+output is the proof, so an SSH certificate from Vault or step-ca goes straight to an auth
+service that takes `ssh`. `--with oidc` picks a kind when there are several.
+
+A certificate from a sign-in isn't renewed. When it runs out, sign in again.
 
 ### What I still need to decide
 
 - Proof that isn't bound to the key. An SSH certificate names the key it's for. An OIDC
-  token usually doesn't, so a stolen token would get the thief a certificate for their own
-  key until it expires. Short token lifetimes and a starmole-only audience help; putting the node
-  id in the token's `nonce`, where the identity provider allows it, fixes it.
-- Renewal. Certificates from an exchange shouldn't renew themselves the way invited ones do,
-  or ten hours of access would never end. They'd be marked as exchanged, and running out
-  means signing in again.
+  token a machine brings usually doesn't, so a stolen token would get the thief a
+  certificate. A verifier that runs the device flow itself avoids that, since the token
+  never leaves the auth service.
+- Quiet renewal while the identity provider session lasts, so signing in happens once a day
+  rather than once per certificate.
 - Tighter limits. An issuer certificate says whether its holder may name users at all, not
-  which ones. For an exchange that a third party runs, it should be able to say "users ending
-  in @example.com" or "only group contractors".
-- One-time access. A certificate that lasts fifteen minutes gets close. Real one-time access
-  would need the machine being reached to remember what it has already let in, and that's
-  for later.
+  which ones, like "users ending in @example.com".
+
 
 ### A hosted exchange
 

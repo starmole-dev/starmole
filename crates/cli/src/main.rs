@@ -74,8 +74,12 @@ enum Command {
         /// The invite, or - for stdin
         token: String,
     },
-    /// Get this node a credential from `[credential] helper` and install it
-    Login,
+    /// Sign in at the network's auth service, or get a credential from `[credential] helper`
+    Login {
+        /// The kind of proof to sign in with, when the auth service takes several
+        #[arg(long)]
+        with: Option<String>,
+    },
     /// This node's certificate
     Cert {
         #[command(subcommand)]
@@ -150,7 +154,7 @@ enum Command {
         #[arg(long)]
         peer: Option<String>,
         /// Only entries newer than this: 30m, 12h, 7d
-        #[arg(long, value_parser = certs::parse_duration)]
+        #[arg(long, value_parser = starmole_core::config::parse_duration)]
         since: Option<u64>,
         /// Most entries to show
         #[arg(short = 'n', long, default_value_t = 50)]
@@ -301,7 +305,7 @@ async fn main() -> Result<()> {
             AuthCommand::List => certs::show_policy(&socket, Request::Policy).await,
         },
         Command::Cert { command } => certs::run(&dir, &socket, command).await,
-        Command::Login => certs::login(&dir, &socket).await,
+        Command::Login { with } => certs::login(&dir, &socket, with).await,
         Command::Invite(args) => certs::invite(&socket, args).await,
         Command::Join { token } => certs::join(&socket, &token).await,
         Command::Revoke { node } => certs::revoke(&socket, &node).await,

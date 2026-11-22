@@ -10,8 +10,9 @@ use clap::{Args, Subcommand};
 use ipnet::IpNet;
 use starmole::ipc::{self, Request, Response};
 use starmole_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member, Revocations};
-use starmole_core::config::ConfigDir;
+use starmole_core::config::{ConfigDir, parse_duration};
 use starmole_core::enroll::InviteSpec;
+use starmole_core::exchange::{self, Hello};
 use starmole_core::install::{self, Installed};
 use starmole_core::network::NetworkId;
 use starmole_core::sshcert::{SshCert, openssh_public_key};
@@ -307,19 +308,119 @@ pub async fn run(dir: &ConfigDir, socket: &Path, command: CertCommand) -> Result
 }
 
 /// Runs `[credential] helper` and installs the credential it prints.
-pub async fn login(dir: &ConfigDir, socket: &Path) -> Result<()> {
-    let helper = match dir.load_config()?.credential.helper {
-        Some(helper) => helper,
-        // Someone next to a system daemon may have no config of their own.
-        None => ConfigDir::system()
+pub async fn login(dir: &ConfigDir, socket: &Path, with: Option<String>) -> Result<()> {
+    // Someone next to a system daemon may have no config of their own.
+    let helper = dir.load_config()?.credential.helper.or_else(|| {
+        ConfigDir::system()
             .load_config()
             .ok()
             .and_then(|system| system.credential.helper)
-            .context("no [credential] helper in config.toml")?,
-    };
+    });
     let node = super::this_node(dir, socket).await?;
-    let text = run_helper(&helper, &node.id, node.network).await?;
-    install_text(dir, socket, &node, &text).await
+    let proof = match &helper {
+        Some(helper) => run_helper(helper, &node.id, node.network).await?,
+        None => String::new(),
+    };
+    let policy = match ipc::request(socket, &Request::Policy).await {
+        Ok(Response::Policy(policy)) => policy,
+        _ => None,
+    };
+    let services = policy.iter().flat_map(|policy| &policy.body.auth);
+    let mut services = services.filter(|s| with.as_ref().is_none_or(|kind| s.kinds.contains(kind)));
+    let Some(service) = services.next() else {
+        if let Some(kind) = with {
+            bail!("no auth service in this network takes {kind} proofs");
+        }
+        if helper.is_none() {
+            bail!(
+                "nothing to sign in with: this network has no auth service, and there's no [credential] helper in config.toml"
+            );
+        }
+        return install_text(dir, socket, &node, &proof).await;
+    };
+    let ssh = SshCert::looks_like(&proof) && service.kinds.iter().any(|kind| kind == "ssh");
+    let kind = match with {
+        Some(kind) => kind,
+        None if ssh => "ssh".to_string(),
+        None => service
+            .kinds
+            .first()
+            .context("the auth service takes no kinds of proof")?
+            .clone(),
+    };
+    let network = node
+        .network
+        .context("set [network] id in config.toml first")?;
+    let request = Request::OpenStream {
+        peer: service.node.to_string(),
+        alpn: exchange::ALPN.to_vec(),
+    };
+    let mut stream = match ipc::call(socket, &request).await? {
+        (Response::StreamOpened, stream) => stream,
+        (other, _) => bail!("couldn't reach the auth service: {other:?}"),
+    };
+    let hello = Hello {
+        network,
+        kind,
+        proof,
+    };
+    let chain = exchange::sign_in(
+        &mut stream,
+        &hello,
+        |text| eprintln!("{}", printable(text)),
+        prompt,
+    )
+    .await?;
+    install_text(dir, socket, &node, &chain.to_text()).await
+}
+
+/// `text` without control characters, which could move the cursor or worse.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
+}
+
+/// Asks `question` on the terminal and reads the answer, without echoing it when `secret`.
+fn prompt(question: &str, secret: bool) -> Result<String> {
+    use std::io::Write;
+    eprint!("{}: ", printable(question));
+    std::io::stderr().flush()?;
+    let _echo_off = secret.then(EchoOff::new).transpose()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if secret {
+        eprintln!();
+    }
+    Ok(answer.trim_end_matches(['\r', '\n']).to_string())
+}
+
+/// Turns off echo on the terminal until dropped.
+struct EchoOff(libc::termios);
+
+impl EchoOff {
+    fn new() -> Result<Self> {
+        // SAFETY: termios is plain data, filled in by tcgetattr before it's used.
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: stdin's descriptor and a valid termios pointer.
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut saved) } != 0 {
+            bail!("stdin isn't a terminal, so a secret can't be asked for");
+        }
+        let mut quiet = saved;
+        quiet.c_lflag &= !libc::ECHO;
+        // SAFETY: as above.
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &quiet) } != 0 {
+            bail!("couldn't turn off echo for a secret");
+        }
+        Ok(Self(saved))
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        // SAFETY: restores what tcgetattr returned.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0) };
+    }
 }
 
 /// Installs the credential in `text` here when this node's identity is at hand, otherwise
@@ -552,27 +653,6 @@ pub(crate) fn human(secs: u64) -> String {
     }
 }
 
-/// `30d`, `12h`, `15m`, `45s` or plain seconds.
-pub(crate) fn parse_duration(text: &str) -> Result<u64, String> {
-    let (number, unit) = match text.char_indices().last() {
-        Some((i, c)) if c.is_ascii_alphabetic() => (&text[..i], Some(c)),
-        _ => (text, None),
-    };
-    let n: u64 = number
-        .parse()
-        .map_err(|_| format!("not a duration: {text:?} (try 30d, 12h, 15m)"))?;
-    let scale = match unit {
-        None | Some('s') => 1,
-        Some('m') => 60,
-        Some('h') => 3_600,
-        Some('d') => 86_400,
-        Some(other) => return Err(format!("unknown unit {other:?} (use d, h, m or s)")),
-    };
-    n.checked_mul(scale)
-        .filter(|&secs| secs > 0)
-        .ok_or_else(|| format!("duration out of range: {text:?}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,27 +673,6 @@ mod tests {
         assert!(failed.unwrap_err().to_string().contains("failed"));
         let silent = run_helper("true", &node, None).await;
         assert!(silent.unwrap_err().to_string().contains("nothing"));
-    }
-
-    #[test]
-    fn durations() {
-        assert_eq!(parse_duration("30d"), Ok(30 * 86_400));
-        assert_eq!(parse_duration("12h"), Ok(12 * 3_600));
-        assert_eq!(parse_duration("15m"), Ok(900));
-        assert_eq!(parse_duration("45s"), Ok(45));
-        assert_eq!(parse_duration("3600"), Ok(3600));
-        for bad in [
-            "",
-            "d",
-            "0",
-            "0d",
-            "1w",
-            "-1d",
-            "1.5h",
-            "99999999999999999999d",
-        ] {
-            assert!(parse_duration(bad).is_err(), "{bad:?}");
-        }
     }
 
     #[test]

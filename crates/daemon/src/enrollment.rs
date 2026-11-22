@@ -114,6 +114,17 @@ impl Inner {
         let Some((network, Credential::Chain(chain))) = self.membership.own() else {
             return CHECK;
         };
+        // A certificate from a sign-in isn't renewed: when it runs out, the person signs in again.
+        let signed_in = self.membership.policy().is_some_and(|policy| {
+            policy
+                .body
+                .auth
+                .iter()
+                .any(|service| service.node == chain.member.body.issuer)
+        });
+        if signed_in {
+            return CHECK;
+        }
         let (now, due) = (cert::now(), enroll::renew_at(&chain));
         if now < due {
             return Duration::from_secs(due - now).min(CHECK);

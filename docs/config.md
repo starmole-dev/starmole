@@ -130,6 +130,15 @@ from = ["group:eng"]
 caps = ["service:grafana"]
 ```
 
+## `[exchange]`
+
+On an auth service: how machines sign in. See [Extending starmole](extending.md#the-exchange).
+
+| Key | Default | What |
+|---|---|---|
+| `ttl` | `12h` | The longest certificate a sign-in gets. The auth service's limits and what the verifier says can make it shorter. |
+| `verifiers` | none | The command that checks each kind of proof, by kind, run with `sh -c`: `ssh = "starmole-verify-ssh --ca /etc/starmole/user_ca.pub"`. |
+
 ## `[daemon]`
 
 | Key | What |
@@ -140,7 +149,7 @@ caps = ["service:grafana"]
 
 | Key | What |
 |---|---|
-| `helper` | A command `starmole login` runs, with `sh -c`, to get this machine a credential. It gets the machine's key as an OpenSSH public key on stdin and `STARMOLE_NODE_ID` and `STARMOLE_NETWORK` in its environment, and prints anything `starmole cert install` takes. See [setup](setup.md#signing-in-with-a-credential-helper). |
+| `helper` | A command `starmole login` runs, with `sh -c`, to get this machine a credential. It gets the machine's key as an OpenSSH public key on stdin and `STARMOLE_NODE_ID` and `STARMOLE_NETWORK` in its environment, and prints anything `starmole cert install` takes. When the network has an auth service, what it prints is the proof sent there instead. See [setup](setup.md#signing-in-with-a-credential-helper). |
 
 ## Environment
 

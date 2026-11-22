@@ -5,6 +5,7 @@
 mod accept;
 pub mod audit;
 mod enrollment;
+mod exchange;
 mod forwards;
 pub mod ipc;
 pub mod services;
@@ -27,6 +28,7 @@ use iroh::protocol::{DynProtocolHandler, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
 use starmole_core::addr::overlay_addr;
 use starmole_core::cert::{self, CertError, Chain, Claims, Member, Revocations};
+use starmole_core::config::ExchangeConfig;
 pub use starmole_core::config::{Config, ConfigDir};
 use starmole_core::echo::{self, Echo};
 use starmole_core::enroll;
@@ -51,6 +53,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
 use crate::accept::{Acceptor, Hooks};
+use crate::exchange::ExchangeServer;
 use crate::forwards::Forwards;
 use crate::ipc::{PeerStatus, Request, Response, Status};
 use crate::services::{ServiceServer, Services};
@@ -208,6 +211,8 @@ struct Inner {
     tun: Tun,
     /// `[services]` from config, shared with the service server.
     services: Services,
+    /// `[exchange]` from config, shared with the sign-in server.
+    exchange_config: Arc<RwLock<ExchangeConfig>>,
     /// Peer `addrs` from config.
     static_addrs: Option<MemoryLookup>,
     /// For handing to tasks that must not keep the daemon alive.
@@ -326,6 +331,7 @@ impl Builder {
             .ok();
         let tun = Tun::default();
         let services: Services = Arc::new(RwLock::new(config.services.clone()));
+        let exchange_config = Arc::new(RwLock::new(config.exchange.clone()));
         let mut handlers: accept::Handlers = vec![
             (echo::ALPN, guarded(Echo, &shared, &membership)),
             (
@@ -363,6 +369,16 @@ impl Builder {
             (membership::ALPN, Box::new(membership.clone())),
             // Unguarded: joining nodes aren't members yet.
             (enroll::ALPN, Box::new(issuer.clone())),
+            // Unguarded: machines sign in here to become members, or more than that.
+            (
+                starmole_core::exchange::ALPN,
+                Box::new(ExchangeServer::new(
+                    endpoint.secret_key().clone(),
+                    membership.clone(),
+                    policy.cache.clone(),
+                    exchange_config.clone(),
+                )),
+            ),
         ];
         for (alpn, protocol) in protocols {
             assert!(
@@ -389,6 +405,7 @@ impl Builder {
             forwards: Forwards::default(),
             tun,
             services,
+            exchange_config,
             static_addrs,
             this: this.clone(),
         });
@@ -671,6 +688,10 @@ impl Inner {
         }
         self.forwards.apply(Forwards::wanted(&config), &self.this);
         *self.services.write().expect("services lock poisoned") = config.services.clone();
+        *self
+            .exchange_config
+            .write()
+            .expect("exchange config lock poisoned") = config.exchange.clone();
         let want_tun = self.tun.is_up() || config.tun.enable;
         *self.config.write().expect("config lock poisoned") = config;
         if want_tun {

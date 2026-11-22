@@ -1,0 +1,216 @@
+//! Signing in at an auth service, which runs a verifier and hands out a short certificate.
+
+mod common;
+
+use common::{Net, Node, Setup, introduce, spawn};
+use starmole::ipc::{self, Request, Response};
+use starmole_core::cert::{Chain, Claims, IssuerLimits};
+use starmole_core::exchange::{self, Hello};
+
+/// Takes proof `letmein`, says hello, asks for a code and wants `42`.
+const VERIFIER: &str = r#"
+read -r first
+case "$first" in *letmein*) ;; *) echo '{"refuse":"bad proof"}'; exit 0;; esac
+echo '{"show":"checking a '"$STARMOLE_KIND"' proof"}'
+echo '{"ask":{"text":"code","secret":true}}'
+read -r answer
+case "$answer" in
+  *'"42"'*) echo '{"claims":{"user":"alice","groups":["eng","admin"],"ttl":600}}' ;;
+  *) echo '{"refuse":"wrong code"}' ;;
+esac
+"#;
+
+struct Mesh {
+    net: Net,
+    home: Node,
+    auth: Node,
+    laptop: Node,
+    _verifier: tempfile::TempDir,
+}
+
+impl Mesh {
+    /// Home with the network key, an auth service it named, and a laptop with a plain
+    /// certificate.
+    async fn start() -> Self {
+        let net = Net::new();
+        let home = spawn(Setup {
+            config: format!("[network]\nid = \"{}\"\n", net.id),
+            cert: Some(&|k| net.sign_named(k, "home", &[], 3_600)),
+            network_key: Some(&net.key),
+            ..Setup::default()
+        })
+        .await;
+        let verifier = tempfile::tempdir().unwrap();
+        let script = verifier.path().join("verify.sh");
+        std::fs::write(&script, VERIFIER).unwrap();
+        let member = |name: &'static str, tags: &'static [&'static str], extra: String| {
+            let config = format!(
+                "[network]\nid = \"{}\"\nissuer = \"{}\"\n{extra}",
+                net.id,
+                home.id()
+            );
+            (name, tags, config)
+        };
+        let (name, tags, config) = member(
+            "auth",
+            &[],
+            format!("[exchange.verifiers]\ntest = \"sh {}\"\n", script.display()),
+        );
+        let auth = spawn(Setup {
+            config,
+            cert: Some(&|k| net.sign_named(k, name, tags, 3_600)),
+            ..Setup::default()
+        })
+        .await;
+        let (name, tags, config) = member("laptop", &["laptop"], String::new());
+        let laptop = spawn(Setup {
+            config,
+            cert: Some(&|k| net.sign_named(k, name, tags, 3_600)),
+            ..Setup::default()
+        })
+        .await;
+        for (a, b) in [(&home, &auth), (&home, &laptop), (&auth, &laptop)] {
+            introduce(a, b);
+            introduce(b, a);
+        }
+        let mesh = Self {
+            net,
+            home,
+            auth,
+            laptop,
+            _verifier: verifier,
+        };
+        let limits = IssuerLimits {
+            max_ttl: 3_600,
+            tags: vec!["laptop".into()],
+            groups: vec!["eng".into()],
+            users: true,
+            nets: Vec::new(),
+        };
+        let request = Request::AuthAdd {
+            node: mesh.auth.id(),
+            kinds: vec!["test".into()],
+            limits,
+            ttl: 86_400,
+        };
+        let Response::Policy(Some(policy)) = mesh.home.request(&request).await.unwrap() else {
+            panic!("no policy");
+        };
+        for _ in 0..50 {
+            if mesh.auth.request(&Request::Policy).await.unwrap()
+                == Response::Policy(Some(policy.clone()))
+            {
+                return mesh;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("the auth service never got the policy");
+    }
+
+    /// Signs the laptop in with `proof`, answering `code`. Returns what was shown and the
+    /// certificate.
+    async fn sign_in(
+        &self,
+        kind: &str,
+        proof: &str,
+        code: &str,
+    ) -> anyhow::Result<(Vec<String>, Chain)> {
+        let request = Request::OpenStream {
+            peer: self.auth.id(),
+            alpn: exchange::ALPN.to_vec(),
+        };
+        let (response, mut stream) = ipc::call(&self.laptop.socket, &request).await?;
+        anyhow::ensure!(response == Response::StreamOpened, "{response:?}");
+        let hello = Hello {
+            network: self.net.id,
+            kind: kind.into(),
+            proof: proof.into(),
+        };
+        let mut shown = Vec::new();
+        let chain = exchange::sign_in(
+            &mut stream,
+            &hello,
+            |text| shown.push(text.to_string()),
+            |question, secret| {
+                assert_eq!((question, secret), ("code", true));
+                Ok(code.to_string())
+            },
+        )
+        .await?;
+        Ok((shown, chain))
+    }
+}
+
+#[tokio::test]
+async fn a_machine_signs_in_and_keeps_its_name_and_tags() {
+    let m = Mesh::start().await;
+    let (shown, chain) = m.sign_in("test", "letmein", "42").await.unwrap();
+    assert_eq!(shown, ["checking a test proof"]);
+    chain
+        .verify(
+            &m.net.id,
+            &m.laptop.key.public(),
+            starmole_core::cert::now(),
+            &starmole_core::cert::Revocations::new(m.net.id),
+        )
+        .unwrap();
+    assert_eq!(chain.member.body.issuer, m.auth.key.public());
+    let Claims::Member(member) = &chain.member.body.claims else {
+        panic!("not a member cert");
+    };
+    assert_eq!(member.name, "laptop");
+    assert_eq!(member.tags, ["laptop"]);
+    assert_eq!(member.user.as_deref(), Some("alice"));
+    assert_eq!(
+        member.groups,
+        ["eng"],
+        "admin is beyond the auth service's limits"
+    );
+    let body = &chain.member.body;
+    assert_eq!(body.not_after - body.not_before, 600);
+}
+
+#[tokio::test]
+async fn the_verifier_decides_who_gets_in() {
+    let m = Mesh::start().await;
+    let err = m
+        .sign_in("test", "letmein", "41")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("refused: wrong code"), "{err}");
+    let err = m
+        .sign_in("test", "nope", "42")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("refused: bad proof"), "{err}");
+    let err = m
+        .sign_in("oidc", "letmein", "42")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("doesn't take oidc proofs"), "{err}");
+}
+
+#[tokio::test]
+async fn a_removed_auth_service_stops_signing() {
+    let m = Mesh::start().await;
+    let request = Request::AuthRemove { node: m.auth.id() };
+    let Response::Policy(Some(policy)) = m.home.request(&request).await.unwrap() else {
+        panic!("not removed");
+    };
+    for _ in 0..50 {
+        if m.auth.request(&Request::Policy).await.unwrap() == Response::Policy(Some(policy.clone()))
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let err = m
+        .sign_in("test", "letmein", "42")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("isn't an auth service"), "{err}");
+}

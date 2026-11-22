@@ -1,0 +1,352 @@
+//! The auth service's side of `starmole/exchange/1`. A machine shows a proof, this node
+//! runs the verifier configured for its kind, passes the conversation back and forth, and
+//! signs the machine a certificate with what the verifier says it's worth, cut down to
+//! what the network key lets this node sign.
+//!
+//! A verifier is any program. It gets `{"proof": "..."}` as its first line on stdin and
+//! `STARMOLE_PEER`, `STARMOLE_NETWORK` and `STARMOLE_KIND` in its environment, and answers
+//! with one JSON object per line:
+//!
+//! | line | meaning |
+//! |---|---|
+//! | `{"show": "text"}` | shown to the person signing in |
+//! | `{"ask": {"text": "...", "secret": true}}` | asked of them; the answer comes back as `{"answer": "..."}` |
+//! | `{"claims": {"user": "...", "groups": [...], ...}}` | the proof checks out |
+//! | `{"refuse": "reason"}` | it doesn't |
+
+use std::process::Stdio;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::protocol::{AcceptError, ProtocolHandler};
+use iroh::{EndpointId, SecretKey};
+use serde::{Deserialize, Serialize};
+use starmole_core::audit;
+use starmole_core::cert::{self, Cert, CertBody, Chain, Claims as CertClaims, Member, Revocations};
+use starmole_core::config::ExchangeConfig;
+use starmole_core::exchange::{Answer, Hello, Step};
+use starmole_core::framing::{read_frame, write_frame};
+use starmole_core::identity::Credential;
+use starmole_core::membership::Membership;
+use starmole_core::policy::CertCache;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+
+/// How long a whole sign-in may take, a sign-in at an identity provider included.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What a verifier says a proof is worth.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claims {
+    user: Option<String>,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    /// Seconds.
+    ttl: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum FromVerifier {
+    Show(String),
+    Ask {
+        text: String,
+        #[serde(default)]
+        secret: bool,
+    },
+    Claims(Claims),
+    Refuse(String),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ToVerifier<'a> {
+    Proof(&'a str),
+    Answer(&'a str),
+}
+
+/// Why a sign-in was refused, as the machine signing in is told.
+struct Refusal(String);
+
+impl Refusal {
+    fn new(why: impl Into<String>) -> Self {
+        Self(why.into())
+    }
+
+    /// For failures on this side: logged in full, reported vaguely.
+    fn internal(e: anyhow::Error) -> Self {
+        tracing::warn!("sign-in failed: {e:#}");
+        Self::new("the auth service couldn't check the proof")
+    }
+}
+
+/// Sign-ins at once. Anyone may start one, and each runs a program, so there's a cap.
+const MAX_SIGN_INS: usize = 16;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExchangeServer {
+    key: SecretKey,
+    membership: Membership,
+    certs: Arc<CertCache>,
+    config: Arc<RwLock<ExchangeConfig>>,
+    slots: Arc<Semaphore>,
+}
+
+impl ProtocolHandler for ExchangeServer {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let peer = conn.remote_id();
+        while let Ok((send, recv)) = conn.accept_bi().await {
+            let server = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = server.serve(peer, send, recv).await {
+                    tracing::debug!(peer = %peer.fmt_short(), "sign-in ended: {e:#}");
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
+impl ExchangeServer {
+    pub(crate) fn new(
+        key: SecretKey,
+        membership: Membership,
+        certs: Arc<CertCache>,
+        config: Arc<RwLock<ExchangeConfig>>,
+    ) -> Self {
+        Self {
+            key,
+            membership,
+            certs,
+            config,
+            slots: Arc::new(Semaphore::new(MAX_SIGN_INS)),
+        }
+    }
+
+    async fn serve(&self, peer: EndpointId, send: SendStream, recv: RecvStream) -> Result<()> {
+        let mut stream = tokio::io::join(recv, send);
+        let hello: Hello = tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut stream))
+            .await
+            .context("timed out waiting for a sign-in")??
+            .context("stream closed before a sign-in")?;
+        let signed = match self.slots.try_acquire() {
+            Ok(_slot) => {
+                tokio::time::timeout(SIGN_IN_TIMEOUT, self.sign_in(peer, &hello, &mut stream))
+                    .await
+                    .unwrap_or_else(|_| Err(Refusal::new("the sign-in took too long")))
+            }
+            Err(_) => Err(Refusal::new("too many sign-ins at once; try again shortly")),
+        };
+        let kind = &hello.kind;
+        let step = match signed {
+            Ok(chain) => {
+                let name = chain.name().to_string();
+                tracing::info!(target: audit::TARGET, event = "exchange.issued", %peer, kind, name, "signed in");
+                Step::Done(Box::new(chain))
+            }
+            Err(Refusal(reason)) => {
+                tracing::warn!(target: audit::TARGET, event = "exchange.refused", %peer, kind, reason, "sign-in refused");
+                Step::Refused(reason)
+            }
+        };
+        write_frame(&mut stream, &step).await?;
+        // Wait for the machine to have it before the connection goes.
+        let (_, mut send) = stream.into_inner();
+        send.finish()?;
+        tokio::time::timeout(HELLO_TIMEOUT, send.stopped()).await??;
+        Ok(())
+    }
+
+    async fn sign_in(
+        &self,
+        peer: EndpointId,
+        hello: &Hello,
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    ) -> Result<Chain, Refusal> {
+        let me = self.key.public();
+        let now = cert::now();
+        let policy = self
+            .membership
+            .policy()
+            .filter(|policy| policy.body.network == hello.network);
+        let service = policy
+            .as_ref()
+            .and_then(|policy| policy.body.auth.iter().find(|service| service.node == me))
+            .ok_or_else(|| Refusal::new("this node isn't an auth service for that network"))?;
+        let limits = service
+            .cert
+            .verify_issuer(&hello.network, &me, now)
+            .map_err(|e| {
+                Refusal::internal(anyhow::Error::new(e).context("this node's issuer certificate"))
+            })?
+            .clone();
+        let (verifier, ttl) = {
+            let config = self.config.read().expect("exchange config lock poisoned");
+            let verifier = config
+                .verifiers
+                .get(&hello.kind)
+                .filter(|_| service.kinds.contains(&hello.kind))
+                .cloned();
+            (verifier, config.ttl)
+        };
+        let verifier = verifier.ok_or_else(|| {
+            Refusal::new(format!(
+                "this auth service doesn't take {} proofs",
+                hello.kind
+            ))
+        })?;
+
+        let claims = run_verifier(&verifier, peer, hello, stream).await?;
+        let ttl = [
+            ttl,
+            limits.max_ttl,
+            service.cert.body.not_after.saturating_sub(now),
+        ]
+        .into_iter()
+        .chain(claims.ttl)
+        .min()
+        .expect("not empty");
+        let member = limits.cut(self.member(peer, claims, now));
+        self.sign(peer, member, ttl, now, &service.cert)
+            .map_err(Refusal::internal)
+    }
+
+    /// The member claims for `peer`: the user, groups and tags the verifier gave, plus the
+    /// name, tags and addresses of the certificate it holds now, so the machine keeps them.
+    fn member(&self, peer: EndpointId, claims: Claims, now: u64) -> Member {
+        let current = self
+            .certs
+            .with_identity(&peer, now, |_| ())
+            .and_then(|()| match self.certs.credential(&peer)? {
+                Credential::Chain(chain) => match chain.member.body.claims {
+                    CertClaims::Member(member) => Some(member),
+                    CertClaims::Issuer(_) => None,
+                },
+                Credential::Ssh(_) => None,
+            })
+            .unwrap_or_default();
+        let mut tags = current.tags;
+        for tag in claims.tags {
+            if !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        Member {
+            // Never from the verifier: rules can match names, and limits don't cover them.
+            name: Some(current.name)
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| peer.fmt_short().to_string()),
+            tags,
+            user: claims.user,
+            groups: claims.groups,
+            ipv4: current.ipv4,
+            routes: current.routes,
+        }
+    }
+
+    fn sign(
+        &self,
+        peer: EndpointId,
+        member: Member,
+        ttl: u64,
+        now: u64,
+        issuer: &Cert,
+    ) -> Result<Chain> {
+        let network = issuer.body.network;
+        let body = CertBody::new(
+            network,
+            self.key.public(),
+            peer,
+            now,
+            ttl,
+            CertClaims::Member(member),
+        );
+        let chain = Chain {
+            member: Cert::sign(body, &self.key)?,
+            issuer: Some(issuer.clone()),
+        };
+        let mut revocations = Revocations::new(network);
+        if let Some(list) = self.membership.revocations() {
+            revocations.update(list)?;
+        }
+        chain.verify(&network, &peer, now, &revocations)?;
+        Ok(chain)
+    }
+}
+
+/// Runs `command` on `hello`'s proof, passing what it shows and asks to the machine on
+/// `stream` and the answers back, until it hands out claims or refuses.
+async fn run_verifier(
+    command: &str,
+    peer: EndpointId,
+    hello: &Hello,
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+) -> Result<Claims, Refusal> {
+    let mut child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .env("STARMOLE_PEER", peer.to_string())
+        .env("STARMOLE_NETWORK", hello.network.to_string())
+        .env("STARMOLE_KIND", &hello.kind)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("running {command:?}"))
+        .map_err(Refusal::internal)?;
+    let mut stdin = child.stdin.take().expect("piped");
+    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    send(&mut stdin, &ToVerifier::Proof(&hello.proof)).await?;
+    loop {
+        let line = lines
+            .next_line()
+            .await
+            .context("reading from the verifier")
+            .map_err(Refusal::internal)?
+            .ok_or_else(|| Refusal::new("the verifier ended without an answer"))?;
+        let message: FromVerifier = serde_json::from_str(&line)
+            .with_context(|| format!("the verifier said {line:?}"))
+            .map_err(Refusal::internal)?;
+        match message {
+            FromVerifier::Show(text) => to_machine(stream, &Step::Show(text)).await?,
+            FromVerifier::Ask { text, secret } => {
+                to_machine(stream, &Step::Ask { text, secret }).await?;
+                let Some(Answer(answer)) = read_frame(stream)
+                    .await
+                    .map_err(|e| Refusal::internal(e.into()))?
+                else {
+                    return Err(Refusal::new("no answer"));
+                };
+                send(&mut stdin, &ToVerifier::Answer(&answer)).await?;
+            }
+            FromVerifier::Claims(claims) => return Ok(claims),
+            FromVerifier::Refuse(why) => return Err(Refusal(why)),
+        }
+    }
+}
+
+async fn send(
+    stdin: &mut tokio::process::ChildStdin,
+    message: &ToVerifier<'_>,
+) -> Result<(), Refusal> {
+    let mut line = serde_json::to_vec(message).expect("verifier messages always serialize");
+    line.push(b'\n');
+    stdin
+        .write_all(&line)
+        .await
+        .context("writing to the verifier")
+        .map_err(Refusal::internal)
+}
+
+async fn to_machine(stream: &mut (impl AsyncWrite + Unpin), step: &Step) -> Result<(), Refusal> {
+    write_frame(stream, step)
+        .await
+        .map_err(|e| Refusal::internal(e.into()))
+}
