@@ -47,6 +47,9 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 const BACKOFF: Duration = Duration::from_secs(60);
 /// Time between sync rounds.
 const SYNC_INTERVAL: Duration = Duration::from_secs(300);
+/// Wait before the first retry when nobody could be synced with, as on a machine that
+/// started before its network was up. Doubles on each failure, up to [`BACKOFF`].
+const FIRST_RETRY: Duration = Duration::from_secs(1);
 /// Members synced with per round.
 const SYNC_FANOUT: usize = 3;
 /// Credentials taken from one sync message; more are ignored.
@@ -337,8 +340,8 @@ impl Membership {
         Ok(Synced::Swapped)
     }
 
-    /// Returns whether to try again soon: the issuer couldn't be reached and no other
-    /// member is known.
+    /// Returns whether to try again soon: there was someone to sync with, but nobody
+    /// could be reached.
     async fn sync_round(&self) -> bool {
         if self.own().is_none() {
             return false;
@@ -353,26 +356,20 @@ impl Membership {
             .filter(|peer| *peer != me)
             .collect();
         let issuer = *self.0.issuer.lock().expect("membership lock poisoned");
-        if let Some(issuer) = issuer.filter(|i| *i != me && !members.contains(i))
-            && let Err(e) = self.sync_with(issuer).await
-        {
-            tracing::debug!(peer = %issuer.fmt_short(), "sync with the issuer failed: {e:#}");
-            if members.is_empty() {
-                return true;
-            }
-        }
-        if members.is_empty() {
-            return false;
-        }
+        let issuer = issuer.filter(|i| *i != me && !members.contains(i));
         members.sort();
         let start = self.0.next.fetch_add(SYNC_FANOUT, Ordering::Relaxed);
-        for i in 0..SYNC_FANOUT.min(members.len()) {
-            let peer = members[(start + i) % members.len()];
-            if let Err(e) = self.sync_with(peer).await {
-                tracing::debug!(peer = %peer.fmt_short(), "sync failed: {e:#}");
+        let picked =
+            (0..SYNC_FANOUT.min(members.len())).map(|i| members[(start + i) % members.len()]);
+        let mut reached = false;
+        for peer in issuer.into_iter().chain(picked) {
+            match self.sync_with(peer).await {
+                Ok(_) => reached = true,
+                Err(e) => tracing::debug!(peer = %peer.fmt_short(), "sync failed: {e:#}"),
             }
         }
-        false
+        let tried = issuer.is_some() || !members.is_empty();
+        tried && !reached
     }
 
     /// Everything this node knows, own credential included, if it may share it.
@@ -388,6 +385,7 @@ impl Membership {
     /// per node was issued last. Credentials that don't verify are skipped.
     fn merge(&self, known: Known) {
         let me = self.0.endpoint.id();
+        let before = self.certs_version();
         let revoked = {
             let mut state = self.0.state.write().expect("membership lock poisoned");
             let Some(state) = state.as_mut().filter(|s| s.network == known.network) else {
@@ -408,13 +406,17 @@ impl Membership {
             }
             revoked
         };
+        let learned = self.certs_version() != before;
         if revoked {
             self.revalidate();
             self.save();
-            // Pass it on now, so a revocation spreads in seconds rather than sync rounds.
-            self.sync_soon();
         } else {
             self.save_if_changed();
+        }
+        // Pass news on now, so new members and revocations spread in seconds rather than
+        // sync rounds. It stops once the members synced with already know the same.
+        if revoked || learned {
+            self.sync_soon();
         }
     }
 
@@ -568,6 +570,7 @@ impl Membership {
 }
 
 async fn sync_loop(inner: Weak<Inner>) {
+    let mut retry_in = FIRST_RETRY;
     loop {
         let Some(strong) = inner.upgrade() else {
             return;
@@ -576,7 +579,14 @@ async fn sync_loop(inner: Weak<Inner>) {
         let retry = membership.sync_round().await;
         let wake = membership.0.sync_now.clone();
         drop(membership);
-        let wait = if retry { BACKOFF } else { SYNC_INTERVAL };
+        let wait = if retry {
+            let wait = retry_in;
+            retry_in = (retry_in * 2).min(BACKOFF);
+            wait
+        } else {
+            retry_in = FIRST_RETRY;
+            SYNC_INTERVAL
+        };
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             () = wake.notified() => {}

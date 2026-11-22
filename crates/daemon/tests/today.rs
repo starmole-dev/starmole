@@ -8,7 +8,7 @@ mod common;
 
 use std::net::SocketAddr;
 
-use common::{Net, Node, Setup, eventually_exec, exec_on, introduce, reload, spawn};
+use common::{Net, Node, Setup, eventually_exec, exec_on, introduce, spawn};
 use starmole_daemon::ipc::{self, Request, Response};
 use starmole_proto_fwd::connect_through;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -74,8 +74,10 @@ impl Mesh {
             ..Setup::default()
         })
         .await;
-        let workstation = member(&net, "workstation", &["admin"], WORKSTATION).await;
-        let mac = member(&net, "mac", &["admin"], MAC).await;
+        let workstation = join(&net, &home, "workstation", &["admin"], WORKSTATION).await;
+        let mac = join(&net, &home, "mac", &["admin"], MAC).await;
+        // Introduced only after they've started, like a laptop that boots before its
+        // network is up: their first sync fails and is retried.
         let mesh = Self {
             net,
             home,
@@ -85,17 +87,7 @@ impl Mesh {
         mesh.introduce(&mesh.home);
         mesh.introduce(&mesh.workstation);
         mesh.introduce(&mesh.mac);
-        mesh.use_issuer(&mesh.workstation).await;
-        mesh.use_issuer(&mesh.mac).await;
         mesh
-    }
-
-    /// Points `node` at home as its issuer, as `starmole join` does. Done once the nodes
-    /// can reach each other, so the first sync doesn't fail and wait for a retry.
-    async fn use_issuer(&self, node: &Node) {
-        let config = std::fs::read_to_string(node.path().join("config.toml")).unwrap();
-        let issuer = format!("[network]\nissuer = \"{}\"\n", self.home.id());
-        reload(node, &config.replacen("[network]\n", &issuer, 1)).await;
     }
 
     /// Lets every node and `node` dial each other, as address lookup would.
@@ -109,10 +101,14 @@ impl Mesh {
     }
 }
 
-/// A node with a cert from `net`.
-async fn member(net: &Net, name: &str, tags: &[&str], config: &str) -> Node {
+/// A node with a cert from `net` and `home` as its issuer, as `starmole join` leaves it.
+async fn join(net: &Net, home: &Node, name: &str, tags: &[&str], config: &str) -> Node {
     spawn(Setup {
-        config: format!("[network]\nid = \"{}\"\n{config}", net.id),
+        config: format!(
+            "[network]\nid = \"{}\"\nissuer = \"{}\"\n{config}",
+            net.id,
+            home.id()
+        ),
         cert: Some(&|k| net.sign_named(k, name, tags, 3_600)),
         ..Setup::default()
     })
@@ -191,9 +187,8 @@ async fn the_workstation_forwards_anywhere_for_my_machines() {
 #[tokio::test]
 async fn a_server_gets_no_shell_or_forwards() {
     let m = Mesh::start().await;
-    let nas = member(&m.net, "nas", &["server"], "").await;
+    let nas = join(&m.net, &m.home, "nas", &["server"], "").await;
     m.introduce(&nas);
-    m.use_issuer(&nas).await;
     for peer in [&m.home, &m.workstation, &m.mac] {
         let refused = denied(exec_on(&nas, &peer.id()).await);
         assert!(refused.contains("denied"), "{refused}");
@@ -213,6 +208,9 @@ async fn machines_without_a_cert_are_turned_away() {
     m.introduce(&stranger);
     for peer in [&m.home, &m.workstation, &m.mac] {
         let refused = denied(exec_on(&stranger, &peer.id()).await);
-        assert!(refused.contains("closed the stream before replying"), "{refused}");
+        assert!(
+            refused.contains("closed the stream before replying"),
+            "{refused}"
+        );
     }
 }

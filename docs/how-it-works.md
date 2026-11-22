@@ -105,7 +105,9 @@ node ids, names and tun addresses of members it has never talked to, and keeps k
 across restarts, since it saves what it learned to `~/.config/starmole/peers`. A machine
 that knows no other members yet, such as a fresh one or one that lost that file, syncs with
 its issuer (`[network] issuer`) first. Every member does the same, so the issuer soon knows
-everyone and passes them on.
+everyone. Whenever a machine learns about a new member it syncs again right away, so a
+new machine reaches everyone in seconds. If nobody answers, as when a laptop starts before
+its network is up, it tries again after a second, then two, and so on up to a minute.
 
 Network addresses aren't synced. Where a node id can be reached always comes from the
 address lookup, or from `addrs` in config.

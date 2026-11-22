@@ -162,9 +162,9 @@ impl CertCache {
         let verified = credential.verify(trust, peer, now)?;
         let identity = verified.identity.clone();
         let mut held = self.write();
-        let keep_held = held.get(peer).is_some_and(|old| {
-            old.credential == credential || old.credential.issued() > credential.issued()
-        });
+        let keep_held = held
+            .get(peer)
+            .is_some_and(|old| !credential.supersedes(&old.credential));
         if !keep_held {
             held.insert(
                 *peer,
@@ -603,6 +603,31 @@ mod tests {
 
             net.certs.clear();
             assert!(changes.has_changed().unwrap());
+        }
+
+        #[test]
+        fn of_two_chains_issued_together_every_node_keeps_the_same() {
+            let net = net();
+            let node = SecretKey::generate().public();
+            let revocations = Revocations::new(net.id);
+            let now = cert::now();
+            let named = |name: &str| Member {
+                name: name.into(),
+                ..Member::default()
+            };
+            let a = Credential::Chain(chain(&net, node, named("a"), now - 10, 3_600));
+            let b = Credential::Chain(chain(&net, node, named("b"), now - 10, 3_600));
+            let kept = |first: &Credential, second: &Credential| {
+                net.certs.clear();
+                for credential in [first, second] {
+                    let trust = net.trust(&revocations);
+                    net.certs
+                        .insert(credential.clone(), &trust, &node, now)
+                        .unwrap();
+                }
+                net.certs.credential(&node).unwrap()
+            };
+            assert_eq!(kept(&a, &b), kept(&b, &a));
         }
 
         #[test]

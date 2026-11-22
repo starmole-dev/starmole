@@ -2,6 +2,7 @@
 //! [`Identity`], which is what access rules match against, whatever kind of credential it
 //! came from.
 
+use std::cmp::Ordering;
 use std::net::Ipv4Addr;
 
 use serde::{Deserialize, Serialize};
@@ -118,6 +119,16 @@ impl Credential {
         match self {
             Self::Chain(chain) => chain.member.body.not_before,
             Self::Ssh(cert) => cert.valid_after(),
+        }
+    }
+
+    /// Whether this should replace `other`, held for the same peer: it was issued later,
+    /// or in the same second and sorts after it. Every node then keeps the same one of
+    /// two, so members never keep swapping them back and forth.
+    pub fn supersedes(&self, other: &Self) -> bool {
+        match self.issued().cmp(&other.issued()) {
+            Ordering::Equal => postcard::to_stdvec(self).ok() > postcard::to_stdvec(other).ok(),
+            order => order == Ordering::Greater,
         }
     }
 }
