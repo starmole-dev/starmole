@@ -562,6 +562,38 @@ impl Issuer {
         self.lock().revocations.clone()
     }
 
+    /// Takes a revocation list or policy the network key signed that is newer than this
+    /// issuer's own, so the next one it signs builds on it instead of starting over. That
+    /// matters when the issuer state was lost, or the key moved to another machine.
+    pub fn catch_up(
+        &self,
+        list: Option<RevocationList>,
+        policy: Option<NetworkPolicy>,
+    ) -> Result<()> {
+        if self.issuer_cert.is_some() {
+            return Ok(());
+        }
+        let mut state = self.lock();
+        let mut changed = false;
+        if let Some(list) = list {
+            let mut held = state.revoked(self.network);
+            if held.update(list.clone())? {
+                state.revocations = Some(list);
+                changed = true;
+            }
+        }
+        if let Some(policy) = policy
+            && policy.replaces(&self.network, state.policy.as_ref())?
+        {
+            state.policy = Some(policy);
+            changed = true;
+        }
+        if changed {
+            self.save(&state)?;
+        }
+        Ok(())
+    }
+
     /// Signs a new revocation list with the entries `edit` leaves, if they changed.
     /// Entries for certs that have expired anyway are dropped. A delegated issuer leaves
     /// the list alone: only the network key signs one.
@@ -583,9 +615,11 @@ impl Issuer {
         if entries == old {
             return Ok(());
         }
+        // The clock is a floor, so a list signed after the issuer state was lost still
+        // replaces the one members hold.
         let body = RevocationBody {
             network: self.network,
-            serial: serial + 1,
+            serial: (serial + 1).max(now),
             entries,
         };
         state.revocations = Some(RevocationList::sign(body, &self.key)?);
@@ -682,7 +716,7 @@ impl Service {
         limits: IssuerLimits,
         ttl: u64,
     ) -> Result<NetworkPolicy> {
-        let issuer = self.get().context("this node isn't an issuer")?;
+        let issuer = self.caught_up()?;
         let policy = issuer.add_auth(node, kinds, limits, ttl, cert::now())?;
         self.publish(&issuer);
         Ok(policy)
@@ -690,7 +724,7 @@ impl Service {
 
     /// Requires sign-in, or stops, through the issuer. See [`Issuer::require_sign_in`].
     pub fn require_sign_in(&self, from: Option<u64>) -> Result<NetworkPolicy> {
-        let issuer = self.get().context("this node isn't an issuer")?;
+        let issuer = self.caught_up()?;
         let policy = issuer.require_sign_in(from, cert::now())?;
         self.publish(&issuer);
         Ok(policy)
@@ -698,7 +732,7 @@ impl Service {
 
     /// Removes an auth service through the issuer. See [`Issuer::remove_auth`].
     pub fn remove_auth(&self, node: EndpointId) -> Result<NetworkPolicy> {
-        let issuer = self.get().context("this node isn't an issuer")?;
+        let issuer = self.caught_up()?;
         let policy = issuer.remove_auth(node, cert::now())?;
         self.publish(&issuer);
         Ok(policy)
@@ -706,10 +740,17 @@ impl Service {
 
     /// Revokes a node through the issuer, if this node is one. See [`Issuer::revoke`].
     pub fn revoke(&self, name_or_node: &str) -> Result<EndpointId> {
-        let issuer = self.get().context("this node isn't an issuer")?;
+        let issuer = self.caught_up()?;
         let node = issuer.revoke(name_or_node, cert::now())?;
         self.publish(&issuer);
         Ok(node)
+    }
+
+    /// The issuer, caught up with the newest list and policy this node has seen.
+    fn caught_up(&self) -> Result<Arc<Issuer>> {
+        let issuer = self.get().context("this node isn't an issuer")?;
+        issuer.catch_up(self.membership.revocations(), self.membership.policy())?;
+        Ok(issuer)
     }
 
     fn publish(&self, issuer: &Issuer) {
@@ -982,7 +1023,7 @@ mod tests {
 
         assert_eq!(issuer.revoke("a", DAY).unwrap(), n);
         let list = issuer.revocations().unwrap();
-        assert_eq!(list.body.serial, 1);
+        assert_eq!(list.body.serial, DAY);
         let mut revocations = Revocations::new(issuer.network());
         revocations.update(list).unwrap();
         assert!(
@@ -995,6 +1036,41 @@ mod tests {
         assert!(issuer.revoke("a", DAY).is_err());
         // The name is free again.
         issuer.invite(spec("a"), addr(), DAY).unwrap();
+    }
+
+    #[test]
+    fn a_list_signed_after_losing_the_issuer_state_still_replaces_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SecretKey::generate();
+        let (n, m) = (node(), node());
+        let before = Issuer::open(key.clone(), dir.path().join("issuer")).unwrap();
+        let invite = before.invite(spec("a"), addr(), 0).unwrap();
+        before.redeem(n, &invite.secret, 0).unwrap();
+        before.revoke("a", DAY).unwrap();
+        let mut held = Revocations::new(before.network());
+        held.update(before.revocations().unwrap()).unwrap();
+
+        let policy = before
+            .add_auth(m, vec!["ssh".into()], IssuerLimits::default(), DAY, DAY)
+            .unwrap();
+
+        // Without its state, the issuer's next list still replaces the old one.
+        let lost = Issuer::open(key.clone(), dir.path().join("lost")).unwrap();
+        lost.revoke(&m.to_string(), DAY + 1).unwrap();
+        assert!(held.clone().update(lost.revocations().unwrap()).unwrap());
+
+        // Caught up with what the network has, it keeps the old entries and policy too.
+        let moved = Issuer::open(key, dir.path().join("moved")).unwrap();
+        moved
+            .catch_up(before.revocations(), Some(policy.clone()))
+            .unwrap();
+        moved.revoke(&m.to_string(), DAY + 1).unwrap();
+        let list = moved.revocations().unwrap();
+        assert!(held.update(list.clone()).unwrap());
+        let revoked: Vec<_> = list.body.entries.iter().map(|(r, _)| *r).collect();
+        assert_eq!(revoked, [Revoked::Key(n), Revoked::Key(m)]);
+        let next = moved.require_sign_in(None, DAY + 1).unwrap();
+        assert_eq!(next.body.auth, policy.body.auth);
     }
 
     #[test]

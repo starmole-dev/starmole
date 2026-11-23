@@ -148,6 +148,10 @@ a higher serial number and replaces older ones. It spreads through the same sync
 certificates, and is pushed as soon as it changes. A machine that gets it drops the revoked
 certificates, removes their tun routes and closes their connections.
 
+If you restore `network.key` on a new machine, let it sync once before revoking anything: it
+picks up the newest list and policy from the network and carries on from there. Serials never
+go below the current time, so its lists replace the old ones either way.
+
 The network policy spreads the same way. It's what the network key says about the network
 as a whole, signed and numbered like the revocation list, so a newer one replaces an older
 one and nobody can forge or roll one back. It lists the network's auth services:
