@@ -27,12 +27,12 @@ can only narrow that.
 There's one place where something other than the machine has a say, and it's the one
 starmole already has: whoever signs certificates decides who is in which group. Machines decide
 what a group may do. The network key bounds the signer, since an issuer certificate lists
-the tags and groups it may hand out and for how long, and machines refuse anything outside
-that.
+the names, tags and groups it may hand out and for how long, and machines refuse anything
+outside that.
 
 ## The seams
 
-Six places where something can plug in. The first three exist today.
+Six places where something can plug in. The first three exist today, and the sixth in part.
 
 ### 1. Getting this node's credential
 
@@ -95,10 +95,12 @@ The connection log as a stream over the socket: the same JSON lines `starmole lo
 as they happen. A traffic view, a forwarder to your SIEM or alerts on odd connections all
 read from it.
 
-### 6. Policy for many machines (planned)
+### 6. Policy for many machines (partly built)
 
-Revocation lists already spread through the network signed by the network key, without a
-server. Rules and time-limited grants could spread the same way. You keep policy in a
+Revocation lists and the network policy already spread through the network signed by the
+network key, without a server. The policy names the auth services and whether sign-in is
+required (see [How it works](how-it-works.md#from-a-few-machines-to-many)). Rules and
+time-limited grants could spread the same way. You keep policy in a
 repository, sign it with the network key, and every machine picks it up within seconds and
 checks the signature before using it. A machine's own `config.toml` still decides whether it
 takes signed policy at all.
@@ -176,8 +178,9 @@ A certificate from a sign-in isn't renewed. When it runs out, sign in again.
   never leaves the auth service.
 - Quiet renewal while the identity provider session lasts, so signing in happens once a day
   rather than once per certificate.
-- Tighter limits. An issuer certificate says whether its holder may name users at all, not
-  which ones, like "users ending in @example.com".
+- Tighter limits for users. An issuer certificate limits names, tags and groups by pattern,
+  but only says whether its holder may name users at all, not which ones, like "users
+  ending in @example.com".
 
 
 ### A hosted exchange

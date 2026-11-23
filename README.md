@@ -46,6 +46,9 @@ network's key signs, so adding a machine doesn't mean editing every other machin
 - Your SSH certificate authority works too: Vault, step-ca or `ssh-keygen -s` can sign a
   machine's starmole key, and machines that list the CA accept it, with rules by principal.
   `starmole login` runs your signing command and installs the result.
+- Auth services, when you outgrow that: machines sign in at one (`starmole login`) and get a
+  short certificate with their user and groups. You can require it from a date, and machines
+  keep their keys and names.
 - `starmole log` lists who connected and what they did: shells and commands with the user and exit
   code, forwards and denials. The daemon's own log (journald) gets the same events.
 
@@ -112,7 +115,8 @@ full setup, including the tun device, macOS and taking over from `[[peer]]` entr
 ## Docs
 
 - [Setting up a network](docs/setup.md): install, invites, access rules, tun, macOS.
-- [How it works](docs/how-it-works.md): keys, NAT traversal, certificates, revocation.
+- [How it works](docs/how-it-works.md): keys, NAT traversal, certificates, revocation, and how a
+  small network grows into one with sign-in.
 - [Configuration](docs/config.md): every `config.toml` setting.
 - [Nix](docs/nix.md): the flake, static builds, and NixOS, home-manager and nix-darwin modules.
 - [Extending starmole](docs/extending.md): where other programs plug in, like credential helpers for

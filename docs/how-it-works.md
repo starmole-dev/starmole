@@ -61,10 +61,15 @@ and when each was last connected.
 ## Protocols
 
 Each feature is a separate QUIC protocol (ALPN) on the same connection machinery:
-`starmole/shell/1`, `starmole/exec/1`, `starmole/fwd/1`, `starmole/tun/1`, plus
-`starmole/echo/0` for `starmole ping`. Shells, commands and forwards use streams. The tun
-device sends IP packets as QUIC datagrams, so a lost packet is just lost, as it would be
-on a normal link, and TCP inside the tunnel handles it.
+`starmole/shell/1`, `starmole/exec/1`, `starmole/fwd/1`, `starmole/tun/1` and
+`starmole/svc/1` for services, plus `starmole/echo/0` for `starmole ping`. Members also
+speak `starmole/cert/2` and `starmole/certsync/4` to learn each other's certificates.
+Two protocols are open to machines that aren't members yet: `starmole/enroll/1` for
+redeeming an invite, and `starmole/exchange/1` for signing in at an auth service.
+
+Shells, commands and forwards use streams. The tun device sends IP packets as QUIC
+datagrams, so a lost packet is just lost, as it would be on a normal link, and TCP inside
+the tunnel handles it.
 
 The CLI doesn't make connections itself. It asks the daemon over a Unix socket, and the
 daemon hands it a stream to the peer.
@@ -84,7 +89,7 @@ against the network id in its config, without asking anyone.
 
 Certificates are small, binary, and text when you need to paste them (`starmolecert1:...`). The
 network key can also sign an issuer certificate for another machine, with limits on the
-tags, groups, addresses and lifetimes it may hand out. A member certificate from that
+names, tags, groups, addresses and lifetimes it may hand out. A member certificate from that
 issuer travels with the issuer's certificate, and verifiers check both.
 
 A machine can also prove membership with an OpenSSH user certificate for its key, from a
@@ -152,14 +157,48 @@ If you restore `network.key` on a new machine, let it sync once before revoking 
 picks up the newest list and policy from the network and carries on from there. Serials never
 go below the current time, so its lists replace the old ones either way.
 
-The network policy spreads the same way. It's what the network key says about the network
-as a whole, signed and numbered like the revocation list, so a newer one replaces an older
-one and nobody can forge or roll one back. It lists the network's auth services:
-nodes that machines sign in to for a certificate, and whether signing in is required. When
-it is, users, groups and principals only count from a certificate an auth service signed.
-`starmole net auth add` on the machine holding the network key adds an auth service,
-`starmole net auth require` requires sign-in, and `starmole net auth list` anywhere shows
-both.
+## From a few machines to many
+
+A small network needs nothing beyond what's above: the network key on one machine, invites,
+and rules by tag and name. Nobody signs in, and no server is involved. When more people
+join, or you want access to follow your identity provider, you add to that in steps. The
+machines keep their keys, names and addresses all along.
+
+**An auth service.** `starmole net auth add` on the machine with the network key picks a
+node to be an auth service. It gets an issuer certificate with limits: which names, tags and
+groups it may hand out, whether it may name users, and for how long. That certificate goes
+into the network policy, a small document the network key signs. The policy spreads like the
+revocation list: numbered, so a newer one replaces an older one, and signed, so nobody can
+forge or roll one back. `starmole net auth list` on any machine shows it.
+
+**Signing in.** On a laptop, `starmole login` connects to the auth service and shows it
+proof: an SSH certificate, or whatever its verifiers take. A verifier is a program on the
+auth service that checks the proof and says which user and groups it's worth. The auth
+service keeps the laptop's name, tags and addresses from its current certificate, adds the
+user and groups, cuts everything down to its limits and signs a certificate for 12 hours
+or less. Every other machine checks that certificate offline, like any other, so the auth
+service only has to be up while someone signs in.
+
+**Requiring it.** `starmole net auth require --from 2027-01-01` changes what rules see. From
+that date, `user:`, `group:` and `principal:` only match on a certificate an auth service
+signed; names, tags, `node:` rules and `[[peer]]` entries keep working, so servers don't
+notice. Until then, machines log `policy.would_refuse` for each connection that would be
+refused, and `starmole status` reminds people who haven't signed in. Leave out `--from` to
+require it right away. A machine with `[policy] follow = false` ignores all of this and
+keeps to its own rules.
+
+Through all three steps, what a peer may do on a machine is still that machine's
+`[[allow]]` rules. The policy and the auth service only decide who a peer is.
+
+## Services
+
+A service is something a machine offers by name: a web app, a database, a socket. The
+machine lists it under `[services.<name>]` with where to connect, and rules grant
+`service:<name>`. Another member runs `starmole open workstation/grafana` and gets a local
+port that leads to it. With `identity = true`, the program behind the service first gets a
+line of JSON with who's connecting (name, user, groups, tags), so it can tell people apart
+without a login of its own. A service a peer may not open looks the same to it as one that
+doesn't exist.
 
 ## The tun device
 
@@ -182,6 +221,7 @@ connection comes up.
 | Router port mapping | Your router | A port request | No | Fewer direct paths |
 | Network key | You, offline | Nothing at runtime | Yes, by signing certificates; that's its job | Keep it offline; it's only needed to invite and revoke |
 | Issuer | A machine you choose | Invites, names it issued | Yes, within the limits the network key gave it | Revoke its issuer certificate |
+| Auth service | A machine you choose | The proof people sign in with | Yes, within its limits, for as long as its certificates last | Sign-ins fail and certificates it signed run out; `net auth remove` revokes them at once |
 | Each machine's rules | That machine | Its own connections | Only to itself | Only that machine is affected |
 
 The relay and the lookup service are infrastructure in the middle, like the internet routers
