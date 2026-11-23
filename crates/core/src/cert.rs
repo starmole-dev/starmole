@@ -100,6 +100,8 @@ pub struct Member {
 pub struct IssuerLimits {
     /// Longest member cert lifetime, in seconds.
     pub max_ttl: u64,
+    /// Names member certs may have; `*` alone allows any.
+    pub names: Vec<String>,
     pub tags: Vec<String>,
     pub groups: Vec<String>,
     /// Whether member certs may name a `user`.
@@ -332,6 +334,11 @@ impl Chain {
 }
 
 impl IssuerLimits {
+    /// Whether a member cert signed within these limits may be named `name`.
+    pub fn allows_name(&self, name: &str) -> bool {
+        matches_any(&self.names, name)
+    }
+
     /// `member` with whatever these limits don't allow taken out.
     pub fn cut(&self, mut member: Member) -> Member {
         let in_nets = |net: &IpNet| self.nets.iter().any(|allowed| allowed.contains(net));
@@ -352,6 +359,9 @@ impl IssuerLimits {
         let ttl = cert.body.not_after.saturating_sub(cert.body.not_before);
         if ttl > self.max_ttl {
             return beyond(format!("lifetime {ttl}s over {}s", self.max_ttl));
+        }
+        if !self.allows_name(&member.name) {
+            return beyond(format!("name {}", member.name));
         }
         if let Some(tag) = member.tags.iter().find(|t| !matches_any(&self.tags, t)) {
             return beyond(format!("tag {tag}"));
@@ -540,6 +550,7 @@ mod tests {
     fn limits() -> IssuerLimits {
         IssuerLimits {
             max_ttl: 30 * DAY,
+            names: vec!["*".into()],
             tags: vec!["server-*".into(), "ci".into()],
             groups: vec!["ops".into()],
             users: true,
@@ -777,6 +788,16 @@ mod tests {
         };
         assert_eq!(refused(member(&["prod"]), limits()), "tag prod");
         assert_eq!(refused(member(&["server"]), limits()), "tag server");
+        let ci_only = IssuerLimits {
+            names: vec!["ci-*".into()],
+            ..limits()
+        };
+        assert_eq!(refused(member(&[]), ci_only.clone()), "name build-01");
+        assert!(ci_only.allows_name("ci-7") && !ci_only.allows_name("home"));
+        assert!(
+            !IssuerLimits::default().allows_name("home"),
+            "no names means none"
+        );
         let admins = Member {
             groups: vec!["admins".into()],
             ..member(&[])

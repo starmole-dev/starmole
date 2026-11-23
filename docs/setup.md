@@ -372,13 +372,15 @@ If one machine shouldn't be the only one that can invite, give another one an is
 certificate. On home:
 
 ```bash
-starmole net sign-issuer 51f8a2c9e3... --tags 'server-*' --max-ttl 7d
+starmole net sign-issuer 51f8a2c9e3... --names 'server-*' --tags 'server-*' --max-ttl 7d
 ```
 
 Install the printed `starmoleissuer1:` text on that machine with `starmole cert install` and
 `starmole reload`.
-It can then `starmole invite` and renew machines, but only with tags matching `server-*` and
-certificates of at most 7 days. It can't revoke; `starmole revoke` stays with the network key.
+It can then `starmole invite` and renew machines, but only with names and tags matching
+`server-*` and certificates of at most 7 days. `--names` is required: rules can match names,
+so an issuer that could hand out any name could hand out `home`. Use `'*'` if you trust it with
+any name. It can't revoke; `starmole revoke` stays with the network key.
 
 ## Moving from `[[peer]]` entries
 
@@ -483,7 +485,7 @@ On home, which holds the network key, make the workstation an auth service that 
 out users and the groups `alice` and `eng`, for up to 12 hours:
 
 ```bash
-starmole net auth add workstation --kinds ssh --users --groups alice,eng --max-ttl 12h
+starmole net auth add workstation --kinds ssh --names '*' --users --groups alice,eng --max-ttl 12h
 ```
 
 On the workstation, point it at the CA:
@@ -516,8 +518,9 @@ installed /home/alice/.config/starmole/cert
 ```
 
 The laptop keeps its name, and its tags if the auth service may hand them out (`--tags` on
-`net auth add`); the user and groups come from the sign-in. A certificate from a
-sign-in isn't renewed. When it runs out, `starmole login` again.
+`net auth add`); the user and groups come from the sign-in. The name has to match `--names`,
+or the sign-in is refused; `'*'` lets every machine sign in under the name it already has.
+A certificate from a sign-in isn't renewed. When it runs out, `starmole login` again.
 
 An auth service can check other kinds of proof with other programs. How to write one is in
 [Extending starmole](extending.md#the-exchange).

@@ -750,6 +750,7 @@ mod tests {
             let (auth_key, peer) = (SecretKey::generate(), node());
             let limits = IssuerLimits {
                 max_ttl: 86_400,
+                names: vec!["*".into()],
                 tags: vec!["server".into()],
                 groups: vec!["eng".into()],
                 ..IssuerLimits::default()

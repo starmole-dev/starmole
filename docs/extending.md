@@ -112,7 +112,7 @@ How seam 3 works.
 On the machine holding the network key:
 
 ```bash
-starmole net auth add auth --kinds ssh --groups 'eng,oncall' --users --max-ttl 12h
+starmole net auth add auth --kinds ssh --names '*' --groups 'eng,oncall' --users --max-ttl 12h
 ```
 
 That signs `auth` an issuer certificate with those limits and puts it in the network policy,

@@ -20,6 +20,7 @@ async fn add_auth(home: &Node, node: &str) -> anyhow::Result<NetworkPolicy> {
         kinds: vec!["ssh".into()],
         limits: IssuerLimits {
             max_ttl: 3_600,
+            names: vec!["*".into()],
             ..IssuerLimits::default()
         },
         ttl: 86_400,

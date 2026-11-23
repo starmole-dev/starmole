@@ -852,6 +852,7 @@ mod tests {
         let (root, node) = (SecretKey::generate(), SecretKey::generate());
         let limits = IssuerLimits {
             max_ttl: 7 * DAY,
+            names: vec!["*".into()],
             tags: vec!["server*".into()],
             ..IssuerLimits::default()
         };
@@ -1166,6 +1167,7 @@ mod tests {
         let auth = node();
         let limits = IssuerLimits {
             max_ttl: DAY,
+            names: vec!["*".into()],
             groups: vec!["eng".into()],
             ..IssuerLimits::default()
         };
@@ -1260,6 +1262,7 @@ mod tests {
         let key = SecretKey::generate();
         let limits = IssuerLimits {
             max_ttl: DAY,
+            names: vec!["*".into()],
             tags: vec!["server".into()],
             ..IssuerLimits::default()
         };

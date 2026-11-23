@@ -38,6 +38,7 @@ impl Net {
     pub fn delegate(&self, node: &SecretKey, tags: &[&str]) -> Cert {
         let limits = IssuerLimits {
             max_ttl: 3_600,
+            names: vec!["*".into()],
             tags: tags.iter().map(|t| t.to_string()).collect(),
             ..IssuerLimits::default()
         };

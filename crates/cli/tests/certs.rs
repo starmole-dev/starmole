@@ -243,6 +243,8 @@ async fn delegated_issuer_invites_within_its_limits() {
             "net",
             "sign-issuer",
             &office_id,
+            "--names",
+            "w*",
             "--tags",
             "server-*",
             "--max-ttl",
@@ -251,6 +253,7 @@ async fn delegated_issuer_invites_within_its_limits() {
     );
     assert!(cert.starts_with("starmoleissuer1:"), "{cert}");
     let installed = ok(office.path(), &["cert", "install", cert.trim()]);
+    assert!(installed.contains("names     w*"), "{installed}");
     assert!(installed.contains("tags      server-*"), "{installed}");
     assert!(office.path().join("issuer.cert").exists());
 
@@ -259,6 +262,13 @@ async fn delegated_issuer_invites_within_its_limits() {
     let out = x_daemon(office.path(), &["invite", "--name", "w", "--tags", "admin"]).await;
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("tag admin"));
+    let out = x_daemon(
+        office.path(),
+        &["invite", "--name", "home", "--tags", "server-1"],
+    )
+    .await;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("name home"));
 
     let out = x_daemon(
         office.path(),

@@ -90,27 +90,34 @@ impl Mesh {
             laptop,
             _verifier: verifier,
         };
+        mesh.add_auth(&["*"]).await;
+        mesh
+    }
+
+    /// Names the auth service, allowed to sign `names`, and waits until it has the policy.
+    async fn add_auth(&self, names: &[&str]) {
         let limits = IssuerLimits {
             max_ttl: 3_600,
+            names: names.iter().map(|n| n.to_string()).collect(),
             tags: vec!["laptop".into()],
             groups: vec!["eng".into()],
             users: true,
             nets: Vec::new(),
         };
         let request = Request::AuthAdd {
-            node: mesh.auth.id(),
+            node: self.auth.id(),
             kinds: vec!["test".into()],
             limits,
             ttl: 86_400,
         };
-        let Response::Policy(Some(policy)) = mesh.home.request(&request).await.unwrap() else {
+        let Response::Policy(Some(policy)) = self.home.request(&request).await.unwrap() else {
             panic!("no policy");
         };
         for _ in 0..50 {
-            if mesh.auth.request(&Request::Policy).await.unwrap()
+            if self.auth.request(&Request::Policy).await.unwrap()
                 == Response::Policy(Some(policy.clone()))
             {
-                return mesh;
+                return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
@@ -201,6 +208,21 @@ async fn the_verifier_decides_who_gets_in() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("doesn't take oidc proofs"), "{err}");
+}
+
+#[tokio::test]
+async fn an_auth_service_only_signs_the_names_it_may() {
+    let m = Mesh::start().await;
+    m.add_auth(&["build-*"]).await;
+    let err = m
+        .sign_in("test", "letmein", "42")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("may not sign certificates named laptop"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

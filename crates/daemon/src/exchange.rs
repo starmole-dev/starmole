@@ -214,6 +214,13 @@ impl ExchangeServer {
         .min()
         .expect("not empty");
         let member = limits.cut(self.member(peer, claims, now));
+        if !limits.allows_name(&member.name) {
+            return Err(Refusal::new(format!(
+                "this auth service may not sign certificates named {}; whoever holds the \
+                 network key can allow it with `starmole net auth add ... --names`",
+                member.name
+            )));
+        }
         self.sign(peer, member, ttl, now, &service.cert)
             .map_err(Refusal::internal)
     }
@@ -239,7 +246,7 @@ impl ExchangeServer {
             }
         }
         Member {
-            // Never from the verifier: rules can match names, and limits don't cover them.
+            // Never from the verifier: rules can match names.
             name: Some(current.name)
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| peer.fmt_short().to_string()),

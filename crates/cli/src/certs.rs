@@ -93,6 +93,9 @@ pub struct AuthAddArgs {
 /// What an issuer may sign, and how long its own certificate lasts.
 #[derive(Args)]
 pub struct LimitArgs {
+    /// Names it may give out, e.g. ci-*; * for any name
+    #[arg(long, value_delimiter = ',', required = true)]
+    names: Vec<String>,
     /// Tags it may grant; a trailing * matches by prefix, e.g. server-*
     #[arg(long, value_delimiter = ',')]
     tags: Vec<String>,
@@ -117,6 +120,7 @@ impl LimitArgs {
     pub fn into_limits(self) -> (IssuerLimits, u64) {
         let limits = IssuerLimits {
             max_ttl: self.max_ttl,
+            names: self.names,
             tags: self.tags,
             groups: self.groups,
             users: self.users,
@@ -654,6 +658,7 @@ fn describe_issuer(cert: &Cert) -> String {
                 v.join(", ")
             }
         };
+        line("names", none(&limits.names));
         line("tags", none(&limits.tags));
         line("groups", none(&limits.groups));
         line("users", if limits.users { "yes" } else { "no" }.into());
