@@ -990,8 +990,9 @@ impl Inner {
             }
         };
 
-        // `[[peer]]` entries, then members known by certificate, then anyone else
-        // connected, each listed once.
+        // `[[peer]]` entries, then members known by certificate, then the issuer (before this
+        // node has synced, it may be the only one known), then anyone else connected, each
+        // listed once.
         let me = self.endpoint.id();
         let mut members = self.policy.cache.members(cert::now());
         members.sort_by(|a, b| a.1.name.cmp(&b.1.name));
@@ -1001,6 +1002,12 @@ impl Inner {
             .iter()
             .map(|p| (Some(p.name.clone()), p.node))
             .chain(members.into_iter().map(|(node, m)| (Some(m.name), node)))
+            .chain(
+                config
+                    .network
+                    .issuer
+                    .map(|issuer| (self.cert_name(&issuer), issuer)),
+            )
             .chain(
                 live.iter()
                     .map(|c| (self.cert_name(&c.remote_id()), c.remote_id())),

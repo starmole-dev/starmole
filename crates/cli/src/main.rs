@@ -171,6 +171,13 @@ enum Command {
         #[arg(short, long, default_value_t = 1.0)]
         interval: f64,
     },
+    /// Wait until the daemon is up and reaches another member, for scripts that upgrade or
+    /// restart it. Fails with the reason if it doesn't within the timeout
+    Check {
+        /// How long to wait: 30s, 2m
+        #[arg(long, default_value = "1m", value_parser = starmole_core::config::parse_duration)]
+        timeout: u64,
+    },
     /// Report NAT type, public addresses and relay latency, like `tailscale netcheck`
     Netcheck,
     /// Accept echo connections without a daemon, until interrupted
@@ -394,6 +401,7 @@ async fn main() -> Result<()> {
                 ping_embedded(&dir, &peer, count, interval).await
             }
         }
+        Command::Check { timeout } => check(&socket, Duration::from_secs(timeout)).await,
         Command::Netcheck => netcheck(&dir).await,
         Command::Listen => listen(&dir).await,
     }
@@ -939,6 +947,69 @@ async fn status(socket: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Waits until the daemon answers and reaches a member, trying again every few seconds until
+/// `timeout`. A machine that knows no other members only needs the daemon to answer.
+async fn check(socket: &Path, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match reach_a_member(socket).await {
+            Ok(reached) => {
+                println!("{reached}");
+                return Ok(());
+            }
+            Err(e) if Instant::now() >= deadline => {
+                return Err(e.context(format!(
+                    "not ready after {}",
+                    certs::human(timeout.as_secs())
+                )));
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+        }
+    }
+}
+
+/// Pings up to 8 members at once and says which answered first.
+async fn reach_a_member(socket: &Path) -> Result<String> {
+    let Response::Status(status) = ipc::request(socket, &Request::Status)
+        .await
+        .context("the daemon isn't answering")?
+    else {
+        bail!("unexpected response from daemon");
+    };
+    if status.peers.is_empty() {
+        return Ok("daemon up, no other members known".into());
+    }
+    let mut pings = tokio::task::JoinSet::new();
+    for peer in status.peers.into_iter().take(8) {
+        let socket = socket.to_path_buf();
+        pings.spawn(async move {
+            let name = peer
+                .name
+                .unwrap_or_else(|| peer.node.fmt_short().to_string());
+            let request = Request::Ping {
+                peer: peer.node.to_string(),
+                seq: 0,
+            };
+            match ipc::request(&socket, &request).await {
+                Ok(Response::Pong { rtt_micros, path }) => {
+                    let rtt = Duration::from_micros(rtt_micros);
+                    Ok(format!("reached {name}: {path} ({rtt:.1?})"))
+                }
+                Ok(other) => Err(format!("{name}: unexpected response {other:?}")),
+                Err(e) => Err(format!("{name}: {e:#}")),
+            }
+        });
+    }
+    let mut failures = Vec::new();
+    while let Some(ping) = pings.join_next().await {
+        match ping? {
+            Ok(reached) => return Ok(reached),
+            Err(failure) => failures.push(failure),
+        }
+    }
+    bail!("no member reachable: {}", failures.join("; "))
 }
 
 /// Sends `count` pings `interval` seconds apart, printing each reply and a summary.

@@ -169,8 +169,15 @@ async fn invite_and_join() {
         format!("[network]\nid = \"{net}\"\n"),
     )
     .unwrap();
+    let cert = ok(admin.path(), &["net", "sign", "--name", "home"]);
+    ok(admin.path(), &["cert", "install", cert.trim()]);
     let _admin_daemon = daemon(admin.path()).await;
     let _node_daemon = daemon(node.path()).await;
+    let alone = x_daemon(admin.path(), &["check"]).await;
+    assert_eq!(
+        String::from_utf8_lossy(&alone.stdout),
+        "daemon up, no other members known\n"
+    );
 
     let out = x_daemon(
         admin.path(),
@@ -197,6 +204,15 @@ async fn invite_and_join() {
     let shown = ok(node.path(), &["cert", "show"]);
     assert!(shown.contains("name      work"), "{shown}");
     assert!(shown.contains("valid     for this node"), "{shown}");
+
+    let out = x_daemon(node.path(), &["check", "--timeout", "20s"]).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.starts_with("reached "), "{stdout}");
 
     let out = x_daemon(node.path(), &["invite", "--name", "other"]).await;
     assert!(!out.status.success());
@@ -295,4 +311,22 @@ async fn delegated_issuer_invites_within_its_limits() {
         shown.contains("expires   in 7d 0h") || shown.contains("expires   in 6d 23h"),
         "{shown}"
     );
+}
+
+#[test]
+fn check_fails_without_a_daemon() {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("d.sock");
+    let stderr = err(
+        dir.path(),
+        &[
+            "--socket",
+            socket.to_str().unwrap(),
+            "check",
+            "--timeout",
+            "1s",
+        ],
+    );
+    assert!(stderr.contains("not ready after 1s"), "{stderr}");
+    assert!(stderr.contains("isn't answering"), "{stderr}");
 }
