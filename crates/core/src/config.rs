@@ -52,6 +52,20 @@ impl ConfigDir {
         Ok(Self(base.join("starmole")))
     }
 
+    /// [`ConfigDir::default_location`], or the system daemon's directory when you have no
+    /// directory of your own and it exists: commands then act on the daemon you'd talk to.
+    pub fn your_daemons() -> Result<Self> {
+        Ok(Self::own_or(Self::default_location()?, Self::system()))
+    }
+
+    fn own_or(own: Self, system: Self) -> Self {
+        if !own.0.exists() && system.0.exists() {
+            system
+        } else {
+            own
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
     }
@@ -114,14 +128,14 @@ impl ConfigDir {
         let current = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+            Err(e) => return Err(file_error(e, "reading", &path)),
         };
-        let text = edit(&current)?;
+        let text = edit(&current).with_context(|| format!("editing {}", path.display()))?;
         if text == current {
             return Ok(());
         }
         std::fs::create_dir_all(&self.0)?;
-        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+        std::fs::write(&path, text).map_err(|e| file_error(e, "writing", &path))
     }
 
     /// Loads `config.toml`, or the defaults if it doesn't exist.
@@ -130,9 +144,18 @@ impl ConfigDir {
         match std::fs::read_to_string(&path) {
             Ok(text) => Config::parse(&text).with_context(|| format!("loading {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+            Err(e) => Err(file_error(e, "reading", &path)),
         }
     }
+}
+
+/// `reading /etc/starmole/config.toml`, with a hint when it's root that's missing.
+fn file_error(e: std::io::Error, doing: &str, path: &Path) -> anyhow::Error {
+    let hint = match e.kind() {
+        std::io::ErrorKind::PermissionDenied => " (try sudo)",
+        _ => "",
+    };
+    anyhow::Error::new(e).context(format!("{doing} {}{hint}", path.display()))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1375,6 +1398,41 @@ mod tests {
         // The same network again is fine, for rejoining.
         let config = format!("[network]\nid = \"{net}\"\n");
         assert!(set_network(&config, net, node()).is_ok());
+    }
+
+    #[test]
+    fn commands_use_the_system_directory_only_without_one_of_their_own() {
+        let root = tempfile::tempdir().unwrap();
+        let (own, system) = (root.path().join("own"), root.path().join("system"));
+        let pick = || ConfigDir::own_or(ConfigDir::new(&own), ConfigDir::new(&system));
+        assert_eq!(pick().path(), own, "neither exists");
+        std::fs::create_dir(&system).unwrap();
+        assert_eq!(pick().path(), system);
+        std::fs::create_dir(&own).unwrap();
+        assert_eq!(pick().path(), own);
+    }
+
+    #[test]
+    fn config_errors_name_the_file_and_suggest_sudo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cd = ConfigDir::new(dir.path());
+        let rule =
+            |text: &str| add_allow(text, &strings(&["tag:admin"]), &strings(&["shell"]), &[]);
+        let err = format!("{:#}", cd.edit_config(rule).unwrap_err());
+        assert!(
+            err.contains("editing") && err.contains("config.toml"),
+            "{err}"
+        );
+        assert!(err.contains("[network] id"), "{err}");
+
+        std::fs::write(cd.config_file(), "").unwrap();
+        std::fs::set_permissions(cd.config_file(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(cd.config_file()).is_err() {
+            let err = format!("{:#}", cd.load_config().unwrap_err());
+            assert!(err.contains("(try sudo)"), "{err}");
+        }
     }
 
     fn strings(items: &[&str]) -> Vec<String> {

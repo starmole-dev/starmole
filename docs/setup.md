@@ -355,8 +355,10 @@ grants no sessions on a root daemon.
 
 The CLI finds the root daemon at `/var/run/starmole/daemon.sock` when you don't run one of your
 own. Everyone on the machine can run `starmole status` and `starmole ping`; everything else is for
-root and the operators. Commands that read the config directory themselves (`starmole cert install`,
-`starmole net sign`) need `sudo` there.
+root and the operators. Commands that work on the config directory, like `starmole allow`,
+`starmole cert install` and `starmole net sign`, use `/etc/starmole` when you have no directory
+of your own, and need `sudo` to read or change it. Rules there need `--as`: a root daemon never
+picks a user for a session on its own.
 
 On NixOS, use the module with `runAsRoot = true` (see [Nix](nix.md)).
 

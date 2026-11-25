@@ -32,7 +32,8 @@ use tracing_subscriber::util::SubscriberInitExt;
     about = "Peer-to-peer connectivity addressed by public key"
 )]
 struct Cli {
-    /// Config directory [default: $XDG_CONFIG_HOME/starmole, or /etc/starmole for root]
+    /// Config directory [default: $XDG_CONFIG_HOME/starmole, or /etc/starmole for root or when
+    /// you have none of your own]
     #[arg(long, global = true, env = "STARMOLE_CONFIG_DIR")]
     config_dir: Option<PathBuf>,
 
@@ -332,9 +333,14 @@ async fn cli() -> Result<()> {
     } else {
         "warn"
     };
+    // Setting up a daemon of your own uses your own directory; everything else acts on the
+    // daemon you'd talk to, which may be the system's.
     let dir = match cli.config_dir {
         Some(path) => ConfigDir::new(path),
-        None => ConfigDir::default_location()?,
+        None if matches!(cli.command, Command::Init | Command::Daemon) => {
+            ConfigDir::default_location()?
+        }
+        None => ConfigDir::your_daemons()?,
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| default_level.into());
@@ -625,6 +631,13 @@ async fn allow(dir: &ConfigDir, socket: &Path, command: AllowCommand) -> Result<
         AllowCommand::Add { from, caps, users } => {
             dir.edit_config(|text| config::add_allow(text, &from, &caps, &users))?;
             eprintln!("added the rule to {}", dir.config_file().display());
+            let sessions = caps.iter().any(|cap| cap == "shell" || cap == "exec");
+            if sessions && users.is_empty() && dir.path() == Path::new(config::SYSTEM_CONFIG_DIR) {
+                eprintln!(
+                    "note: the daemon here runs as root, which never picks a user for you; shells \
+                     and commands are refused unless a rule names one with --as"
+                );
+            }
         }
         AllowCommand::Remove { number } => {
             dir.edit_config(|text| config::remove_allow(text, number))?;
