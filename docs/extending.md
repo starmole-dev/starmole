@@ -173,8 +173,9 @@ A certificate from a sign-in isn't renewed. When it runs out, sign in again.
 
 - Proof that isn't bound to the key. An SSH certificate names the key it's for. An OIDC
   token a machine brings usually doesn't, so a stolen token would get the thief a
-  certificate. A verifier that runs the device flow itself avoids that, since the token
-  never leaves the auth service.
+  certificate. `starmole-oidc` avoids that by running the device flow itself, so the token
+  never leaves the auth service. A verifier that takes tokens from machines would need
+  something like DPoP.
 - Quiet renewal while the identity provider session lasts, so signing in happens once a day
   rather than once per certificate.
 - Tighter limits for users. An issuer certificate limits names, tags and groups by pattern,

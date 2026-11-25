@@ -553,6 +553,50 @@ The laptop keeps its name, and its tags if the auth service may hand them out (`
 or the sign-in is refused; `'*'` lets every machine sign in under the name it already has.
 A certificate from a sign-in isn't renewed. When it runs out, `starmole login` again.
 
+### Signing in at your identity provider
+
+`starmole-oidc` also comes with starmole. It signs people in at an OpenID Connect provider
+(Keycloak, Zitadel, Authentik, Entra ID, Google and so on) with the device flow: `starmole
+login` shows a link and a code, you sign in there in any browser, and the auth service gets
+the ID token. The token stays on the auth service.
+
+At the provider, register a client for starmole with the device flow allowed and a claim
+that lists groups. In Keycloak that's a client with "OAuth 2.0 Device Authorization Grant"
+turned on and a "Group Membership" mapper with "Full group path" off. Then, on home:
+
+```bash
+starmole net auth add workstation --kinds oidc --names '*' --users --groups 'eng,oncall' --max-ttl 12h
+```
+
+And on the workstation:
+
+```toml
+[exchange.verifiers]
+oidc = "starmole-oidc --issuer https://sso.example.com/realms/eng --client-id starmole --require-group eng"
+```
+
+On the laptop:
+
+```console
+$ starmole login
+Sign in at https://sso.example.com/realms/eng/device?user_code=WDJB-MJHT and check the code is WDJB-MJHT
+cert      7d1e...
+groups    eng
+user      alice
+...
+```
+
+The user is the `preferred_username` claim and the groups come from `groups`.
+`--user-claim email` or `--groups-claim roles` pick others; a claim that's an object, the
+way Zitadel lists project roles, counts its keys as the groups. `--require-group` turns
+away anyone outside those groups before a certificate is signed. Leave it out and everyone
+who can sign in at the provider gets one, with whatever groups they have. A provider that
+wants a client secret gets it from `--client-secret-file`.
+
+Only sign in with a code you started yourself. Someone who gets you to enter their code
+gets a certificate with your user and groups for their machine. That's how the device
+flow works everywhere, and `--require-group` limits how much it's worth.
+
 An auth service can check other kinds of proof with other programs. How to write one is in
 [Extending starmole](extending.md#the-exchange).
 

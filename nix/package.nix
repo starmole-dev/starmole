@@ -21,6 +21,8 @@ rustPlatform.buildRustPackage {
     "starmole-cli"
     "-p"
     "starmole-verify-ssh"
+    "-p"
+    "starmole-oidc"
   ];
 
   # The tests need network namespaces, ptys and local accounts the build sandbox doesn't have.

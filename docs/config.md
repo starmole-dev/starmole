@@ -146,7 +146,7 @@ On an auth service: how machines sign in. See [Extending starmole](extending.md#
 | Key | Default | What |
 |---|---|---|
 | `ttl` | `12h` | The longest certificate a sign-in gets. The auth service's limits and what the verifier says can make it shorter. |
-| `verifiers` | none | The command that checks each kind of proof, by kind, run with `sh -c`: `ssh = "starmole-verify-ssh --ca /etc/starmole/user_ca.pub"`. |
+| `verifiers` | none | The command that checks each kind of proof, by kind, run with `sh -c`: `ssh = "starmole-verify-ssh --ca /etc/starmole/user_ca.pub"`, `oidc = "starmole-oidc --issuer ... --client-id ..."`. |
 
 ## `[daemon]`
 
