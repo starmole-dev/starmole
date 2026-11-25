@@ -255,8 +255,13 @@ const CONFIG_TEMPLATE: &str = r#"# `starmole join` fills in [network] for you. S
 # enable = true
 "#;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    starmole::caps::keep_to_self();
+    tokio::runtime::Runtime::new()?.block_on(cli())
+}
+
+async fn cli() -> Result<()> {
     if invoked_as_ssh() {
         die_on_closed_pipe();
         return ssh_mode().await;

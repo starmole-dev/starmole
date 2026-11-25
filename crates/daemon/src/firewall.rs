@@ -61,7 +61,6 @@ mod linux {
     const COMMENT: &str = "starmole-udp";
     /// How often to check the rule is still there.
     const RECHECK: Duration = Duration::from_secs(5 * 60);
-    const CAP_NET_ADMIN: u32 = 12;
 
     #[derive(Clone)]
     pub(super) struct Rule {
@@ -171,56 +170,14 @@ mod linux {
     async fn run_output(tool: &str, args: &[&str]) -> Result<String> {
         let mut command = Command::new(tool);
         command.args(args);
-        // SAFETY: runs in the child between fork and exec and only makes raw syscalls.
-        unsafe { command.pre_exec(pass_net_admin) };
+        // The daemon may hold CAP_NET_ADMIN without being root; the tool needs it too.
+        // SAFETY: pass_net_admin is fit for pre_exec.
+        unsafe { command.pre_exec(crate::caps::pass_net_admin) };
         let out = command.output().await?;
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    }
-
-    /// Lets the firewall tool have CAP_NET_ADMIN when the daemon has it without being root,
-    /// as a file capability or from systemd. This runs in the child only, so shells and other
-    /// programs the daemon starts never get it.
-    fn pass_net_admin() -> std::io::Result<()> {
-        #[repr(C)]
-        struct Header {
-            version: u32,
-            pid: i32,
-        }
-        #[repr(C)]
-        #[derive(Clone, Copy, Default)]
-        struct Data {
-            effective: u32,
-            permitted: u32,
-            inheritable: u32,
-        }
-        let bit = 1 << CAP_NET_ADMIN;
-        let header = Header {
-            version: 0x2008_0522, // _LINUX_CAPABILITY_VERSION_3
-            pid: 0,
-        };
-        let mut data = [Data::default(); 2];
-        // SAFETY: header and data are laid out as the kernel expects for version 3. Failures
-        // leave the capability out, and the tool then fails with "permission denied".
-        unsafe {
-            if libc::syscall(libc::SYS_capget, &header, data.as_mut_ptr()) == 0
-                && data[0].permitted & bit != 0
-            {
-                data[0].inheritable |= bit;
-                if libc::syscall(libc::SYS_capset, &header, data.as_ptr()) == 0 {
-                    libc::prctl(
-                        libc::PR_CAP_AMBIENT,
-                        libc::PR_CAP_AMBIENT_RAISE,
-                        CAP_NET_ADMIN as libc::c_ulong,
-                        0,
-                        0,
-                    );
-                }
-            }
-        }
-        Ok(())
     }
 }
 

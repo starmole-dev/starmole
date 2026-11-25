@@ -4,6 +4,8 @@
 
 mod accept;
 pub mod audit;
+#[cfg(target_os = "linux")]
+pub mod caps;
 mod enrollment;
 mod exchange;
 mod firewall;
