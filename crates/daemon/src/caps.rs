@@ -3,10 +3,11 @@
 //! The daemon may hold CAP_NET_ADMIN for the tun device and the firewall, from a file
 //! capability or from systemd's `AmbientCapabilities`. Ambient capabilities pass to every
 //! program a process starts, shells included, so the daemon drops its inheritable and ambient
-//! sets at start and hands the capability on only to the firewall tool.
+//! sets at start and hands its network capabilities on only to the firewall tool.
 
 const CAP_NET_ADMIN: u32 = 12;
-const NET_ADMIN: u32 = 1 << CAP_NET_ADMIN;
+const CAP_NET_RAW: u32 = 13;
+const NETWORK: u32 = 1 << CAP_NET_ADMIN | 1 << CAP_NET_RAW;
 /// `_LINUX_CAPABILITY_VERSION_3`: 64-bit sets, as two words each.
 const VERSION_3: u32 = 0x2008_0522;
 
@@ -72,17 +73,22 @@ pub fn keep_to_self() {
     ambient(libc::PR_CAP_AMBIENT_CLEAR_ALL, 0);
 }
 
-/// Lets the program about to run have CAP_NET_ADMIN, if this process has it. For
-/// `pre_exec`: it runs in the child between fork and exec and only makes raw syscalls. When
-/// something fails the capability is left out, and the program then reports the permission
-/// error itself.
-pub(crate) fn pass_net_admin() -> std::io::Result<()> {
-    if let Some(mut data) = get()
-        && data[0].permitted & NET_ADMIN != 0
-    {
-        data[0].inheritable |= NET_ADMIN;
-        if set(&data) {
-            ambient(libc::PR_CAP_AMBIENT_RAISE, CAP_NET_ADMIN);
+/// Lets the program about to run have CAP_NET_ADMIN and CAP_NET_RAW, those of them this
+/// process has. iptables needs CAP_NET_RAW as well when the firewall's rules match ipsets.
+/// For `pre_exec`: it runs in the child between fork and exec and only makes raw syscalls.
+/// When something fails the capabilities are left out, and the program then reports the
+/// permission error itself.
+pub(crate) fn pass_network_caps() -> std::io::Result<()> {
+    let Some(mut data) = get() else {
+        return Ok(());
+    };
+    let held = data[0].permitted & NETWORK;
+    data[0].inheritable |= held;
+    if held != 0 && set(&data) {
+        for cap in [CAP_NET_ADMIN, CAP_NET_RAW] {
+            if held & (1 << cap) != 0 {
+                ambient(libc::PR_CAP_AMBIENT_RAISE, cap);
+            }
         }
     }
     Ok(())

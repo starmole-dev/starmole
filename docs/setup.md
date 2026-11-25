@@ -175,8 +175,9 @@ caps = ["tun"]
 ```
 
 A daemon running as root can create the device. One running as you on Linux needs
-`CAP_NET_ADMIN`. The easiest way to get it is a system service that runs the daemon as you,
-with the capability from systemd. It keeps using your `~/.config/starmole`:
+`CAP_NET_ADMIN`, and `CAP_NET_RAW` as well to open the firewall when its rules match ipsets.
+The easiest way to get them is a system service that runs the daemon as you, with the
+capabilities from systemd. It keeps using your `~/.config/starmole`:
 
 ```bash
 sudo install -m 755 ~/.local/bin/starmole /usr/local/bin/starmole
@@ -185,17 +186,20 @@ systemctl --user disable --now starmole
 sudo systemctl enable --now starmole@$USER
 ```
 
-To stay with the user service, put the capability on the binary instead. That has to be
+On NixOS, where `/etc/systemd/system` is read-only, use the module instead (see
+[Nix](nix.md)).
+
+To stay with the user service, put the capabilities on the binary instead. That has to be
 done again whenever you replace the binary:
 
 ```bash
-sudo setcap cap_net_admin+ep ~/.local/bin/starmole
+sudo setcap cap_net_admin,cap_net_raw+ep ~/.local/bin/starmole
 systemctl --user restart starmole
 ```
 
-Either way, the programs the daemon starts, like your shells, don't get the capability.
-`starmole status` shows the device,
-its addresses, routes and per-peer links; `starmole id` prints this machine's overlay address.
+Either way, the programs the daemon starts, like your shells, don't get them. `starmole
+status` shows the device, its addresses, routes and per-peer links; `starmole id` prints this
+machine's overlay address.
 
 Machines only know each other's IPv4 addresses from their certificates, so for IPv4 between
 two machines, both need `--ipv4` in their certificates (or `ipv4` in `[tun]` plus a
@@ -353,9 +357,10 @@ shells and set up the rest themselves.
 
 ## Firewalls
 
-You don't open any ports. A daemon running as root or with `CAP_NET_ADMIN` lets its own UDP
-port through the host firewall, so peers behind strict NATs can reach it directly (see [How
-it works](how-it-works.md#getting-through-nat)). Without that, those peers use the relay.
+You don't open any ports. A daemon running as root, or with the capabilities from the tun
+section above, lets its own UDP port through the host firewall, so peers behind strict NATs
+can reach it directly (see [How it works](how-it-works.md#getting-through-nat)). Without
+that, those peers use the relay.
 
 If a host firewall drops traffic on the tun device, allow it there. With ufw on the
 workstation:

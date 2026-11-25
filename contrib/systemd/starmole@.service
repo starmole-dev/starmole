@@ -1,6 +1,6 @@
-# System service running `starmole daemon` as the user after the @, with CAP_NET_ADMIN for the
-# tun device and the firewall. Use it in place of the user service when you want tun: the
-# capability comes from systemd, so upgrades don't need setcap. It keeps using the user's
+# System service running `starmole daemon` as the user after the @, with CAP_NET_ADMIN and
+# CAP_NET_RAW for the tun device and the firewall. Use it in place of the user service when
+# you want tun: the capabilities come from systemd, so upgrades don't need setcap. It keeps using the user's
 # ~/.config/starmole. Install with:
 #   sudo install -m 755 starmole /usr/local/bin/starmole
 #   sudo cp contrib/systemd/starmole@.service /etc/systemd/system/
@@ -13,7 +13,7 @@ After=network-online.target
 [Service]
 User=%i
 ExecStart=/usr/local/bin/starmole daemon
-AmbientCapabilities=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 Restart=on-failure
 RestartSec=2
 

@@ -170,9 +170,9 @@ mod linux {
     async fn run_output(tool: &str, args: &[&str]) -> Result<String> {
         let mut command = Command::new(tool);
         command.args(args);
-        // The daemon may hold CAP_NET_ADMIN without being root; the tool needs it too.
-        // SAFETY: pass_net_admin is fit for pre_exec.
-        unsafe { command.pre_exec(crate::caps::pass_net_admin) };
+        // The daemon may hold CAP_NET_ADMIN and CAP_NET_RAW without being root; the tool needs them.
+        // SAFETY: pass_network_caps is fit for pre_exec.
+        unsafe { command.pre_exec(crate::caps::pass_network_caps) };
         let out = command.output().await?;
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());

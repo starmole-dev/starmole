@@ -272,7 +272,8 @@ pub struct NetworkConfig {
     /// UDP port to listen on, for peers that dial this node by address. Random if unset.
     pub port: Option<u16>,
     /// Let that port through the host firewall, so peers behind NATs that pick a new port
-    /// for every destination can connect directly. Needs root or CAP_NET_ADMIN.
+    /// for every destination can connect directly. Needs root or CAP_NET_ADMIN, and CAP_NET_RAW
+    /// where the firewall's rules match ipsets.
     #[serde(default = "yes")]
     pub firewall: bool,
     /// The node that renews this node's certificate. `starmole join` sets it.

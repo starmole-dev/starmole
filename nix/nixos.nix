@@ -37,7 +37,8 @@ in
         default = false;
         description = ''
           Allow the tun device (`[tun] enable = true`) and subnet routes, by giving the
-          daemon CAP_NET_ADMIN. Shells, commands, forwards and SOCKS need nothing extra.
+          daemon CAP_NET_ADMIN, and CAP_NET_RAW for opening the firewall. Shells, commands,
+          forwards and SOCKS need nothing extra.
         '';
       };
 
@@ -90,7 +91,7 @@ in
         type = lib.types.bool;
         default = false;
         description = ''
-          Install /run/wrappers/bin/starmole with CAP_NET_ADMIN, so daemons users run themselves
+          Install /run/wrappers/bin/starmole with CAP_NET_ADMIN and CAP_NET_RAW, so daemons users run themselves
           (for example from home-manager) can bring up the tun device.
         '';
       };
@@ -105,7 +106,7 @@ in
           source = lib.getExe prog.package;
           owner = "root";
           group = "root";
-          capabilities = "cap_net_admin+ep";
+          capabilities = "cap_net_admin,cap_net_raw+ep";
         };
       };
     })
@@ -161,8 +162,14 @@ in
           Group = "starmole";
           StateDirectory = "starmole";
           StateDirectoryMode = "0700";
-          AmbientCapabilities = lib.optionals cfg.tun [ "CAP_NET_ADMIN" ];
-          CapabilityBoundingSet = lib.optionals cfg.tun [ "CAP_NET_ADMIN" ];
+          AmbientCapabilities = lib.optionals cfg.tun [
+            "CAP_NET_ADMIN"
+            "CAP_NET_RAW"
+          ];
+          CapabilityBoundingSet = lib.optionals cfg.tun [
+            "CAP_NET_ADMIN"
+            "CAP_NET_RAW"
+          ];
           NoNewPrivileges = true;
           ProtectSystem = "strict";
           ProtectHome = true;
