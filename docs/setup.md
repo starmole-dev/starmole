@@ -144,7 +144,16 @@ caps = ["shell", "exec", "forward"]
 forward = ["127.0.0.1:80", "192.168.1.0/24"]
 ```
 
-Then `starmole reload`. From home:
+Then `starmole reload`. The rule can also come from the command line, which edits
+`config.toml` for you (keeping your comments) and reloads the daemon:
+
+```bash
+starmole allow add --from tag:admin --caps shell,exec,forward
+starmole allow list        # numbered
+starmole allow remove 1
+```
+
+From home:
 
 ```bash
 starmole shell workstation

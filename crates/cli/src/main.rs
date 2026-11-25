@@ -13,7 +13,7 @@ use iroh::protocol::Router;
 use starmole::audit::Entry;
 use starmole::ipc::{self, Request, Response};
 use starmole::services;
-use starmole_core::config::{Config, ConfigDir};
+use starmole_core::config::{self, Config, ConfigDir};
 use starmole_core::echo::{self, Echo};
 use starmole_core::forward::{LocalForward, SocksListen};
 use starmole_core::network::NetworkId;
@@ -63,6 +63,11 @@ enum Command {
     Peer {
         #[command(subcommand)]
         command: PeerCommand,
+    },
+    /// What members may do on this machine: the [[allow]] rules in config.toml
+    Allow {
+        #[command(subcommand)]
+        command: AllowCommand,
     },
     /// Create an invite for a new node (on an issuer: holds network.key or issuer.cert)
     Invite(certs::InviteArgs),
@@ -235,6 +240,28 @@ enum PeerCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum AllowCommand {
+    /// Add a rule and reload the daemon
+    Add {
+        /// Who: tag:admin, group:ops, user:alice, name:laptop, principal:deploy, node:<id>, or
+        /// member for anyone with a certificate
+        #[arg(long, value_delimiter = ',', required = true)]
+        from: Vec<String>,
+        /// What they may do: shell, exec, forward, tun, service:<name>
+        #[arg(long, value_delimiter = ',', required = true)]
+        caps: Vec<String>,
+        /// Local users their sessions may run as, when the daemon runs as root; the first is
+        /// the default
+        #[arg(long = "as", value_delimiter = ',')]
+        users: Vec<String>,
+    },
+    /// List the rules, numbered
+    List,
+    /// Remove a rule by its number in `starmole allow list`, and reload the daemon
+    Remove { number: usize },
+}
+
 const CONFIG_TEMPLATE: &str = r#"# `starmole join` fills in [network] for you. See docs/config.md for everything else.
 # [network]
 # id = "<network id>"
@@ -342,6 +369,7 @@ async fn cli() -> Result<()> {
         Command::Peer {
             command: PeerCommand::Add { name, node, caps },
         } => peer_add(&dir, &socket, &name, node, &caps).await,
+        Command::Allow { command } => allow(&dir, &socket, command).await,
         Command::Daemon => starmole::run(dir, socket).await,
         Command::Shell {
             forward_agent,
@@ -528,21 +556,61 @@ async fn peer_add(
     node: EndpointId,
     caps: &[String],
 ) -> Result<()> {
-    let path = dir.config_file();
-    let current = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let updated = append_peer(&current, name, node, caps)?;
-    std::fs::write(&path, updated).with_context(|| format!("writing {}", path.display()))?;
-    eprintln!("added {name} to {}", path.display());
+    dir.edit_config(|text| append_peer(text, name, node, caps))?;
+    eprintln!("added {name} to {}", dir.config_file().display());
+    reload_after_edit(socket).await;
+    Ok(())
+}
 
+/// Tells the daemon to pick up an edited config.toml, if it's running.
+async fn reload_after_edit(socket: &Path) {
     match ipc::request(socket, &Request::Reload).await {
         Ok(_) => eprintln!("daemon reloaded"),
         Err(_) => eprintln!("daemon not running; it will pick this up on start"),
     }
+}
+
+async fn allow(dir: &ConfigDir, socket: &Path, command: AllowCommand) -> Result<()> {
+    match command {
+        AllowCommand::Add { from, caps, users } => {
+            dir.edit_config(|text| config::add_allow(text, &from, &caps, &users))?;
+            eprintln!("added the rule to {}", dir.config_file().display());
+        }
+        AllowCommand::Remove { number } => {
+            dir.edit_config(|text| config::remove_allow(text, number))?;
+            eprintln!("removed rule {number} from {}", dir.config_file().display());
+        }
+        AllowCommand::List => {
+            let rules = dir.load_config()?.allow;
+            if rules.is_empty() {
+                println!("no rules: members may do nothing here");
+            }
+            for (number, rule) in (1..).zip(&rules) {
+                println!("{number}  {}", describe_rule(rule));
+            }
+            return Ok(());
+        }
+    }
+    reload_after_edit(socket).await;
     Ok(())
+}
+
+/// `tag:admin, group:ops  shell, exec  as alice`.
+fn describe_rule(rule: &config::AllowRule) -> String {
+    fn list(items: &[impl ToString]) -> String {
+        items
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    let from = list(&rule.from);
+    let caps = list(&rule.caps);
+    if rule.users.is_empty() {
+        format!("{from}  {caps}")
+    } else {
+        format!("{from}  {caps}  as {}", rule.users.join(", "))
+    }
 }
 
 /// Accepts on `listener` until Ctrl-C, running `handle` for each connection.

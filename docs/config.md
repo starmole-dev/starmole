@@ -52,7 +52,8 @@ Every machine in a network should use the same `relays` and `address_lookup`.
 ## `[[allow]]`
 
 What members with certificates may do on this machine. A member gets the caps of every
-rule that matches it; nothing matches by default.
+rule that matches it; nothing matches by default. `starmole allow add`, `list` and `remove`
+edit these from the command line.
 
 | Key | What |
 |---|---|

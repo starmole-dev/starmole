@@ -330,3 +330,53 @@ fn check_fails_without_a_daemon() {
     assert!(stderr.contains("not ready after 1s"), "{stderr}");
     assert!(stderr.contains("isn't answering"), "{stderr}");
 }
+
+#[test]
+fn allow_rules_from_the_command_line() {
+    let (_admin, node, _net, _id) = setup();
+    let dir = node.path();
+    assert_eq!(
+        ok(dir, &["allow", "list"]),
+        "no rules: members may do nothing here\n"
+    );
+    ok(
+        dir,
+        &[
+            "allow",
+            "add",
+            "--from",
+            "tag:admin",
+            "--caps",
+            "shell,forward",
+        ],
+    );
+    ok(
+        dir,
+        &[
+            "allow",
+            "add",
+            "--from",
+            "group:ops,user:bob",
+            "--caps",
+            "exec",
+            "--as",
+            "bob,deploy",
+        ],
+    );
+    assert_eq!(
+        ok(dir, &["allow", "list"]),
+        "1  tag:admin  shell, forward\n2  group:ops, user:bob  exec  as bob, deploy\n"
+    );
+    let stderr = err(
+        dir,
+        &["allow", "add", "--from", "tag:admin", "--caps", "root"],
+    );
+    assert!(stderr.contains("unknown cap"), "{stderr}");
+    ok(dir, &["allow", "remove", "1"]);
+    assert_eq!(
+        ok(dir, &["allow", "list"]),
+        "1  group:ops, user:bob  exec  as bob, deploy\n"
+    );
+    let stderr = err(dir, &["allow", "remove", "5"]);
+    assert!(stderr.contains("no rule 5"), "{stderr}");
+}

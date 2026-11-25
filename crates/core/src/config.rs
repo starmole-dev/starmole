@@ -104,13 +104,19 @@ impl ConfigDir {
     /// as it is. Fails if the file names another network. Leaves the file alone when it
     /// already says this, so a read-only config (from Nix, say) can name the network.
     pub fn join_network(&self, network: NetworkId, issuer: EndpointId) -> Result<()> {
+        self.edit_config(|text| set_network(text, network, issuer))
+    }
+
+    /// Rewrites `config.toml` (empty if it doesn't exist) with `edit`. Leaves the file alone
+    /// when nothing changes.
+    pub fn edit_config(&self, edit: impl FnOnce(&str) -> Result<String>) -> Result<()> {
         let path = self.config_file();
         let current = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let text = set_network(&current, network, issuer)?;
+        let text = edit(&current)?;
         if text == current {
             return Ok(());
         }
@@ -480,6 +486,18 @@ pub enum CapName {
     Service(String),
 }
 
+impl fmt::Display for CapName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shell => f.write_str("shell"),
+            Self::Exec => f.write_str("exec"),
+            Self::Forward => f.write_str("forward"),
+            Self::Tun => f.write_str("tun"),
+            Self::Service(name) => write!(f, "service:{name}"),
+        }
+    }
+}
+
 impl TryFrom<String> for CapName {
     type Error = String;
 
@@ -668,6 +686,20 @@ impl FromStr for Selector {
     }
 }
 
+impl fmt::Display for Selector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tag(v) => write!(f, "tag:{v}"),
+            Self::Group(v) => write!(f, "group:{v}"),
+            Self::User(v) => write!(f, "user:{v}"),
+            Self::Principal(v) => write!(f, "principal:{v}"),
+            Self::Name(v) => write!(f, "name:{v}"),
+            Self::Node(id) => write!(f, "node:{id}"),
+            Self::Member => f.write_str("member"),
+        }
+    }
+}
+
 impl<'de> Deserialize<'de> for Selector {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         String::deserialize(deserializer)?
@@ -705,6 +737,64 @@ fn set_network(config: &str, network: NetworkId, issuer: EndpointId) -> Result<S
     }
     table["id"] = toml_edit::value(network.to_string());
     table["issuer"] = toml_edit::value(issuer.to_string());
+    let text = doc.to_string();
+    Config::parse(&text)?;
+    Ok(text)
+}
+
+/// `config` with an `[[allow]]` rule added at the end, other content untouched. Fails if
+/// the result isn't a valid config, such as for an unknown cap.
+pub fn add_allow(
+    config: &str,
+    from: &[String],
+    caps: &[String],
+    users: &[String],
+) -> Result<String> {
+    let list = |items: &[String]| {
+        toml_edit::value(
+            items
+                .iter()
+                .map(String::as_str)
+                .collect::<toml_edit::Array>(),
+        )
+    };
+    let mut rule = toml_edit::Table::new();
+    rule["from"] = list(from);
+    rule["caps"] = list(caps);
+    if !users.is_empty() {
+        rule["as"] = list(users);
+    }
+    edit_allow(config, |rules| {
+        rules.push(rule);
+        Ok(())
+    })
+}
+
+/// `config` without its `number`th `[[allow]]` rule, counting from 1 as `starmole allow list`
+/// does.
+pub fn remove_allow(config: &str, number: usize) -> Result<String> {
+    edit_allow(config, |rules| {
+        if number == 0 || number > rules.len() {
+            bail!("there's no rule {number}; `starmole allow list` shows them");
+        }
+        rules.remove(number - 1);
+        Ok(())
+    })
+}
+
+/// `config` with `edit` applied to its `[[allow]]` tables. Fails if the result isn't a
+/// valid config.
+fn edit_allow(
+    config: &str,
+    edit: impl FnOnce(&mut toml_edit::ArrayOfTables) -> Result<()>,
+) -> Result<String> {
+    let mut doc: toml_edit::DocumentMut = config.parse().context("parsing config.toml")?;
+    let rules = doc
+        .entry("allow")
+        .or_insert_with(|| toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()))
+        .as_array_of_tables_mut()
+        .context("allow in config.toml isn't written as [[allow]] tables")?;
+    edit(rules)?;
     let text = doc.to_string();
     Config::parse(&text)?;
     Ok(text)
@@ -1279,5 +1369,89 @@ mod tests {
         // The same network again is fine, for rejoining.
         let config = format!("[network]\nid = \"{net}\"\n");
         assert!(set_network(&config, net, node()).is_ok());
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn allow_rules_are_added_and_removed_keeping_the_rest() {
+        let net = NetworkId::new(node());
+        let before = format!(
+            "# home\n[network]\nid = \"{net}\"\n\n[[allow]]\nfrom = [\"tag:admin\"] # me\ncaps = [\"shell\"]\n"
+        );
+        let after = add_allow(
+            &before,
+            &strings(&["group:ops", "user:bob"]),
+            &strings(&["exec", "service:grafana"]),
+            &strings(&["bob"]),
+        )
+        .unwrap();
+        assert!(
+            after.contains("# home") && after.contains("# me"),
+            "{after}"
+        );
+        let rules = Config::parse(&after).unwrap().allow;
+        assert_eq!(rules.len(), 2);
+        let added: Vec<String> = rules[1].from.iter().map(ToString::to_string).collect();
+        assert_eq!(added, ["group:ops", "user:bob"]);
+        let caps: Vec<String> = rules[1].caps.iter().map(ToString::to_string).collect();
+        assert_eq!(caps, ["exec", "service:grafana"]);
+        assert_eq!(rules[1].users, ["bob"]);
+
+        let removed = remove_allow(&after, 1).unwrap();
+        assert!(removed.contains("# home"), "{removed}");
+        let rules = Config::parse(&removed).unwrap().allow;
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            rules[0].from,
+            [Selector::Group("ops".into()), Selector::User("bob".into())]
+        );
+    }
+
+    #[test]
+    fn bad_allow_edits_are_refused() {
+        let net = NetworkId::new(node());
+        let config = format!("[network]\nid = \"{net}\"\n");
+        let (from, caps) = (strings(&["tag:admin"]), strings(&["shell"]));
+        let err = add_allow(&config, &from, &strings(&["root"]), &[]).unwrap_err();
+        assert!(format!("{err:#}").contains("unknown cap"), "{err:#}");
+        let err = add_allow(&config, &strings(&["admin"]), &caps, &[]).unwrap_err();
+        assert!(format!("{err:#}").contains("tag:server"), "{err:#}");
+        // Rules need a network to check certificates against.
+        let err = add_allow("", &from, &caps, &[]).unwrap_err();
+        assert!(format!("{err:#}").contains("[network] id"), "{err:#}");
+        for number in [0, 1] {
+            let err = remove_allow(&config, number).unwrap_err();
+            assert!(err.to_string().contains("allow list"), "{err}");
+        }
+    }
+
+    #[test]
+    fn selectors_and_caps_print_as_written() {
+        for text in [
+            "tag:a",
+            "group:b",
+            "user:c@d",
+            "principal:e",
+            "name:f",
+            "member",
+        ] {
+            assert_eq!(text.parse::<Selector>().unwrap().to_string(), text);
+        }
+        for text in [
+            "shell",
+            "exec",
+            "forward",
+            "tun",
+            "service:grafana",
+            "service:*",
+        ] {
+            assert_eq!(
+                CapName::try_from(text.to_string()).unwrap().to_string(),
+                text
+            );
+        }
     }
 }
