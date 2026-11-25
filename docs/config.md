@@ -44,6 +44,7 @@ operators = ["john"]
 | `relays` | `["default"]` | Relays to use, in order: `"default"` for n0's public relays, or URLs of your own (`iroh-relay`). An empty list turns relaying off, and then machines behind NAT may not reach each other. |
 | `address_lookup` | `true` | Where machines publish and find each other's addresses. `true` uses n0's DNS service, `false` turns lookup off (peers need `addrs`), and `{ pkarr = "https://dns.example.com/pkarr", dns = "dns.example.com" }` uses your own `iroh-dns-server`. `dns` is optional. |
 | `port` | random | UDP port to listen on. Only useful when peers dial this machine by address, or for a port forward on your router; port mapping over UPnP, PCP and NAT-PMP happens either way. |
+| `firewall` | `true` | Let the UDP port in through the host firewall, so peers behind strict NATs can connect directly. Needs root or `CAP_NET_ADMIN`; on Linux it uses iptables, on macOS the application firewall. See [How it works](how-it-works.md#getting-through-nat). |
 | `ssh_ca` | none | SSH certificate authorities to accept user certificates from, as OpenSSH public key lines, like sshd's `TrustedUserCAKeys`. A machine with a valid certificate from one of them for its key is a member here; `principal:` rules decide what it may do. See [setup](setup.md#using-an-ssh-certificate-authority). |
 
 Every machine in a network should use the same `relays` and `address_lookup`.

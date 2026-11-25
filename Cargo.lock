@@ -3628,6 +3628,7 @@ dependencies = [
  "anyhow",
  "ipnet",
  "iroh",
+ "libc",
  "serde",
  "serde_json",
  "starmole-core",

@@ -271,6 +271,10 @@ pub struct NetworkConfig {
     pub address_lookup: AddressLookup,
     /// UDP port to listen on, for peers that dial this node by address. Random if unset.
     pub port: Option<u16>,
+    /// Let that port through the host firewall, so peers behind NATs that pick a new port
+    /// for every destination can connect directly. Needs root or CAP_NET_ADMIN.
+    #[serde(default = "yes")]
+    pub firewall: bool,
     /// The node that renews this node's certificate. `starmole join` sets it.
     pub issuer: Option<EndpointId>,
     /// SSH certificate authorities whose user certificates for a node's key count as
@@ -286,10 +290,15 @@ impl Default for NetworkConfig {
             relays: default_relays(),
             address_lookup: AddressLookup::N0,
             port: None,
+            firewall: true,
             issuer: None,
             ssh_ca: Vec::new(),
         }
     }
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_relays() -> Vec<Relay> {
@@ -738,6 +747,23 @@ mod tests {
         assert_eq!(c.network.ssh_ca[0].to_string(), ca);
         let err = Config::parse("[network]\nssh_ca = [\"ssh-ed25519 nope\"]\n").unwrap_err();
         assert!(format!("{err:#}").contains("OpenSSH public key"), "{err:#}");
+    }
+
+    #[test]
+    fn the_firewall_is_opened_unless_turned_off() {
+        assert!(Config::parse("").unwrap().network.firewall);
+        assert!(
+            Config::parse("[network]\nport = 41641\n")
+                .unwrap()
+                .network
+                .firewall
+        );
+        assert!(
+            !Config::parse("[network]\nfirewall = false\n")
+                .unwrap()
+                .network
+                .firewall
+        );
     }
 
     #[test]

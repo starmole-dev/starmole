@@ -6,6 +6,7 @@ mod accept;
 pub mod audit;
 mod enrollment;
 mod exchange;
+mod firewall;
 mod forwards;
 pub mod ipc;
 pub mod services;
@@ -185,6 +186,7 @@ pub struct Daemon {
     acceptor: Acceptor,
     /// Works around iroh not mapping ports over PCP/NAT-PMP.
     _portmap: Option<PortMap>,
+    firewall: Option<firewall::Firewall>,
     _renewal: Task,
     _sync: SyncTask,
     _cert_watch: Task,
@@ -426,6 +428,13 @@ impl Builder {
             Arc::new(InnerHooks(inner.this.clone())),
         );
         let _portmap = portmap::start(inner.endpoint.clone());
+        let firewall = inner
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .network
+            .firewall
+            .then(|| firewall::Firewall::open(&inner.endpoint));
         let _renewal = enrollment::spawn_renewal(inner.this.clone());
         let _sync = inner.membership.spawn_sync();
         let _cert_watch = watch_certs(inner.this.clone(), inner.policy.cache.changes());
@@ -434,6 +443,7 @@ impl Builder {
             inner,
             acceptor,
             _portmap,
+            firewall,
             _renewal,
             _sync,
             _cert_watch,
@@ -475,6 +485,9 @@ impl Daemon {
         self.inner.forwards.stop_all();
         self.inner.tun.down().await;
         self.acceptor.shutdown().await;
+        if let Some(firewall) = self.firewall {
+            firewall.close().await;
+        }
         Ok(())
     }
 }

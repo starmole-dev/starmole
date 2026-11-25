@@ -14,9 +14,8 @@ pub fn local_only() -> NetworkConfig {
         id: None,
         relays: vec![],
         address_lookup: AddressLookup::Off,
-        port: None,
-        issuer: None,
-        ssh_ca: vec![],
+        firewall: false,
+        ..NetworkConfig::default()
     }
 }
 

@@ -8,6 +8,7 @@ rust-version.workspace = true
 anyhow.workspace = true
 ipnet.workspace = true
 iroh.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 starmole-core.workspace = true

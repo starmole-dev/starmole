@@ -53,6 +53,15 @@ Connections go through [iroh](https://iroh.computer):
   works, traffic moves to it; the relay stays as a fallback.
 - The daemon also asks the router for a port mapping over UPnP, PCP or NAT-PMP, which makes
   direct paths possible behind NATs that would otherwise block them.
+- A port mapping only helps if the machine itself takes the packets. Where the daemon may
+  change the firewall (root, or `CAP_NET_ADMIN`, which tun needs anyway), it lets its own UDP
+  port in: on Linux with one iptables rule per address family, removed when it stops, and on
+  macOS by allowing the starmole binary in the application firewall. Without that, a peer
+  behind a NAT that picks a new port for each destination, common at work and on mobile
+  networks, stays on the relay. The port only speaks QUIC, and every connection has to prove
+  its node key before anything else happens. `[network] firewall = false` turns it off.
+  Firewalls run only through nftables, like firewalld or NixOS with `networking.nftables`,
+  aren't handled yet.
 
 The relay only ever sees encrypted QUIC packets. `starmole status` and `starmole ping` show
 whether a connection is direct or relayed. `starmole status` also lists members it isn't connected to,
