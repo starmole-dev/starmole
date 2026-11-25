@@ -146,6 +146,8 @@ pub struct CertCache {
     changed: watch::Sender<u64>,
     /// Set when the network requires sign-in.
     sign_in: RwLock<Option<SignIn>>,
+    /// Rules signed into the network policy for this machine, when it takes them.
+    signed_rules: RwLock<Arc<Vec<AllowRule>>>,
 }
 
 /// A network's requirement that people sign in: from when, and at which auth services.
@@ -174,6 +176,7 @@ impl Default for CertCache {
             held: RwLock::default(),
             changed: watch::Sender::new(0),
             sign_in: RwLock::default(),
+            signed_rules: RwLock::default(),
         }
     }
 }
@@ -225,6 +228,19 @@ impl CertCache {
         let held = self.read();
         let entry = held.get(peer).filter(|h| h.valid_at(now))?;
         Some(f(&entry.verified.identity))
+    }
+
+    /// Sets the signed rules this machine takes, after its own.
+    pub fn set_signed_rules(&self, rules: Vec<AllowRule>) {
+        *self.signed_rules.write().expect("cert cache lock poisoned") = Arc::new(rules);
+    }
+
+    /// The signed rules this machine takes.
+    pub fn signed_rules(&self) -> Arc<Vec<AllowRule>> {
+        self.signed_rules
+            .read()
+            .expect("cert cache lock poisoned")
+            .clone()
     }
 
     /// Sets what the network requires of people, from its policy.
@@ -326,7 +342,7 @@ impl CertCache {
 impl Selector {
     /// Whether this matches `peer`, with `identity` from its credential. Users, groups and
     /// principals only match when `people` count.
-    fn matches(&self, peer: &EndpointId, identity: &Identity, people: bool) -> bool {
+    pub(crate) fn matches(&self, peer: &EndpointId, identity: &Identity, people: bool) -> bool {
         match self {
             Selector::Tag(tag) => identity.tags.contains(tag),
             Selector::Group(group) => people && identity.groups.contains(group),
@@ -339,8 +355,9 @@ impl Selector {
     }
 }
 
-/// Grants caps by `[[allow]]` rules matched against peers' verified certificates. Any
-/// peer with a valid certificate is a member; caps need a matching rule.
+/// Grants caps by `[[allow]]` rules, this machine's own and then any signed ones it takes,
+/// matched against peers' verified certificates. Any peer with a valid certificate is a
+/// member; caps need a matching rule.
 #[derive(Debug)]
 pub struct CertPolicy {
     rules: Vec<AllowRule>,
@@ -368,11 +385,12 @@ impl Policy for CertPolicy {
     }
 
     fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
+        let signed = self.certs.signed_rules();
         self.certs
             .with_people(peer, cert::now(), |identity, people| {
                 let allowed = |count: bool| {
                     let has = |test: &dyn Fn(&CapName) -> bool| {
-                        self.rules.iter().any(|rule| {
+                        self.rules.iter().chain(signed.iter()).any(|rule| {
                             rule.caps.iter().any(test)
                                 && rule.from.iter().any(|s| s.matches(peer, identity, count))
                         })
@@ -402,12 +420,14 @@ impl Policy for CertPolicy {
     }
 
     fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String> {
+        let signed = self.certs.signed_rules();
         self.certs
             .with_people(peer, cert::now(), |identity, people| {
                 let count = people != People::Ignored;
                 let matching = self
                     .rules
                     .iter()
+                    .chain(signed.iter())
                     .filter(|rule| rule.from.iter().any(|s| s.matches(peer, identity, count)))
                     .map(|rule| (&rule.caps[..], &rule.users[..]));
                 users_granted(matching, cap)

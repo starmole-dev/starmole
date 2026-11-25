@@ -547,11 +547,17 @@ pub struct PolicyConfig {
     /// Whether to act on it, such as requiring sign-in. `false` leaves only this machine's
     /// own rules.
     pub follow: bool,
+    /// Whether to take the rules signed into the network policy for this machine, after its
+    /// own. Off unless set, since they let whoever holds the network key grant access here.
+    pub signed_rules: bool,
 }
 
 impl Default for PolicyConfig {
     fn default() -> Self {
-        Self { follow: true }
+        Self {
+            follow: true,
+            signed_rules: false,
+        }
     }
 }
 
@@ -709,7 +715,7 @@ impl<'de> Deserialize<'de> for Selector {
 }
 
 /// Fails unless `name` looks like a local user name.
-fn check_user_name(name: &str) -> Result<()> {
+pub(crate) fn check_user_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && !name.starts_with('-')
         && name

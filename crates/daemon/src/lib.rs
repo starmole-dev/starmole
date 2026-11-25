@@ -323,6 +323,7 @@ impl Builder {
         );
         membership.set_issuer(config.network.issuer);
         membership.set_follow(config.policy.follow);
+        membership.set_signed_rules(config.policy.signed_rules);
 
         let issuer = enroll::Service::new(membership.clone());
         issuer.set(enrollment::load_issuer(
@@ -671,6 +672,10 @@ impl Inner {
             Request::RequireSignIn { from } => {
                 Ok(Response::Policy(Some(self.issuer.require_sign_in(from)?)))
             }
+            Request::RuleAdd(rule) => Ok(Response::Policy(Some(self.issuer.add_rule(rule)?))),
+            Request::RuleRemove { number } => {
+                Ok(Response::Policy(Some(self.issuer.remove_rule(number)?)))
+            }
             Request::Policy => Ok(Response::Policy(self.membership.policy())),
             Request::WhyRefused { peer } => {
                 let node = self.resolve(&peer)?;
@@ -698,6 +703,7 @@ impl Inner {
         );
         self.membership.set_issuer(config.network.issuer);
         self.membership.set_follow(config.policy.follow);
+        self.membership.set_signed_rules(config.policy.signed_rules);
         self.cert_changed.notify_one();
         if self.issuer.get().map(|issuer| issuer.network()) != config.network.id {
             self.issuer.set(enrollment::load_issuer(
@@ -1113,7 +1119,9 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
         | Request::WhyRefused { .. }
         | Request::AuthAdd { .. }
         | Request::AuthRemove { .. }
-        | Request::RequireSignIn { .. } => false,
+        | Request::RequireSignIn { .. }
+        | Request::RuleAdd(_)
+        | Request::RuleRemove { .. } => false,
     };
     looks_only
         || uid == 0

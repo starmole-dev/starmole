@@ -24,11 +24,11 @@ extensions: a peer whose identity checks out against something this machine trus
 what this machine's rules allow. An identity provider, a policy engine or a hosted service
 can only narrow that.
 
-There's one place where something other than the machine has a say, and it's the one
-starmole already has: whoever signs certificates decides who is in which group. Machines decide
-what a group may do. The network key bounds the signer, since an issuer certificate lists
-the names, tags and groups it may hand out and for how long, and machines refuse anything
-outside that.
+Something other than the machine has a say in two places. In the first, whoever signs
+certificates decides who is in which group, and machines decide what a group may do. The
+network key bounds the signer, since an issuer certificate lists the names, tags and groups
+it may hand out and for how long, and machines refuse anything outside that. The second is
+signed rules (seam 6 below), which a machine takes only when its own config says so.
 
 ## The seams
 
@@ -97,13 +97,12 @@ read from it.
 
 ### 6. Policy for many machines (partly built)
 
-Revocation lists and the network policy already spread through the network signed by the
-network key, without a server. The policy names the auth services and whether sign-in is
-required (see [How it works](how-it-works.md#from-a-few-machines-to-many)). Rules and
-time-limited grants could spread the same way. You keep policy in a
-repository, sign it with the network key, and every machine picks it up within seconds and
-checks the signature before using it. A machine's own `config.toml` still decides whether it
-takes signed policy at all.
+Revocation lists and the network policy spread through the network signed by the network
+key, without a server. The policy names the auth services, whether sign-in is required, and
+signed `[[allow]]` rules for the machines that take them (see [How it
+works](how-it-works.md#from-a-few-machines-to-many)). Each machine checks the signature
+before using any of it, and its own `config.toml` decides whether it takes signed rules at
+all. Not built: time-limited grants, and signing policy kept in a repository from CI.
 
 ## The exchange
 

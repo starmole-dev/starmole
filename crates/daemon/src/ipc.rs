@@ -15,7 +15,7 @@ use starmole_core::cert::IssuerLimits;
 use starmole_core::enroll::InviteSpec;
 use starmole_core::framing::{read_frame, write_frame};
 use starmole_core::network::NetworkId;
-use starmole_core::network_policy::NetworkPolicy;
+use starmole_core::network_policy::{NetworkPolicy, SignedRule};
 use starmole_proto_tun::engine::LinkPath;
 use tokio::net::UnixStream;
 
@@ -73,6 +73,13 @@ pub enum Request {
     /// network key.
     RequireSignIn {
         from: Option<u64>,
+    },
+    /// Add a signed rule, as the node holding the network key.
+    RuleAdd(SignedRule),
+    /// Remove the signed rule with this number, counting from 1, as the node holding the
+    /// network key.
+    RuleRemove {
+        number: usize,
     },
     /// The newest network policy this node has.
     Policy,

@@ -17,6 +17,7 @@ use starmole_core::config::{self, Config, ConfigDir};
 use starmole_core::echo::{self, Echo};
 use starmole_core::forward::{LocalForward, SocksListen};
 use starmole_core::network::NetworkId;
+use starmole_core::network_policy::SignedRule;
 use starmole_core::{EndpointId, addr, endpoint, keyfile};
 use starmole_proto_fwd::{forward_connection, socks};
 use starmole_proto_shell::channels::ClientForwards;
@@ -202,6 +203,35 @@ enum NetCommand {
         #[command(subcommand)]
         command: AuthCommand,
     },
+    /// Rules signed with the network key, for machines with `[policy] signed_rules = true`
+    Rules {
+        #[command(subcommand)]
+        command: RulesCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum RulesCommand {
+    /// Sign a rule into the network policy (on the node holding the network key)
+    Add {
+        /// Which machines take it, by their certificates: tag:server, name:workstation, or
+        /// member for all
+        #[arg(long, value_delimiter = ',', required = true)]
+        on: Vec<String>,
+        /// Who it's for: tag:admin, group:ops, user:alice, name:laptop, node:<id>, member
+        #[arg(long, value_delimiter = ',', required = true)]
+        from: Vec<String>,
+        /// What they may do: shell, exec, forward, tun, service:<name>
+        #[arg(long, value_delimiter = ',', required = true)]
+        caps: Vec<String>,
+        /// Local users their sessions may run as, when the daemon runs as root; never root
+        #[arg(long = "as", value_delimiter = ',')]
+        users: Vec<String>,
+    },
+    /// List the signed rules, numbered
+    List,
+    /// Remove a signed rule by its number in `starmole net rules list`
+    Remove { number: usize },
 }
 
 #[derive(Subcommand)]
@@ -361,6 +391,26 @@ async fn cli() -> Result<()> {
             }
             AuthCommand::List => certs::show_policy(&socket, Request::Policy).await,
         },
+        Command::Net {
+            command: NetCommand::Rules { command },
+        } => {
+            let request = match command {
+                RulesCommand::Add {
+                    on,
+                    from,
+                    caps,
+                    users,
+                } => Request::RuleAdd(SignedRule {
+                    on,
+                    from,
+                    caps,
+                    users,
+                }),
+                RulesCommand::List => Request::Policy,
+                RulesCommand::Remove { number } => Request::RuleRemove { number },
+            };
+            certs::show_rules(&socket, request).await
+        }
         Command::Cert { command } => certs::run(&dir, &socket, command).await,
         Command::Login { with } => certs::login(&dir, &socket, with).await,
         Command::Invite(args) => certs::invite(&socket, args).await,

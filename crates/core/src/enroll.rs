@@ -23,7 +23,7 @@ use crate::cert::{
 use crate::framing::{read_frame, write_frame};
 use crate::membership::Membership;
 use crate::network::NetworkId;
-use crate::network_policy::{AuthService, NetworkPolicy, PolicyBody};
+use crate::network_policy::{AuthService, NetworkPolicy, PolicyBody, SignedRule};
 use crate::{hex, keyfile};
 
 pub const ALPN: &[u8] = b"starmole/enroll/1";
@@ -520,6 +520,31 @@ impl Issuer {
         Ok(policy)
     }
 
+    /// Adds `rule` at the end of the signed rules. Needs the network key.
+    pub fn add_rule(&self, rule: SignedRule, now: u64) -> Result<NetworkPolicy> {
+        self.need_network_key("signing rules")?;
+        rule.parse()?;
+        let mut state = self.lock();
+        let policy = self.revise_policy(&mut state, now, |body| body.rules.push(rule))?;
+        self.save(&state)?;
+        Ok(policy)
+    }
+
+    /// Removes the `number`th signed rule, counting from 1. Needs the network key.
+    pub fn remove_rule(&self, number: usize, now: u64) -> Result<NetworkPolicy> {
+        self.need_network_key("signing rules")?;
+        let mut state = self.lock();
+        let count = state.policy.as_ref().map_or(0, |p| p.body.rules.len());
+        if number == 0 || number > count {
+            bail!("there's no signed rule {number}; `starmole net rules list` shows them");
+        }
+        let policy = self.revise_policy(&mut state, now, |body| {
+            body.rules.remove(number - 1);
+        })?;
+        self.save(&state)?;
+        Ok(policy)
+    }
+
     /// The newest network policy this issuer signed.
     pub fn policy(&self) -> Option<NetworkPolicy> {
         self.lock().policy.clone()
@@ -545,6 +570,7 @@ impl Issuer {
                 version: 0,
                 auth: Vec::new(),
                 require_sign_in: None,
+                rules: Vec::new(),
             },
             |policy| policy.body.clone(),
         );
@@ -726,6 +752,22 @@ impl Service {
     pub fn require_sign_in(&self, from: Option<u64>) -> Result<NetworkPolicy> {
         let issuer = self.caught_up()?;
         let policy = issuer.require_sign_in(from, cert::now())?;
+        self.publish(&issuer);
+        Ok(policy)
+    }
+
+    /// Adds a signed rule through the issuer. See [`Issuer::add_rule`].
+    pub fn add_rule(&self, rule: SignedRule) -> Result<NetworkPolicy> {
+        let issuer = self.caught_up()?;
+        let policy = issuer.add_rule(rule, cert::now())?;
+        self.publish(&issuer);
+        Ok(policy)
+    }
+
+    /// Removes a signed rule through the issuer. See [`Issuer::remove_rule`].
+    pub fn remove_rule(&self, number: usize) -> Result<NetworkPolicy> {
+        let issuer = self.caught_up()?;
+        let policy = issuer.remove_rule(number, cert::now())?;
         self.publish(&issuer);
         Ok(policy)
     }

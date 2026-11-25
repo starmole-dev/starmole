@@ -283,6 +283,21 @@ pub async fn show_policy(socket: &Path, request: Request) -> Result<()> {
     Ok(())
 }
 
+/// Sends `request` and prints the signed rules in the policy it returns, numbered.
+pub async fn show_rules(socket: &Path, request: Request) -> Result<()> {
+    let rules = match ipc::request(socket, &request).await? {
+        Response::Policy(policy) => policy.map(|p| p.body.rules).unwrap_or_default(),
+        other => bail!("unexpected response: {other:?}"),
+    };
+    if rules.is_empty() {
+        println!("no signed rules");
+    }
+    for (number, rule) in (1..).zip(&rules) {
+        println!("{number}  {rule}");
+    }
+    Ok(())
+}
+
 /// Unix time as local date and time, to the minute.
 pub(crate) fn local_time(unix: u64) -> String {
     chrono::DateTime::from_timestamp(unix as i64, 0)

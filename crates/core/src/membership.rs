@@ -29,6 +29,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::cert::{self, CertError, RevocationList, Revocations};
+use crate::config::AllowRule;
 use crate::framing::{read_frame, write_frame};
 use crate::guard::Admission;
 use crate::identity::{Credential, Trust};
@@ -149,6 +150,8 @@ struct Inner {
     sync_now: Arc<Notify>,
     /// Whether to act on the network policy: `[policy] follow`.
     follow: AtomicBool,
+    /// Whether to take the rules signed into it: `[policy] signed_rules`.
+    signed_rules: AtomicBool,
 }
 
 /// Set while the node is configured for a network.
@@ -205,6 +208,7 @@ impl Membership {
             issuer: Mutex::default(),
             sync_now: Arc::default(),
             follow: AtomicBool::new(true),
+            signed_rules: AtomicBool::new(false),
         }))
     }
 
@@ -262,15 +266,61 @@ impl Membership {
         self.apply_policy();
     }
 
-    /// Hands what the network policy requires of people to the cert cache, unless this node
-    /// doesn't follow the policy.
+    /// Whether to take the rules signed into the network policy, as `[policy] signed_rules`
+    /// says.
+    pub fn set_signed_rules(&self, take: bool) {
+        self.0.signed_rules.store(take, Ordering::Relaxed);
+        self.apply_policy();
+    }
+
+    /// Hands what the network policy requires of people, and the signed rules for this node
+    /// if it takes them, to the cert cache. Nothing, if this node doesn't follow the policy.
     fn apply_policy(&self) {
         let state = self.0.state.read().expect("membership lock poisoned");
-        let policy = state.as_ref().and_then(|state| state.policy.as_ref());
+        let state = state.as_ref();
         let follow = self.0.follow.load(Ordering::Relaxed);
+        let policy = state
+            .and_then(|state| state.policy.as_ref())
+            .filter(|_| follow);
         self.0
             .certs
-            .set_sign_in(policy.filter(|_| follow).and_then(NetworkPolicy::sign_in));
+            .set_sign_in(policy.and_then(NetworkPolicy::sign_in));
+        let rules = match (state, policy) {
+            (Some(state), Some(policy)) if self.0.signed_rules.load(Ordering::Relaxed) => {
+                self.rules_for_me(state, policy)
+            }
+            _ => Vec::new(),
+        };
+        self.0.certs.set_signed_rules(rules);
+    }
+
+    /// The rules in `policy` that are `on` this node, matched against its own certificate.
+    /// Rules this node can't read, such as ones with a cap it doesn't know, are skipped.
+    fn rules_for_me(&self, state: &State, policy: &NetworkPolicy) -> Vec<AllowRule> {
+        let me = self.0.endpoint.id();
+        let Some(identity) = state
+            .own
+            .as_ref()
+            .and_then(|own| own.verify(&state.trust(), &me, cert::now()).ok())
+            .map(|verified| verified.identity)
+        else {
+            return Vec::new();
+        };
+        policy
+            .body
+            .rules
+            .iter()
+            .filter_map(|signed| match signed.parse() {
+                Ok((on, rule)) => on
+                    .iter()
+                    .any(|s| s.matches(&me, &identity, true))
+                    .then_some(rule),
+                Err(e) => {
+                    tracing::warn!("skipping signed rule \"{signed}\": {e:#}");
+                    None
+                }
+            })
+            .collect()
     }
 
     /// This node's network and credential, if it has both.
@@ -794,6 +844,7 @@ mod tests {
                 version,
                 auth: Vec::new(),
                 require_sign_in: None,
+                rules: Vec::new(),
             };
             NetworkPolicy::sign(body, &self.key).unwrap()
         }

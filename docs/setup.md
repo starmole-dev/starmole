@@ -578,6 +578,31 @@ and `starmole net auth require --off` stops requiring it.
 A machine that should keep to its own rules whatever the network says sets
 `[policy] follow = false`.
 
+## Rules for many machines
+
+With a handful of machines, `starmole allow add` on each is fine. With more, you can write a
+rule once on the machine holding the network key and let it spread:
+
+```bash
+starmole net rules add --on tag:server --from tag:admin --caps shell,exec,forward
+starmole net rules list
+starmole net rules remove 1
+```
+
+`--on` says which machines it's for, matched against their certificates (`member` for
+all), and the rest is the same as in `[[allow]]`. The rule is signed into the network policy
+and reaches every member within seconds, but a machine only takes it when its
+`config.toml` says so:
+
+```toml
+[policy]
+signed_rules = true
+```
+
+It then adds the signed rules that are on it after its own. With that line, whoever holds
+the network key can grant access on that machine without touching it, so leave it out where
+only the machine's own config should decide. A signed rule can't run sessions as root.
+
 ## Using your own relay and lookup servers
 
 By default machines publish their addresses to n0's public DNS service and use n0's

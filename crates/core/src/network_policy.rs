@@ -2,10 +2,13 @@
 //! is a member. It spreads with the certificates, and a newer version replaces an older
 //! one. It names the network's auth services, and whether people have to sign in at one.
 
+use std::fmt;
+
 use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
 use crate::cert::{Cert, CertError, Chain, signed_message};
+use crate::config::{AllowRule, CapName, Selector, check_user_name};
 use crate::network::NetworkId;
 use crate::policy::SignIn;
 
@@ -30,6 +33,68 @@ pub struct PolicyBody {
     /// Unix time from which people must sign in at an auth service for their user, groups and
     /// principals to count. `None` when they needn't.
     pub require_sign_in: Option<u64>,
+    /// Rules for the machines that take signed rules, in order.
+    pub rules: Vec<SignedRule>,
+}
+
+/// An `[[allow]]` rule signed into the policy, for the machines it's `on`. Selectors and caps
+/// are kept as text, so a machine that doesn't know one skips that rule and keeps the others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRule {
+    /// Which machines take it, matched against their own certificates.
+    pub on: Vec<String>,
+    pub from: Vec<String>,
+    pub caps: Vec<String>,
+    /// Local users sessions may run as, when the daemon runs as root. Never root itself.
+    pub users: Vec<String>,
+}
+
+impl SignedRule {
+    /// The machines it's for and the rule they take, or why it isn't a valid rule.
+    pub fn parse(&self) -> anyhow::Result<(Vec<Selector>, AllowRule)> {
+        let selectors = |items: &[String], what: &str| -> anyhow::Result<Vec<Selector>> {
+            anyhow::ensure!(!items.is_empty(), "a signed rule needs {what}");
+            items
+                .iter()
+                .map(|s| s.parse().map_err(anyhow::Error::msg))
+                .collect()
+        };
+        let on = selectors(&self.on, "--on")?;
+        let from = selectors(&self.from, "--from")?;
+        anyhow::ensure!(!self.caps.is_empty(), "a signed rule needs --caps");
+        let caps = self
+            .caps
+            .iter()
+            .map(|cap| CapName::try_from(cap.clone()).map_err(anyhow::Error::msg))
+            .collect::<anyhow::Result<_>>()?;
+        for user in &self.users {
+            anyhow::ensure!(user != "root", "a signed rule can't run sessions as root");
+            check_user_name(user)?;
+        }
+        let rule = AllowRule {
+            from,
+            caps,
+            users: self.users.clone(),
+        };
+        Ok((on, rule))
+    }
+}
+
+impl fmt::Display for SignedRule {
+    /// `on tag:server: tag:admin  shell, exec  as alice`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "on {}: {}  {}",
+            self.on.join(", "),
+            self.from.join(", "),
+            self.caps.join(", ")
+        )?;
+        if !self.users.is_empty() {
+            write!(f, "  as {}", self.users.join(", "))?;
+        }
+        Ok(())
+    }
 }
 
 /// A [`PolicyBody`] signed by the network key.
@@ -93,6 +158,7 @@ mod tests {
             version,
             auth: Vec::new(),
             require_sign_in: None,
+            rules: Vec::new(),
         };
         NetworkPolicy::sign(body, key).unwrap()
     }
@@ -127,10 +193,57 @@ mod tests {
             version: 1,
             auth: Vec::new(),
             require_sign_in: None,
+            rules: Vec::new(),
         };
         assert_eq!(
             NetworkPolicy::sign(body, &other).unwrap_err(),
             CertError::WrongSigningKey
         );
+    }
+
+    fn rule(on: &[&str], caps: &[&str], users: &[&str]) -> SignedRule {
+        let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
+        SignedRule {
+            on: strings(on),
+            from: strings(&["tag:admin"]),
+            caps: strings(caps),
+            users: strings(users),
+        }
+    }
+
+    #[test]
+    fn signed_rules_parse_into_the_machines_and_the_rule() {
+        let signed = rule(
+            &["tag:server", "name:db"],
+            &["shell", "service:grafana"],
+            &["alice"],
+        );
+        let (on, allow) = signed.parse().unwrap();
+        assert_eq!(
+            on,
+            [Selector::Tag("server".into()), Selector::Name("db".into())]
+        );
+        assert_eq!(allow.from, [Selector::Tag("admin".into())]);
+        assert_eq!(
+            allow.caps,
+            [CapName::Shell, CapName::Service("grafana".into())]
+        );
+        assert_eq!(allow.users, ["alice"]);
+        assert_eq!(
+            signed.to_string(),
+            "on tag:server, name:db: tag:admin  shell, service:grafana  as alice"
+        );
+    }
+
+    #[test]
+    fn bad_signed_rules_say_why() {
+        let why = |signed: SignedRule| format!("{:#}", signed.parse().unwrap_err());
+        assert!(why(rule(&[], &["shell"], &[])).contains("--on"));
+        assert!(why(rule(&["tag:server"], &[], &[])).contains("--caps"));
+        assert!(why(rule(&["server"], &["shell"], &[])).contains("tag:server"));
+        // A cap from a newer version: this machine skips the rule.
+        assert!(why(rule(&["member"], &["teleport"], &[])).contains("unknown cap"));
+        assert!(why(rule(&["member"], &["shell"], &["root"])).contains("root"));
+        assert!(why(rule(&["member"], &["shell"], &["-x"])).contains("user name"));
     }
 }

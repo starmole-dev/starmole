@@ -137,6 +137,7 @@ caps = ["service:grafana"]
 | Key | Default | What |
 |---|---|---|
 | `follow` | `true` | Whether this machine acts on the network policy, such as a requirement to sign in. `false` keeps only this machine's own rules. |
+| `signed_rules` | `false` | Whether this machine takes the rules signed into the network policy that are `on` it, after its own. They let whoever holds the network key grant access here. See [setup](setup.md#rules-for-many-machines). |
 
 ## `[exchange]`
 

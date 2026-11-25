@@ -197,8 +197,17 @@ refused, and `starmole status` reminds people who haven't signed in. Leave out `
 require it right away. A machine with `[policy] follow = false` ignores all of this and
 keeps to its own rules.
 
-Through all three steps, what a peer may do on a machine is still that machine's
-`[[allow]]` rules. The policy and the auth service only decide who a peer is.
+**Rules for many machines.** Writing the same `[[allow]]` rule on every server gets old.
+`starmole net rules add --on tag:server --from tag:admin --caps shell` signs the rule into
+the network policy, and it spreads with it. A machine takes signed rules only with
+`[policy] signed_rules = true`, and then only those whose `--on` matches its own
+certificate, after its own rules. A signed rule can't run sessions as root, and a machine
+that doesn't know a cap in one skips that rule.
+
+Until a machine turns on signed rules, what a peer may do there is that machine's own
+`[[allow]]` rules, and the policy and the auth service only decide who a peer is. Turning
+them on means whoever holds the network key can grant access there too, so leave it off on
+machines where only their own config should decide.
 
 ## Services
 
