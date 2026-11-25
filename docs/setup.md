@@ -175,14 +175,26 @@ caps = ["tun"]
 ```
 
 A daemon running as root can create the device. One running as you on Linux needs
-`CAP_NET_ADMIN` on the binary:
+`CAP_NET_ADMIN`. The easiest way to get it is a system service that runs the daemon as you,
+with the capability from systemd. It keeps using your `~/.config/starmole`:
+
+```bash
+sudo install -m 755 ~/.local/bin/starmole /usr/local/bin/starmole
+sudo cp contrib/systemd/starmole@.service /etc/systemd/system/
+systemctl --user disable --now starmole
+sudo systemctl enable --now starmole@$USER
+```
+
+To stay with the user service, put the capability on the binary instead. That has to be
+done again whenever you replace the binary:
 
 ```bash
 sudo setcap cap_net_admin+ep ~/.local/bin/starmole
 systemctl --user restart starmole
 ```
 
-`setcap` has to be run again whenever you replace the binary. `starmole status` shows the device,
+Either way, the programs the daemon starts, like your shells, don't get the capability.
+`starmole status` shows the device,
 its addresses, routes and per-peer links; `starmole id` prints this machine's overlay address.
 
 Machines only know each other's IPv4 addresses from their certificates, so for IPv4 between
@@ -288,10 +300,9 @@ can connect to it and send a line of its own.
 
 ## Running the daemon as root
 
-A daemon running as you can only start sessions as you, and on Linux it needs `setcap` again
-after every upgrade. Running it as root, it starts sessions as whichever local users you
-allow, and the tun device works on macOS too. Sessions never run as root unless a rule
-lists `root`.
+A daemon running as you can only start sessions as you. Running it as root, it starts
+sessions as whichever local users you allow, and the tun device works on macOS too.
+Sessions never run as root unless a rule lists `root`.
 
 Its config directory is `/etc/starmole`. To move a machine over, keeping its node id:
 
@@ -342,8 +353,12 @@ shells and set up the rest themselves.
 
 ## Firewalls
 
-Neither side needs inbound ports. If a host firewall drops traffic on the tun device,
-allow it there. With ufw on the workstation:
+You don't open any ports. A daemon running as root or with `CAP_NET_ADMIN` lets its own UDP
+port through the host firewall, so peers behind strict NATs can reach it directly (see [How
+it works](how-it-works.md#getting-through-nat)). Without that, those peers use the relay.
+
+If a host firewall drops traffic on the tun device, allow it there. With ufw on the
+workstation:
 
 ```bash
 sudo ufw allow in on starmole0
@@ -562,6 +577,46 @@ address_lookup = { pkarr = "https://dns.example.com/pkarr", dns = "dns.example.c
 
 All machines in a network need the same settings to find each other.
 
+## Upgrading
+
+Replace the binary, restart the daemon, and check that it's back:
+
+```bash
+sudo install -m 755 starmole /usr/local/bin/starmole
+sudo systemctl restart starmole@$USER
+starmole check
+```
+
+With the user service it's `systemctl --user restart starmole` (and `setcap` again if you use
+tun), and on a Mac running as root `sudo launchctl kickstart -k system/dev.starmole`.
+
+`starmole check` waits until the daemon answers and reaches another member, and says which:
+
+```console
+$ starmole check
+reached home: direct 192.168.20.120:39099 (6.1ms)
+```
+
+After a minute (`--timeout` changes that) it gives up, prints why and exits non-zero, so a
+script can put the old binary back:
+
+```bash
+cp /usr/local/bin/starmole /usr/local/bin/starmole.prev
+install -m 755 starmole.new /usr/local/bin/starmole
+systemctl restart starmole
+if ! starmole check; then
+  install -m 755 /usr/local/bin/starmole.prev /usr/local/bin/starmole
+  systemctl restart starmole
+fi
+```
+
+When you upgrade a machine you're reaching over starmole, run that script with
+`sudo systemd-run --unit starmole-upgrade ./upgrade.sh`. Restarting the daemon ends your
+session, and systemd stops whatever the session started, the script included, unless it
+runs as its own unit.
+
+Upgrade one machine first and check it still reaches the others before doing the rest.
+
 ## When something doesn't work
 
 When a machine turns yours away, `starmole shell`, `exec`, `forward` and `socks` say why and
@@ -582,7 +637,9 @@ trust.
 - `starmole netcheck` reports the NAT type, public addresses and relay latency.
 - A pair of machines that stays on `relay` usually has a hard NAT on one side and no port
   mapping on the other. It still works, only slower; turning on UPnP, PCP or NAT-PMP on
-  either router usually gets it direct.
+  either router usually gets it direct. The other usual cause is a host firewall dropping
+  what the router forwards, when the daemon can't open it: the daemon log says "firewall
+  opened" or why not.
 - `starmole log` on the machine being connected to lists denials next to the sessions that
   worked, by peer name: `starmole log --peer laptop --since 1h`.
 - The daemon logs say why a connection was refused: unknown peer, no certificate, a cert

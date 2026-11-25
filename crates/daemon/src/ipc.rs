@@ -183,22 +183,29 @@ pub fn default_socket_path() -> Result<PathBuf> {
     if starmole_core::is_root() {
         return Ok(SYSTEM_SOCKET.into());
     }
-    let own = user_socket_path()?;
-    if !own.exists() && Path::new(SYSTEM_SOCKET).exists() {
+    let mut own = user_socket_paths()?;
+    if let Some(found) = own.iter().position(|path| path.exists()) {
+        return Ok(own.swap_remove(found));
+    }
+    if Path::new(SYSTEM_SOCKET).exists() {
         return Ok(SYSTEM_SOCKET.into());
     }
-    Ok(own)
+    Ok(own.swap_remove(0))
 }
 
-/// `$XDG_RUNTIME_DIR/starmole/daemon.sock`, or `~/.local/state/starmole/daemon.sock` where there is no
-/// `XDG_RUNTIME_DIR`, as on macOS. Daemons started by launchd see the same home as a
-/// terminal, but not always the same temporary directory.
-fn user_socket_path() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
-        return Ok(PathBuf::from(dir).join("starmole").join("daemon.sock"));
-    }
-    let home = std::env::var_os("HOME").context("neither XDG_RUNTIME_DIR nor HOME is set")?;
-    Ok(PathBuf::from(home).join(".local/state/starmole/daemon.sock"))
+/// Where a daemon running as you may have its socket, preferred first:
+/// `$XDG_RUNTIME_DIR/starmole/daemon.sock`, then `~/.local/state/starmole/daemon.sock`. A
+/// daemon without `XDG_RUNTIME_DIR` uses the second: on macOS, where launchd doesn't always
+/// give it the terminal's temporary directory, and in a system service running as you.
+fn user_socket_paths() -> Result<Vec<PathBuf>> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("starmole/daemon.sock"));
+    let state = std::env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".local/state/starmole/daemon.sock"));
+    let paths: Vec<PathBuf> = runtime.into_iter().chain(state).collect();
+    anyhow::ensure!(!paths.is_empty(), "neither XDG_RUNTIME_DIR nor HOME is set");
+    Ok(paths)
 }
 
 /// Sends `request` and returns the daemon's response along with the socket, which is

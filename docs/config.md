@@ -80,8 +80,8 @@ What peers may reach through this machine.
 | `accept_routes` | `false` | Install routes for subnets peers expose. |
 | `congestion` | `"fixed"` | Congestion control for tun connections: `"fixed"` (a fixed 8 MiB window, best on lossy links), `"cubic"` or `"bbr"`. |
 
-The device is `starmole0` on Linux and a `utunN` on macOS. It needs `CAP_NET_ADMIN` on Linux
-(`sudo setcap cap_net_admin+ep $(which starmole)`) and root on macOS.
+The device is `starmole0` on Linux and a `utunN` on macOS. It needs `CAP_NET_ADMIN` on
+Linux (see [setup](setup.md#8-the-tun-device-optional)) and root on macOS.
 
 ## `[[peer]]`
 
