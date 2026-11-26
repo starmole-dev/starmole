@@ -1077,7 +1077,7 @@ impl Inner {
     /// service: the unix time it applies from.
     fn sign_in_due(&self, follow: bool) -> Option<u64> {
         let policy = self.membership.policy().filter(|_| follow)?;
-        let from = policy.body.require_sign_in?;
+        let from = policy.body().require_sign_in?;
         let signed_in = match self.membership.own()?.1 {
             Credential::Chain(chain) => policy.signed_in(&chain),
             Credential::Ssh(_) => false,

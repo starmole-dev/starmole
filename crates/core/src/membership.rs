@@ -1,14 +1,14 @@
 //! Membership by credential: peers swap credentials (certificate chains, or SSH
 //! certificates from a trusted CA) on first contact (`starmole/cert/2`), and members keep
 //! each other up to date on every credential and the revocation list
-//! (`starmole/certsync/3`). What a node knows is saved, so names and access survive
+//! (`starmole/certsync/5`). What a node knows is saved, so names and access survive
 //! restarts.
 //!
 //! In `starmole/cert/2` the asker sends its network id and credential. The responder
 //! verifies it against the connection's peer, remembers it, and answers with its own. A
 //! node without a valid credential learns nothing about the responder.
 //!
-//! In `starmole/certsync/3` the asker sends a digest of what it knows. If the responder's
+//! In `starmole/certsync/5` the asker sends a digest of what it knows. If the responder's
 //! digest matches, it says so and they're done; otherwise the asker sends everything it
 //! knows and the responder answers with the same.
 
@@ -41,7 +41,7 @@ use crate::sshcert::SshCa;
 
 pub const ALPN: &[u8] = b"starmole/cert/2";
 /// Members swapping every credential they hold and their revocation list.
-pub const SYNC_ALPN: &[u8] = b"starmole/certsync/4";
+pub const SYNC_ALPN: &[u8] = b"starmole/certsync/5";
 
 /// A peer's reason for not taking this node's credential.
 #[derive(Debug, thiserror::Error)]
@@ -164,8 +164,10 @@ struct State {
     own: Option<Credential>,
     revocations: Revocations,
     ssh_cas: Vec<SshCa>,
-    /// The newest network policy seen.
+    /// The newest network policy seen, passed on to others.
     policy: Option<NetworkPolicy>,
+    /// The newest one this build understands, which it acts on.
+    usable: Option<NetworkPolicy>,
 }
 
 impl State {
@@ -182,9 +184,24 @@ impl State {
     fn take_policy(&mut self, policy: NetworkPolicy) -> Result<bool, CertError> {
         let newer = policy.replaces(&self.network, self.policy.as_ref())?;
         if newer {
+            self.use_if_understood(&policy);
             self.policy = Some(policy);
         }
         Ok(newer)
+    }
+
+    fn use_if_understood(&mut self, policy: &NetworkPolicy) {
+        if policy.understood() {
+            self.usable = Some(policy.clone());
+        } else {
+            tracing::warn!(
+                "network policy version {} needs a newer starmole; still using version {}",
+                policy.body().version,
+                self.usable
+                    .as_ref()
+                    .map_or(0, |usable| usable.body().version)
+            );
+        }
     }
 
     fn trust(&self) -> Trust<'_> {
@@ -235,9 +252,9 @@ impl Membership {
             let kept = state.take().filter(|old| old.network == network);
             let fresh = kept.is_none();
             let new_own = own.is_some() && kept.as_ref().is_none_or(|old| old.own != own);
-            let (revocations, policy) = kept.map_or_else(
-                || (Revocations::new(network), None),
-                |old| (old.revocations, old.policy),
+            let (revocations, policy, usable) = kept.map_or_else(
+                || (Revocations::new(network), None, None),
+                |old| (old.revocations, old.policy, old.usable),
             );
             *state = Some(State {
                 network,
@@ -245,13 +262,15 @@ impl Membership {
                 revocations,
                 ssh_cas,
                 policy,
+                usable,
             });
             (fresh, new_own)
         };
         if fresh {
             self.0.certs.clear();
-            if let Some(known) = self.load() {
+            if let Some((known, usable)) = self.load() {
                 self.merge(known);
+                self.restore_usable(usable);
             }
         }
         self.revalidate();
@@ -283,7 +302,7 @@ impl Membership {
         let state = state.as_ref();
         let follow = self.0.follow.load(Ordering::Relaxed);
         let policy = state
-            .and_then(|state| state.policy.as_ref())
+            .and_then(|state| state.usable.as_ref())
             .filter(|_| follow);
         self.0
             .certs
@@ -310,7 +329,7 @@ impl Membership {
             return Vec::new();
         };
         policy
-            .body
+            .body()
             .rules
             .iter()
             .filter_map(|signed| match signed.parse() {
@@ -339,8 +358,14 @@ impl Membership {
         state.as_ref()?.revocations.list().cloned()
     }
 
-    /// The newest network policy this node has.
+    /// The network policy this node acts on: the newest it understands.
     pub fn policy(&self) -> Option<NetworkPolicy> {
+        let state = self.0.state.read().expect("membership lock poisoned");
+        state.as_ref()?.usable.clone()
+    }
+
+    /// The newest network policy this node has, understood or not.
+    pub fn newest_policy(&self) -> Option<NetworkPolicy> {
         let state = self.0.state.read().expect("membership lock poisoned");
         state.as_ref()?.policy.clone()
     }
@@ -605,6 +630,20 @@ impl Membership {
         }
     }
 
+    /// Goes back to acting on the policy saved as the one in use, when the newest one known
+    /// needs a newer starmole.
+    fn restore_usable(&self, saved: Option<NetworkPolicy>) {
+        let mut state = self.0.state.write().expect("membership lock poisoned");
+        if let (Some(state), Some(saved)) = (state.as_mut(), saved)
+            && saved.understood()
+            && saved
+                .replaces(&state.network, state.usable.as_ref())
+                .unwrap_or(false)
+        {
+            state.usable = Some(saved);
+        }
+    }
+
     fn revalidate(&self) {
         let state = self.0.state.read().expect("membership lock poisoned");
         if let Some(state) = state.as_ref() {
@@ -612,10 +651,13 @@ impl Membership {
         }
     }
 
-    fn load(&self) -> Option<Known> {
+    /// What was saved, and the policy this node acted on then. Files from before it saved
+    /// that policy hold only what it knew.
+    fn load(&self) -> Option<(Known, Option<NetworkPolicy>)> {
         let path = self.0.path.as_ref()?;
         let bytes = std::fs::read(path).ok()?;
         postcard::from_bytes(&bytes)
+            .or_else(|_| postcard::from_bytes(&bytes).map(|known| (known, None)))
             .inspect_err(|e| tracing::warn!("ignoring {}: {e}", path.display()))
             .ok()
     }
@@ -633,12 +675,15 @@ impl Membership {
     fn save(&self) {
         let Some(path) = &self.0.path else { return };
         let version = self.certs_version();
-        let known = {
+        let saved = {
             let state = self.0.state.read().expect("membership lock poisoned");
             let Some(state) = state.as_ref() else { return };
-            state.known(self.0.certs.credentials())
+            (
+                state.known(self.0.certs.credentials()),
+                state.usable.clone(),
+            )
         };
-        let bytes = postcard::to_stdvec(&known).expect("known credentials always serialize");
+        let bytes = postcard::to_stdvec(&saved).expect("known credentials always serialize");
         match keyfile::write_private(path, &bytes) {
             Ok(()) => self.0.saved.store(version, Ordering::Relaxed),
             Err(e) => tracing::warn!("saving learned certificates: {e:#}"),
@@ -838,7 +883,7 @@ impl ProtocolHandler for Membership {
     }
 }
 
-/// Serves `starmole/certsync/3`. Guard it: only members should sync.
+/// Serves `starmole/certsync/5`. Guard it: only members should sync.
 #[derive(Debug, Clone)]
 pub struct SyncHandler(pub Membership);
 
@@ -908,6 +953,7 @@ mod tests {
             let body = PolicyBody {
                 network: self.id,
                 version,
+                needs_format: 1,
                 auth: Vec::new(),
                 require_sign_in: None,
                 rules: Vec::new(),
@@ -1188,10 +1234,39 @@ mod tests {
         assert!(again.0.certs.credential(&work.id()).is_some());
         assert!(again.0.certs.credential(&gone.public()).is_none());
         assert_eq!(again.revocations().unwrap().body.serial, 1);
-        assert_eq!(again.policy().unwrap().body.version, 1);
+        assert_eq!(again.policy().unwrap().body().version, 1);
 
         // Configured for another network, nothing carries over.
         again.configure(Some(Net::new().id), None, vec![]);
         assert!(again.0.certs.credentials().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_policy_needing_a_newer_starmole_is_passed_on_but_not_used() {
+        let (net, dir) = (Net::new(), tempfile::tempdir().unwrap());
+        let home = Node::start(&net, &dir, "home").await;
+        let work = Node::start(&net, &dir, "work").await;
+        work.reach(&home);
+        assert!(home.membership.update_policy(net.policy(1)).unwrap());
+        let json = format!(
+            r#"{{"network":{},"version":2,"needs_format":{}}}"#,
+            serde_json::to_string(&net.id).unwrap(),
+            crate::network_policy::FORMAT + 1
+        );
+        let newer = crate::network_policy::sign_json(json.into_bytes(), &net.key);
+        assert!(home.membership.update_policy(newer.clone()).unwrap());
+        assert_eq!(home.membership.policy(), Some(net.policy(1)));
+        assert_eq!(home.membership.newest_policy(), Some(newer.clone()));
+
+        work.membership.sync_with(home.id()).await.unwrap();
+        assert_eq!(work.membership.newest_policy(), Some(newer.clone()));
+        assert_eq!(work.membership.policy(), None);
+
+        // After a restart home still acts on the one it understood.
+        let endpoint = bind_with(home.key.clone()).await;
+        let again = Membership::new(endpoint, Arc::default(), Some(dir.path().join("home")));
+        again.configure(Some(net.id), None, vec![]);
+        assert_eq!(again.policy(), Some(net.policy(1)));
+        assert_eq!(again.newest_policy(), Some(newer));
     }
 }

@@ -507,7 +507,7 @@ impl Issuer {
         self.need_network_key("removing an auth service")?;
         let mut state = self.lock();
         let last_needed = state.policy.as_ref().is_some_and(|p| {
-            p.body.require_sign_in.is_some() && p.body.auth.iter().all(|s| s.node == node)
+            p.body().require_sign_in.is_some() && p.body().auth.iter().all(|s| s.node == node)
         });
         if last_needed {
             bail!(
@@ -518,7 +518,7 @@ impl Issuer {
         let revoked = state
             .policy
             .iter()
-            .flat_map(|p| &p.body.auth)
+            .flat_map(|p| &p.body().auth)
             .find(|s| s.node == node)
             .map(|s| (Revoked::Cert(s.cert.id()), s.cert.body.not_after))
             .with_context(|| format!("{} isn't an auth service", node.fmt_short()))?;
@@ -538,7 +538,7 @@ impl Issuer {
         let has_auth = state
             .policy
             .as_ref()
-            .is_some_and(|p| !p.body.auth.is_empty());
+            .is_some_and(|p| !p.body().auth.is_empty());
         if from.is_some() && !has_auth {
             bail!("add an auth service first: `starmole net auth add`");
         }
@@ -561,7 +561,7 @@ impl Issuer {
     pub fn remove_rule(&self, number: usize, now: u64) -> Result<NetworkPolicy> {
         self.need_network_key("signing rules")?;
         let mut state = self.lock();
-        let count = state.policy.as_ref().map_or(0, |p| p.body.rules.len());
+        let count = state.policy.as_ref().map_or(0, |p| p.body().rules.len());
         if number == 0 || number > count {
             bail!("there's no signed rule {number}; `starmole net rules list` shows them");
         }
@@ -591,15 +591,23 @@ impl Issuer {
         now: u64,
         edit: impl FnOnce(&mut PolicyBody),
     ) -> Result<NetworkPolicy> {
+        if let Some(held) = state.policy.as_ref().filter(|held| !held.understood()) {
+            bail!(
+                "the network policy (version {}) needs a newer starmole; upgrade this machine \
+                 to change it",
+                held.body().version
+            );
+        }
         let mut body = state.policy.as_ref().map_or_else(
             || PolicyBody {
                 network: self.network,
                 version: 0,
+                needs_format: 1,
                 auth: Vec::new(),
                 require_sign_in: None,
                 rules: Vec::new(),
             },
-            |policy| policy.body.clone(),
+            |policy| policy.body().clone(),
         );
         edit(&mut body);
         // The clock as a floor, so a policy signed after losing the issuer state still
@@ -823,7 +831,10 @@ impl Service {
     /// The issuer, caught up with the newest list and policy this node has seen.
     fn caught_up(&self) -> Result<Arc<Issuer>> {
         let issuer = self.get().context("this node isn't an issuer")?;
-        issuer.catch_up(self.membership.revocations(), self.membership.policy())?;
+        issuer.catch_up(
+            self.membership.revocations(),
+            self.membership.newest_policy(),
+        )?;
         Ok(issuer)
     }
 
@@ -1194,7 +1205,7 @@ mod tests {
         let revoked: Vec<_> = list.body.entries.iter().map(|(r, _)| *r).collect();
         assert_eq!(revoked, [Revoked::Key(n), Revoked::Key(m)]);
         let next = moved.require_sign_in(None, DAY + 1).unwrap();
-        assert_eq!(next.body.auth, policy.body.auth);
+        assert_eq!(next.body().auth, policy.body().auth);
     }
 
     #[test]
@@ -1284,6 +1295,23 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_needing_a_newer_starmole_isnt_revised_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SecretKey::generate();
+        let issuer = Issuer::open(key.clone(), dir.path().join("issuer")).unwrap();
+        let json = format!(
+            r#"{{"network":{},"version":5,"needs_format":{}}}"#,
+            serde_json::to_string(&issuer.network()).unwrap(),
+            crate::network_policy::FORMAT + 1
+        );
+        let newer = crate::network_policy::sign_json(json.into_bytes(), &key);
+        issuer.catch_up(None, Some(newer.clone())).unwrap();
+        assert_eq!(issuer.policy(), Some(newer));
+        let err = issuer.require_sign_in(None, 10).unwrap_err();
+        assert!(err.to_string().contains("needs a newer starmole"), "{err}");
+    }
+
+    #[test]
     fn auth_services_are_added_to_the_policy_and_removing_one_revokes_it() {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
@@ -1297,8 +1325,8 @@ mod tests {
         let policy = issuer
             .add_auth(auth, vec!["ssh".into()], limits.clone(), 365 * DAY, 0)
             .unwrap();
-        assert_eq!(policy.body.version, 1);
-        let entry = &policy.body.auth[0];
+        assert_eq!(policy.body().version, 1);
+        let entry = &policy.body().auth[0];
         assert_eq!(
             (entry.node, entry.kinds.as_slice()),
             (auth, ["ssh".to_string()].as_slice())
@@ -1312,11 +1340,11 @@ mod tests {
         let policy = issuer
             .add_auth(auth, vec!["oidc".into()], limits, DAY, 0)
             .unwrap();
-        assert_eq!((policy.body.version, policy.body.auth.len()), (2, 1));
-        let cert = policy.body.auth[0].cert.clone();
+        assert_eq!((policy.body().version, policy.body().auth.len()), (2, 1));
+        let cert = policy.body().auth[0].cert.clone();
 
         let policy = issuer.remove_auth(auth, 0).unwrap();
-        assert_eq!((policy.body.version, policy.body.auth.len()), (3, 0));
+        assert_eq!((policy.body().version, policy.body().auth.len()), (3, 0));
         let mut revoked = Revocations::new(issuer.network());
         revoked.update(issuer.revocations().unwrap()).unwrap();
         assert!(
@@ -1353,7 +1381,7 @@ mod tests {
             .add_auth(auth, vec!["ssh".into()], IssuerLimits::default(), DAY, 0)
             .unwrap();
         let policy = issuer.require_sign_in(Some(DAY), 0).unwrap();
-        assert_eq!(policy.body.require_sign_in, Some(DAY));
+        assert_eq!(policy.body().require_sign_in, Some(DAY));
         let err = issuer.remove_auth(auth, 0).unwrap_err();
         assert!(err.to_string().contains("last auth service"), "{err}");
 
@@ -1361,7 +1389,7 @@ mod tests {
             issuer
                 .require_sign_in(None, 0)
                 .unwrap()
-                .body
+                .body()
                 .require_sign_in,
             None
         );

@@ -56,7 +56,7 @@ async fn auth_services_named_on_home_reach_every_member() {
     assert_eq!(policy(&laptop).await, None);
 
     let added = add_auth(&home, &laptop.id()).await.unwrap();
-    assert_eq!(added.body.auth[0].node, laptop.key.public());
+    assert_eq!(added.body().auth[0].node, laptop.key.public());
     for _ in 0..50 {
         if policy(&laptop).await.as_ref() == Some(&added) {
             break;
@@ -69,7 +69,7 @@ async fn auth_services_named_on_home_reach_every_member() {
     let Response::Policy(Some(removed)) = home.request(&request).await.unwrap() else {
         panic!("not removed");
     };
-    assert!(removed.body.auth.is_empty());
+    assert!(removed.body().auth.is_empty());
 }
 
 #[tokio::test]
@@ -150,14 +150,14 @@ async fn signed_rules_apply_only_on_machines_that_take_them() {
     // A rule for other machines changes nothing here.
     rules_request(&home, rule("tag:database")).await;
     let signed = rules_request(&home, rule("tag:server")).await;
-    assert_eq!(signed.body.rules.len(), 2);
+    assert_eq!(signed.body().rules.len(), 2);
     wait_for_policy(&takes, &signed).await;
     wait_for_policy(&ignores, &signed).await;
     eventually_exec(&home, &takes.id()).await;
     assert!(exec_on(&home, &ignores.id()).await.is_err());
 
     let removed = rules_request(&home, Request::RuleRemove { number: 2 }).await;
-    assert_eq!(removed.body.rules.len(), 1);
+    assert_eq!(removed.body().rules.len(), 1);
     wait_for_policy(&takes, &removed).await;
     assert!(exec_on(&home, &takes.id()).await.is_err());
 

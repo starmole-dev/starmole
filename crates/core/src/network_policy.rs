@@ -7,12 +7,16 @@ use std::fmt;
 use iroh::{EndpointId, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
-use crate::cert::{Cert, CertError, Chain, signed_message};
+use crate::cert::{Cert, CertError, Chain};
 use crate::config::{AllowRule, CapName, Selector, check_user_name};
 use crate::network::NetworkId;
 use crate::policy::SignIn;
 
-const POLICY_DOMAIN: &[u8] = b"starmole/policy/v1";
+const POLICY_DOMAIN: &[u8] = b"starmole/policy/v2";
+
+/// The newest policy format this build understands. Raise it with a field that machines
+/// must not ignore, and set `needs_format` to it only in policies that use that field.
+pub const FORMAT: u32 = 1;
 
 /// A node that signs certificates for machines that sign in to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,16 +28,26 @@ pub struct AuthService {
     pub cert: Cert,
 }
 
+/// What the network key says, signed as JSON. Fields are only ever added, with a default
+/// for bodies that don't have them, and machines ignore fields they don't know. So a body
+/// from a newer starmole reads fine here, unless it needs a newer [`FORMAT`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyBody {
     pub network: NetworkId,
     /// Higher replaces lower.
     pub version: u64,
+    /// The oldest format a machine must understand to use this policy. One that doesn't
+    /// passes it on and keeps using the last policy it understood.
+    #[serde(default)]
+    pub needs_format: u32,
+    #[serde(default)]
     pub auth: Vec<AuthService>,
     /// Unix time from which people must sign in at an auth service for their user, groups and
     /// principals to count. `None` when they needn't.
+    #[serde(default)]
     pub require_sign_in: Option<u64>,
     /// Rules for the machines that take signed rules, in order.
+    #[serde(default)]
     pub rules: Vec<SignedRule>,
 }
 
@@ -97,14 +111,72 @@ impl fmt::Display for SignedRule {
     }
 }
 
-/// A [`PolicyBody`] signed by the network key.
+/// A [`PolicyBody`] signed by the network key. It travels as the bytes that were signed, so
+/// machines pass on a newer body whole, fields they don't know included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "Signed", try_from = "Signed")]
 pub struct NetworkPolicy {
-    pub body: PolicyBody,
+    /// What this machine reads in `bytes`.
+    body: PolicyBody,
+    bytes: Vec<u8>,
     signature: Signature,
 }
 
+/// How a [`NetworkPolicy`] is sent and saved.
+#[derive(Serialize, Deserialize)]
+struct Signed {
+    #[serde(with = "serde_bytes")]
+    bytes: Vec<u8>,
+    signature: Signature,
+}
+
+impl From<NetworkPolicy> for Signed {
+    fn from(policy: NetworkPolicy) -> Self {
+        Self {
+            bytes: policy.bytes,
+            signature: policy.signature,
+        }
+    }
+}
+
+impl TryFrom<Signed> for NetworkPolicy {
+    type Error = serde_json::Error;
+
+    fn try_from(signed: Signed) -> Result<Self, Self::Error> {
+        Ok(Self {
+            body: serde_json::from_slice(&signed.bytes)?,
+            bytes: signed.bytes,
+            signature: signed.signature,
+        })
+    }
+}
+
+fn signed_message(bytes: &[u8]) -> Vec<u8> {
+    [POLICY_DOMAIN, bytes].concat()
+}
+
+/// A policy with `bytes` as its body, as a newer starmole might sign it.
+#[cfg(test)]
+pub(crate) fn sign_json(bytes: Vec<u8>, network_key: &SecretKey) -> NetworkPolicy {
+    let signature = network_key.sign(&signed_message(&bytes));
+    NetworkPolicy::try_from(Signed { bytes, signature }).expect("a policy body")
+}
+
 impl NetworkPolicy {
+    /// What this machine reads in the signed bytes.
+    pub fn body(&self) -> &PolicyBody {
+        &self.body
+    }
+
+    pub fn into_body(self) -> PolicyBody {
+        self.body
+    }
+
+    /// Whether this machine can use it: it needs no newer format than this build knows.
+    pub fn understood(&self) -> bool {
+        self.body.needs_format <= FORMAT
+    }
+
     /// Whether `chain` came from a sign-in: signed under one of the auth services' issuer
     /// certificates.
     pub fn signed_in(&self, chain: &Chain) -> bool {
@@ -130,8 +202,13 @@ impl NetworkPolicy {
         if NetworkId::new(network_key.public()) != body.network {
             return Err(CertError::WrongSigningKey);
         }
-        let signature = network_key.sign(&signed_message(POLICY_DOMAIN, &body));
-        Ok(Self { body, signature })
+        let bytes = serde_json::to_vec(&body).expect("policy bodies always serialize");
+        let signature = network_key.sign(&signed_message(&bytes));
+        Ok(Self {
+            body,
+            bytes,
+            signature,
+        })
     }
 
     /// Whether this is a policy for `network` that should replace `held`: signed by the
@@ -142,7 +219,7 @@ impl NetworkPolicy {
         }
         network
             .public_key()
-            .verify(&signed_message(POLICY_DOMAIN, &self.body), &self.signature)
+            .verify(&signed_message(&self.bytes), &self.signature)
             .map_err(|_| CertError::BadSignature)?;
         Ok(held.is_none_or(|held| self.body.version > held.body.version))
     }
@@ -156,6 +233,7 @@ mod tests {
         let body = PolicyBody {
             network: NetworkId::new(key.public()),
             version,
+            needs_format: 1,
             auth: Vec::new(),
             require_sign_in: None,
             rules: Vec::new(),
@@ -178,11 +256,77 @@ mod tests {
         );
 
         let mut forged = policy(&key, 3);
-        forged.body.version = 9;
+        forged.bytes = String::from_utf8(forged.bytes)
+            .unwrap()
+            .replace("\"version\":3", "\"version\":9")
+            .into_bytes();
+        let forged = NetworkPolicy::try_from(Signed::from(forged)).unwrap();
+        assert_eq!(forged.body.version, 9);
         assert_eq!(
             forged.replaces(&network, Some(&v1)),
             Err(CertError::BadSignature)
         );
+    }
+
+    #[test]
+    fn a_body_from_a_newer_starmole_is_read_and_passed_on_whole() {
+        let key = SecretKey::generate();
+        let network = NetworkId::new(key.public());
+        let json = format!(
+            r#"{{"network":{},"version":7,"needs_format":1,"require_sign_in":42,"later":["x"]}}"#,
+            serde_json::to_string(&network).unwrap()
+        );
+        let policy = sign_json(json.clone().into_bytes(), &key);
+        assert!(policy.understood());
+        assert_eq!(policy.body.require_sign_in, Some(42));
+        assert!(policy.body.auth.is_empty() && policy.body.rules.is_empty());
+
+        // Sent on, it carries the field this build doesn't know, and still checks out.
+        let sent = postcard::to_stdvec(&policy).unwrap();
+        let received: NetworkPolicy = postcard::from_bytes(&sent).unwrap();
+        assert_eq!(received.bytes, json.as_bytes());
+        assert_eq!(received.replaces(&network, None), Ok(true));
+    }
+
+    #[test]
+    fn a_body_needing_a_newer_format_isnt_understood() {
+        let key = SecretKey::generate();
+        let json = format!(
+            r#"{{"network":{},"version":1,"needs_format":{}}}"#,
+            serde_json::to_string(&NetworkId::new(key.public())).unwrap(),
+            FORMAT + 1
+        );
+        assert!(!sign_json(json.into_bytes(), &key).understood());
+        assert!(policy(&key, 1).understood());
+    }
+
+    #[test]
+    fn auth_services_survive_the_trip() {
+        let key = SecretKey::generate();
+        let network = NetworkId::new(key.public());
+        let node = SecretKey::generate().public();
+        let body = crate::cert::CertBody::new(
+            network,
+            key.public(),
+            node,
+            0,
+            3_600,
+            crate::cert::Claims::Issuer(crate::cert::IssuerLimits::default()),
+        );
+        let mut policy = policy(&key, 1).into_body();
+        policy.auth.push(AuthService {
+            node,
+            kinds: vec!["oidc".into()],
+            cert: Cert::sign(body, &key).unwrap(),
+        });
+        let signed = NetworkPolicy::sign(policy.clone(), &key).unwrap();
+        let received: NetworkPolicy =
+            postcard::from_bytes(&postcard::to_stdvec(&signed).unwrap()).unwrap();
+        assert_eq!(received.body, policy);
+        received.body.auth[0]
+            .cert
+            .verify_issuer(&network, &node, 10)
+            .unwrap();
     }
 
     #[test]
@@ -191,6 +335,7 @@ mod tests {
         let body = PolicyBody {
             network: NetworkId::new(key.public()),
             version: 1,
+            needs_format: 1,
             auth: Vec::new(),
             require_sign_in: None,
             rules: Vec::new(),

@@ -3690,6 +3690,8 @@ dependencies = [
  "portmapper",
  "postcard",
  "serde",
+ "serde_bytes",
+ "serde_json",
  "ssh-key",
  "starmole-core",
  "tempfile",

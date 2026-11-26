@@ -288,7 +288,8 @@ pub async fn auth_add(socket: &Path, args: AuthAddArgs) -> Result<()> {
 pub async fn show_policy(socket: &Path, request: Request) -> Result<()> {
     let (auth, require) = match ipc::request(socket, &request).await? {
         Response::Policy(policy) => policy.map_or_else(Default::default, |policy| {
-            (policy.body.auth, policy.body.require_sign_in)
+            let body = policy.into_body();
+            (body.auth, body.require_sign_in)
         }),
         other => bail!("unexpected response: {other:?}"),
     };
@@ -310,7 +311,7 @@ pub async fn show_policy(socket: &Path, request: Request) -> Result<()> {
 /// Sends `request` and prints the signed rules in the policy it returns, numbered.
 pub async fn show_rules(socket: &Path, request: Request) -> Result<()> {
     let rules = match ipc::request(socket, &request).await? {
-        Response::Policy(policy) => policy.map(|p| p.body.rules).unwrap_or_default(),
+        Response::Policy(policy) => policy.map(|p| p.into_body().rules).unwrap_or_default(),
         other => bail!("unexpected response: {other:?}"),
     };
     if rules.is_empty() {
@@ -401,7 +402,7 @@ pub async fn login(dir: &ConfigDir, socket: &Path, with: Option<String>) -> Resu
         Ok(Response::Policy(policy)) => policy,
         _ => None,
     };
-    let services = policy.iter().flat_map(|policy| &policy.body.auth);
+    let services = policy.iter().flat_map(|policy| &policy.body().auth);
     let mut services = services.filter(|s| with.as_ref().is_none_or(|kind| s.kinds.contains(kind)));
     let Some(service) = services.next() else {
         if let Some(kind) = with {

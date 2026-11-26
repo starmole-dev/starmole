@@ -73,7 +73,7 @@ and when each was last connected.
 Each feature is a separate QUIC protocol (ALPN) on the same connection machinery:
 `starmole/shell/1`, `starmole/exec/1`, `starmole/fwd/1`, `starmole/tun/1` and
 `starmole/svc/1` for services, plus `starmole/echo/0` for `starmole ping`. Members also
-speak `starmole/cert/2` and `starmole/certsync/4` to learn each other's certificates.
+speak `starmole/cert/2` and `starmole/certsync/5` to learn each other's certificates.
 Two protocols are open to machines that aren't members yet: `starmole/enroll/1` for
 redeeming an invite, and `starmole/exchange/1` for signing in at an auth service.
 
@@ -112,7 +112,7 @@ presented; both end up as the same set of claims.
 When two machines meet, they swap certificates over `starmole/cert/2`. The side that's asked only
 answers after the asker's certificate checks out, so a stranger learns nothing.
 
-Members also keep each other up to date over `starmole/certsync/4`: every few minutes each
+Members also keep each other up to date over `starmole/certsync/5`: every few minutes each
 daemon syncs with a few other members. It first sends a hash of everything it knows (all
 certificates and the revocation list). If the other side has the same hash, that's it,
 which is what happens most rounds. Otherwise they swap everything. So a machine knows the
@@ -208,6 +208,12 @@ Until a machine turns on signed rules, what a peer may do there is that machine'
 `[[allow]]` rules, and the policy and the auth service only decide who a peer is. Turning
 them on means whoever holds the network key can grant access there too, so leave it off on
 machines where only their own config should decide.
+
+**Older machines.** The policy is passed around exactly as the network key signed it, so a
+machine running an older starmole passes on a newer policy whole, parts it doesn't know
+included. It uses what it can read. When a newer policy has something an older machine
+mustn't ignore, the policy says so, and that machine keeps using the last policy it could
+read until it's upgraded. Its log says which version it's waiting on.
 
 ## Services
 

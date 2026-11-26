@@ -175,10 +175,10 @@ impl ExchangeServer {
         let policy = self
             .membership
             .policy()
-            .filter(|policy| policy.body.network == hello.network);
+            .filter(|policy| policy.body().network == hello.network);
         let service = policy
             .as_ref()
-            .and_then(|policy| policy.body.auth.iter().find(|service| service.node == me))
+            .and_then(|policy| policy.body().auth.iter().find(|service| service.node == me))
             .ok_or_else(|| Refusal::new("this node isn't an auth service for that network"))?;
         let limits = service
             .cert
