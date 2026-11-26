@@ -366,6 +366,23 @@ Sessions get the daemon's `PATH`, as with sshd. They also get `XDG_RUNTIME_DIR` 
 user has a `/run/user` directory, so `systemctl --user` works. Interactive shells are login
 shells and set up the rest themselves.
 
+### Keeping the key sealed
+
+With systemd 254 or later the key can be encrypted at rest, with the TPM when the machine
+has one, so a copy of the disk doesn't carry it:
+
+```bash
+sudo systemd-creds encrypt --name=starmole.identity /etc/starmole/identity.key \
+  /etc/credstore.encrypted/starmole.identity
+sudo rm /etc/starmole/identity.key
+```
+
+Then add `LoadCredentialEncrypted=starmole.identity` to the daemon's unit, with `systemctl
+edit starmole`. The daemon reads its key from that credential whenever the unit passes one,
+and from `identity.key` otherwise. Commands that need the node id ask the daemon for it.
+Don't run `starmole init` again afterwards: it would make a new `identity.key` that the
+daemon ignores.
+
 ## Firewalls
 
 You don't open any ports. A daemon running as root, or with the capabilities from the tun

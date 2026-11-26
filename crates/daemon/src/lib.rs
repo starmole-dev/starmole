@@ -298,9 +298,12 @@ impl Builder {
         self
     }
 
-    /// Binds the endpoint with the key in the config directory and starts the node.
+    /// Binds the endpoint with this node's key and starts the node. The key is the systemd
+    /// credential `starmole.identity` when the unit passes one, or else `identity.key` in
+    /// the config directory.
     pub async fn start(self) -> Result<Daemon> {
-        let key = keyfile::read(&self.dir.identity_key())?;
+        let credentials = std::env::var_os("CREDENTIALS_DIRECTORY");
+        let key = keyfile::read(&identity_key(&self.dir, credentials.as_deref()))?;
         let endpoint = endpoint::builder(key, &self.config.network)?.bind().await?;
         Ok(self.spawn(endpoint))
     }
@@ -1160,9 +1163,22 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
             .any(|name| Account::by_name(name).is_ok_and(|account| account.uid == uid))
 }
 
+/// The systemd credential with this node's key, for `LoadCredentialEncrypted=`.
+const KEY_CREDENTIAL: &str = "starmole.identity";
+
+/// Where this node's key is: the credential in `credentials`, systemd's
+/// `$CREDENTIALS_DIRECTORY`, when the unit passes one, so the key can be sealed at rest;
+/// or else `identity.key` in the config directory.
+fn identity_key(dir: &ConfigDir, credentials: Option<&std::ffi::OsStr>) -> PathBuf {
+    credentials
+        .map(|credentials| Path::new(credentials).join(KEY_CREDENTIAL))
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| dir.identity_key())
+}
+
 /// Runs the daemon until SIGINT or SIGTERM.
 pub async fn run(dir: ConfigDir, socket: PathBuf) -> Result<()> {
-    let key_path = dir.identity_key();
+    let key_path = identity_key(&dir, std::env::var_os("CREDENTIALS_DIRECTORY").as_deref());
     if !key_path.exists() {
         anyhow::bail!(
             "no identity at {}, run `starmole init` first",
@@ -1189,6 +1205,25 @@ pub async fn run(dir: ConfigDir, socket: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_comes_from_a_systemd_credential_when_there_is_one() {
+        let (config, credentials) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = ConfigDir::new(config.path());
+        let own = dir.identity_key();
+        assert_eq!(identity_key(&dir, None), own);
+        // A credentials directory without it, as for a unit passing other credentials.
+        assert_eq!(
+            identity_key(&dir, Some(credentials.path().as_os_str())),
+            own
+        );
+        let credential = credentials.path().join("starmole.identity");
+        std::fs::write(&credential, "").unwrap();
+        assert_eq!(
+            identity_key(&dir, Some(credentials.path().as_os_str())),
+            credential
+        );
+    }
 
     #[test]
     fn who_may_use_the_socket() {
