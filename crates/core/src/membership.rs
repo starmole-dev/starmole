@@ -501,6 +501,9 @@ impl Membership {
         if self.own().is_none() {
             return false;
         }
+        if self.0.certs.drop_expired(cert::now()) {
+            self.save();
+        }
         let me = self.0.endpoint.id();
         let mut members: Vec<EndpointId> = self
             .0

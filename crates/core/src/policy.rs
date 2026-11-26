@@ -315,6 +315,19 @@ impl CertCache {
         }
     }
 
+    /// Drops credentials that have run out, so they stop being passed around. Returns
+    /// whether any were.
+    pub fn drop_expired(&self, now: u64) -> bool {
+        let mut held = self.write();
+        let before = held.len();
+        held.retain(|_, h| h.valid_at(now));
+        let dropped = held.len() != before;
+        if dropped {
+            self.bump();
+        }
+        dropped
+    }
+
     /// Drops credentials that no longer verify, after a revocation list or the network
     /// changed.
     pub fn revalidate(&self, trust: &Trust<'_>, now: u64) {
@@ -991,6 +1004,28 @@ mod tests {
             );
             assert!(!p.is_member(&node));
             assert!(!p.authorize(&node, &Capability::Shell));
+        }
+
+        #[test]
+        fn expired_credentials_are_dropped() {
+            let net = net();
+            let revocations = Revocations::new(net.id);
+            let trust = net.trust(&revocations);
+            let (gone, here) = (node(), node());
+            let hour_ago = cert::now() - 3_600 - MAX_SKEW;
+            let expired = chain(&net, gone, tagged(&[]), hour_ago - 60, 120);
+            let valid = chain(&net, here, tagged(&[]), cert::now() - 60, 3_600);
+            net.certs
+                .insert(Credential::Chain(expired), &trust, &gone, hour_ago)
+                .unwrap();
+            net.certs
+                .insert(Credential::Chain(valid), &trust, &here, cert::now())
+                .unwrap();
+
+            assert!(net.certs.drop_expired(cert::now()));
+            assert!(net.certs.credential(&gone).is_none());
+            assert!(net.certs.credential(&here).is_some());
+            assert!(!net.certs.drop_expired(cert::now()));
         }
 
         #[test]
