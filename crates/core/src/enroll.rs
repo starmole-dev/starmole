@@ -110,8 +110,13 @@ fn lifetime(chain: &Chain) -> u64 {
 
 /// Redeems `invite` with the issuer, as this endpoint.
 pub async fn join(endpoint: &Endpoint, invite: &Invite) -> Result<Chain> {
-    if invite.expires < cert::now() {
-        bail!("the invite has expired");
+    let now = cert::now();
+    if invite.expires < now {
+        bail!(
+            "the invite expired {} ago by this machine's clock; if the clock is wrong, set it \
+             right and join again",
+            cert::human(now - invite.expires)
+        );
     }
     let request = Request::Join {
         network: invite.network,

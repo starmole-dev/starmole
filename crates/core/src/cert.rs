@@ -37,6 +37,28 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// A duration like `29d 23h`, `5h 12m` or `40s`.
+pub fn human(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
+    match (d, h, m) {
+        (0, 0, 0) => format!("{secs}s"),
+        (0, 0, m) => format!("{m}m"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, h, _) => format!("{d}d {h}h"),
+    }
+}
+
+/// Why this machine's clock keeps a certificate issued at `not_before` from counting yet:
+/// it's behind the issuer's by more than [`MAX_SKEW`].
+pub fn clock_behind(not_before: u64, now: u64) -> Option<String> {
+    (now + MAX_SKEW < not_before).then(|| {
+        format!(
+            "this machine's clock is {} behind the issuer's",
+            human(not_before - now)
+        )
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertBody {
     pub version: u8,
@@ -512,6 +534,26 @@ impl Revocations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn human_durations() {
+        assert_eq!(human(40), "40s");
+        assert_eq!(human(15 * 60 + 5), "15m");
+        assert_eq!(human(5 * 3_600 + 12 * 60), "5h 12m");
+        assert_eq!(human(29 * 86_400 + 23 * 3_600 + 59), "29d 23h");
+    }
+
+    #[test]
+    fn a_clock_behind_by_more_than_the_skew() {
+        assert_eq!(clock_behind(1_000, 1_000), None);
+        assert_eq!(clock_behind(1_000 + MAX_SKEW, 1_000), None);
+        assert_eq!(
+            clock_behind(1_000 + 3 * 3_600 + 120, 1_000).as_deref(),
+            Some("this machine's clock is 3h 2m behind the issuer's")
+        );
+        // Ahead doesn't keep a fresh certificate from counting.
+        assert_eq!(clock_behind(1_000, 1_000 + 3_600), None);
+    }
 
     const NOW: u64 = 1_800_000_000;
     const DAY: u64 = 24 * 60 * 60;

@@ -1107,7 +1107,7 @@ async fn check(socket: &Path, timeout: Duration) -> Result<()> {
             Err(e) if Instant::now() >= deadline => {
                 return Err(e.context(format!(
                     "not ready after {}",
-                    certs::human(timeout.as_secs())
+                    starmole_core::cert::human(timeout.as_secs())
                 )));
             }
             Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
@@ -1327,7 +1327,10 @@ fn peer_state(peer: &ipc::PeerStatus, now: u64) -> String {
         (Some(path), None, _) => path.clone(),
         (None, _, Some(seen)) if seen + 1 >= now => "last seen just now".into(),
         (None, _, Some(seen)) => {
-            format!("last seen {} ago", certs::human(now.saturating_sub(seen)))
+            format!(
+                "last seen {} ago",
+                starmole_core::cert::human(now.saturating_sub(seen))
+            )
         }
         (None, _, None) => "not seen since start".into(),
     }

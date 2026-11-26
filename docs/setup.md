@@ -749,3 +749,6 @@ trust.
 - The daemon logs say why a connection was refused: unknown peer, no certificate, a cert
   for another network, or no rule granting the cap.
 - `starmole cert show` prints this machine's certificate and whether it's valid.
+- Certificates allow five minutes of difference between clocks. A machine whose clock is
+  further behind than that when it joins is told so: it keeps the certificate, which
+  starts counting within seconds of the clock being set right, by NTP or by hand.

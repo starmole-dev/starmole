@@ -19,6 +19,8 @@ use crate::{Inner, Task};
 const CHECK: Duration = Duration::from_secs(3_600);
 /// Wait after a failed renewal.
 const RETRY: Duration = Duration::from_secs(300);
+/// How often to look at the clock while it keeps this node's certificate from counting.
+const CLOCK_POLL: Duration = Duration::from_secs(5);
 
 /// The issuer for the configured network: from `network.key` in `dir` if it is the
 /// network's key, or else from `issuer.cert` signing with this node's `key`.
@@ -118,6 +120,16 @@ impl Inner {
         self.dir.join_network(invite.network, issuer)?;
         self.install(&chain).await?;
         tracing::info!(network = %invite.network, "joined network");
+        // The invite is used up, so the certificate is kept: it counts once the clock is
+        // right, which the renewal loop watches for.
+        if let Some(behind) = cert::clock_behind(chain.member.body.not_before, cert::now()) {
+            bail!(
+                "joined network {} as {}, but {behind}, so its certificate doesn't count \
+                 yet. Set the clock right (is NTP running?) and it will within seconds.",
+                invite.network,
+                chain.name()
+            );
+        }
 
         // The issuer knows every member; syncing with it makes their names resolve.
         let membership = self.membership.clone();
@@ -133,11 +145,32 @@ impl Inner {
         })
     }
 
+    /// While the saved certificate doesn't count because this machine's clock is behind,
+    /// as on a machine that joined before NTP set its clock, checks often and reloads
+    /// once it does.
+    async fn wait_for_the_clock(&self) -> Duration {
+        let saved = std::fs::read_to_string(self.dir.cert_file())
+            .ok()
+            .and_then(|text| Chain::from_text(&text).ok());
+        let Some(saved) = saved else { return CHECK };
+        if cert::clock_behind(saved.member.body.not_before, cert::now()).is_some() {
+            return CLOCK_POLL;
+        }
+        // Only once it verifies: a reload wakes this loop again.
+        let network = self.config.read().expect("config lock poisoned").network.id;
+        if crate::own_chain(&self.dir, &self.endpoint.id(), network).is_some()
+            && let Err(e) = self.reload().await
+        {
+            tracing::warn!("reload failed: {e:#}");
+        }
+        CHECK
+    }
+
     /// Renews the certificate if it is due. Returns how long to wait before checking
     /// again.
     async fn renew_if_due(&self) -> Duration {
         let Some((network, Credential::Chain(chain))) = self.membership.own() else {
-            return CHECK;
+            return self.wait_for_the_clock().await;
         };
         // A certificate from a sign-in isn't renewed: when it runs out, the person signs in again.
         let signed_in = self

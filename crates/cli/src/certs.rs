@@ -9,7 +9,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use ipnet::IpNet;
 use starmole::ipc::{self, Request, Response};
-use starmole_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member, Revocations};
+use starmole_core::cert::{
+    self, Cert, CertBody, Chain, Claims, IssuerLimits, Member, Revocations, human,
+};
 use starmole_core::config::{ConfigDir, parse_duration};
 use starmole_core::enroll::InviteSpec;
 use starmole_core::exchange::{self, Hello};
@@ -717,17 +719,6 @@ fn expiry(not_after: u64) -> String {
     }
 }
 
-/// A duration like `29d 23h`, `5h 12m` or `40s`.
-pub(crate) fn human(secs: u64) -> String {
-    let (d, h, m) = (secs / 86_400, secs / 3_600 % 24, secs / 60 % 60);
-    match (d, h, m) {
-        (0, 0, 0) => format!("{secs}s"),
-        (0, 0, m) => format!("{m}m"),
-        (0, h, m) => format!("{h}h {m}m"),
-        (d, h, _) => format!("{d}d {h}h"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,13 +756,5 @@ mod tests {
         for bad in ["", "tomorrow", "2026-13-01", "1969-01-01T00:00:00Z"] {
             assert!(parse_time(bad).is_err(), "{bad:?}");
         }
-    }
-
-    #[test]
-    fn human_durations() {
-        assert_eq!(human(40), "40s");
-        assert_eq!(human(15 * 60 + 5), "15m");
-        assert_eq!(human(5 * 3_600 + 12 * 60), "5h 12m");
-        assert_eq!(human(29 * 86_400 + 23 * 3_600 + 59), "29d 23h");
     }
 }
