@@ -234,6 +234,28 @@ pub async fn revoke(socket: &Path, node: &str) -> Result<()> {
     }
 }
 
+/// Asks the daemon, which must be the issuer that invited the node, to retag it.
+pub async fn retag(socket: &Path, node: &str, tags: Vec<String>) -> Result<()> {
+    let tags = tags.into_iter().filter(|tag| !tag.is_empty()).collect();
+    let request = Request::Retag {
+        node: node.into(),
+        tags,
+    };
+    match ipc::request(socket, &request).await? {
+        Response::Retagged { node, name, tags } => {
+            let tags = if tags.is_empty() {
+                "no tags".into()
+            } else {
+                tags.join(", ")
+            };
+            println!("{name} ({}): {tags}", node.fmt_short());
+            eprintln!("its new certificate reaches the other machines, and {name}, within seconds");
+            Ok(())
+        }
+        other => bail!("unexpected response: {other:?}"),
+    }
+}
+
 /// Redeems an invite through the daemon.
 pub async fn join(socket: &Path, token: &str) -> Result<()> {
     let token = read_arg(token)?;

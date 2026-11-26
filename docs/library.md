@@ -95,3 +95,17 @@ Inside the handler, `Peers` says who's connecting:
 
 A node built this way can't take over protocols starmole already serves. Trying to serve
 `starmole/shell/1` stops the program when it starts.
+
+## Inviting and retagging from code
+
+A node that holds `network.key` or an issuer certificate can do what `starmole invite`,
+`retag` and `revoke` do, from your program:
+
+- `node.invite(spec)` makes an invite, the same `starmole1:` text the command prints.
+- `node.retag(name, tags)` gives a machine new tags. Its new certificate reaches every
+  machine, the retagged one included, within seconds.
+- `node.revoke(name)` revokes a machine. It needs the network key.
+
+Together they cover machines that admit themselves through a program of yours: invite each
+new machine with a tag like `pending` that no rule matches, let it report to your node over
+your own protocol, and retag it once it's accepted.

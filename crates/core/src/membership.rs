@@ -152,6 +152,8 @@ struct Inner {
     follow: AtomicBool,
     /// Whether to take the rules signed into it: `[policy] signed_rules`.
     signed_rules: AtomicBool,
+    /// Told when a peer passes on a newer certificate for this node, for saving.
+    own_changed: Arc<Notify>,
 }
 
 /// Set while the node is configured for a network.
@@ -209,6 +211,7 @@ impl Membership {
             sync_now: Arc::default(),
             follow: AtomicBool::new(true),
             signed_rules: AtomicBool::new(false),
+            own_changed: Arc::default(),
         }))
     }
 
@@ -417,6 +420,30 @@ impl Membership {
         }
     }
 
+    /// Takes a credential this node made for another, like one its issuer just signed,
+    /// and passes it on now.
+    pub fn spread(&self, credential: Credential) -> Result<()> {
+        let subject = credential
+            .subject()
+            .context("the credential names no node")?;
+        {
+            let state = self.0.state.read().expect("membership lock poisoned");
+            let state = state.as_ref().context("this node has no network")?;
+            self.0
+                .certs
+                .insert(credential, &state.trust(), &subject, cert::now())?;
+        }
+        self.save_if_changed();
+        self.sync_soon();
+        Ok(())
+    }
+
+    /// Notified when a peer passed on a newer certificate for this node, which
+    /// [`Membership::own`] now returns. Whoever keeps the node's certificate should save it.
+    pub fn own_changed(&self) -> Arc<Notify> {
+        self.0.own_changed.clone()
+    }
+
     /// Starts a sync round now instead of at the next interval.
     pub fn sync_soon(&self) {
         self.0.sync_now.notify_one();
@@ -514,7 +541,7 @@ impl Membership {
     fn merge(&self, known: Known) {
         let me = self.0.endpoint.id();
         let before = self.certs_version();
-        let (revoked, new_policy) = {
+        let (revoked, new_policy, new_own) = {
             let mut state = self.0.state.write().expect("membership lock poisoned");
             let Some(state) = state.as_mut().filter(|s| s.network == known.network) else {
                 return;
@@ -533,18 +560,36 @@ impl Membership {
             });
             let now = cert::now();
             let trust = state.trust();
+            let mut own = None;
             for credential in known.credentials.into_iter().take(MAX_CREDENTIALS) {
-                if let Some(subject) = credential.subject().filter(|s| *s != me) {
-                    let _ = self.0.certs.insert(credential, &trust, &subject, now);
+                match credential.subject() {
+                    Some(subject) if subject != me => {
+                        let _ = self.0.certs.insert(credential, &trust, &subject, now);
+                    }
+                    Some(_) => {
+                        let held = own.as_ref().or(state.own.as_ref());
+                        if newer_own(&credential, held, &trust, &me, now) {
+                            own = Some(credential);
+                        }
+                    }
+                    None => {}
                 }
             }
-            (revoked, new_policy)
+            let new_own = own.is_some();
+            if new_own {
+                state.own = own;
+            }
+            (revoked, new_policy, new_own)
         };
         let learned = self.certs_version() != before;
         if revoked {
             self.revalidate();
         }
-        if revoked || new_policy {
+        if new_own {
+            tracing::info!("took a newer certificate for this node from a peer");
+            self.0.own_changed.notify_one();
+        }
+        if revoked || new_policy || new_own {
             self.apply_policy();
             self.save();
         } else {
@@ -706,6 +751,24 @@ impl Membership {
         send.stopped().await?;
         Ok(())
     }
+}
+
+/// Whether `credential`, passed on by a peer, should replace the certificate this node
+/// holds, as when its issuer retagged it. Only certificate chains replace chains: an SSH
+/// certificate comes from this node's own helper.
+fn newer_own(
+    credential: &Credential,
+    held: Option<&Credential>,
+    trust: &Trust<'_>,
+    me: &EndpointId,
+    now: u64,
+) -> bool {
+    let Some(held @ Credential::Chain(_)) = held else {
+        return false;
+    };
+    matches!(credential, Credential::Chain(_))
+        && credential.supersedes(held)
+        && credential.verify(trust, me, now).is_ok()
 }
 
 /// Why a peer's credential was refused, as its owner should read it.
@@ -1022,6 +1085,70 @@ mod tests {
             .unwrap();
         assert_eq!(sync(&work).await.unwrap(), Synced::Swapped);
         assert!(work.membership.revocations().is_some());
+    }
+
+    /// A certificate for `node` from `net`, with `tags`, issued `ago` seconds back.
+    fn tagged(net: &Net, node: &SecretKey, tags: &[&str], ago: u64) -> Credential {
+        let member = Member {
+            name: "work".into(),
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            ..Member::default()
+        };
+        let body = CertBody::new(
+            net.id,
+            net.key.public(),
+            node.public(),
+            cert::now() - ago,
+            3_600,
+            Claims::Member(member),
+        );
+        Credential::Chain(Chain {
+            member: Cert::sign(body, &net.key).unwrap(),
+            issuer: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_node_takes_a_newer_certificate_for_itself_from_a_peer() {
+        let (net, dir) = (Net::new(), tempfile::tempdir().unwrap());
+        let home = Node::start(&net, &dir, "home").await;
+        let work = Node::start(&net, &dir, "work").await;
+        work.reach(&home);
+        let own_changed = work.membership.own_changed();
+
+        let retagged = tagged(&net, &work.key, &["storage"], 30);
+        home.membership.spread(retagged.clone()).unwrap();
+        assert!(home.knows(&work));
+        work.membership.sync_with(home.id()).await.unwrap();
+        assert_eq!(work.membership.own().unwrap().1, retagged);
+        tokio::time::timeout(Duration::from_secs(1), own_changed.notified())
+            .await
+            .expect("told about it");
+    }
+
+    #[test]
+    fn which_certificates_replace_a_nodes_own() {
+        let (net, node) = (Net::new(), SecretKey::generate());
+        let revocations = Revocations::new(net.id);
+        let trust = Trust {
+            network: &net.id,
+            revocations: &revocations,
+            ssh_cas: &[],
+        };
+        let me = node.public();
+        let held = tagged(&net, &node, &[], 60);
+        let newer = |credential: &Credential, held: Option<&Credential>| {
+            newer_own(credential, held, &trust, &me, cert::now())
+        };
+        assert!(newer(&tagged(&net, &node, &["storage"], 30), Some(&held)));
+        assert!(!newer(&tagged(&net, &node, &["storage"], 90), Some(&held)));
+        assert!(!newer(&held, Some(&held)));
+        // Only a node with a certificate replaces it.
+        assert!(!newer(&tagged(&net, &node, &[], 30), None));
+        // Not one for another key, or from another network.
+        let other = SecretKey::generate();
+        assert!(!newer(&tagged(&net, &other, &[], 30), Some(&held)));
+        assert!(!newer(&tagged(&Net::new(), &node, &[], 30), Some(&held)));
     }
 
     #[tokio::test]

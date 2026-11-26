@@ -42,6 +42,11 @@ pub enum Request {
     Revoke {
         node: String,
     },
+    /// Give a member this node invited new tags, as its issuer.
+    Retag {
+        node: String,
+        tags: Vec<String>,
+    },
     /// Redeem an invite and start using its network.
     Join {
         token: String,
@@ -102,6 +107,11 @@ pub enum Response {
     },
     Revoked {
         node: EndpointId,
+    },
+    Retagged {
+        node: EndpointId,
+        name: String,
+        tags: Vec<String>,
     },
     /// Connection log entries as JSON ([`crate::audit::Entry::from_json`]), since this
     /// encoding can't carry their open-ended fields.

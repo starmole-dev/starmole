@@ -484,6 +484,23 @@ impl Daemon {
         }
     }
 
+    /// Creates an invite for a new node, as `starmole invite` does. This node must be an
+    /// issuer: it holds `network.key` or `issuer.cert`.
+    pub fn invite(&self, spec: enroll::InviteSpec) -> Result<enroll::Invite> {
+        self.inner.invite(spec)
+    }
+
+    /// Gives a member this node invited new tags, as `starmole retag` does, and passes its
+    /// new certificate on to every machine, that member included.
+    pub async fn retag(&self, name_or_node: &str, tags: Vec<String>) -> Result<Chain> {
+        self.inner.retag(name_or_node, tags).await
+    }
+
+    /// Revokes a member, as `starmole revoke` does. Needs the network key.
+    pub fn revoke(&self, name_or_node: &str) -> Result<EndpointId> {
+        self.inner.issuer.revoke(name_or_node)
+    }
+
     pub async fn shutdown(self) -> Result<()> {
         self.inner.forwards.stop_all();
         self.inner.tun.down().await;
@@ -633,11 +650,22 @@ impl Inner {
                 self.reload().await?;
                 Ok(Response::Reloaded)
             }
-            Request::Invite(spec) => self.invite(spec),
+            Request::Invite(spec) => Ok(Response::Invite(self.invite(spec)?.to_text())),
             Request::Join { token } => self.join(&token).await,
             Request::Revoke { node } => Ok(Response::Revoked {
                 node: self.issuer.revoke(&node)?,
             }),
+            Request::Retag { node, tags } => {
+                let chain = self.retag(&node, tags).await?;
+                let Claims::Member(member) = chain.member.body.claims else {
+                    unreachable!("retag signs member certificates")
+                };
+                Ok(Response::Retagged {
+                    node: chain.member.body.subject,
+                    name: member.name,
+                    tags: member.tags,
+                })
+            }
             Request::Log { limit } => {
                 let dir = self.dir.path().to_path_buf();
                 let entries =
@@ -1113,6 +1141,7 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
         | Request::TunDown
         | Request::Invite(_)
         | Request::Revoke { .. }
+        | Request::Retag { .. }
         | Request::Join { .. }
         | Request::Log { .. }
         | Request::Install { .. }

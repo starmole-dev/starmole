@@ -380,6 +380,25 @@ workstation:
 sudo ufw allow in on starmole0
 ```
 
+## Changing a machine's tags
+
+On the machine that invited it:
+
+```bash
+starmole retag workstation --tags server,prod
+```
+
+The tags replace the ones it had, and `--tags ''` clears them. The workstation gets a new
+certificate with them right away, and so does every other machine, so rules that match
+`tag:prod` apply to it within seconds. Its renewals keep the new tags. A delegated issuer
+can only give tags its issuer certificate allows.
+
+This is how a machine that joined with a placeholder tag, like `pending`, gets its role
+once someone has looked at it.
+
+A laptop that signed in at an auth service loses its sign-in when retagged, since the new
+certificate replaces that one. Its user signs in again.
+
 ## Removing a machine
 
 On home:

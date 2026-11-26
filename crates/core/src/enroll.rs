@@ -238,6 +238,13 @@ impl State {
         self.issued.insert(issued.member.name.clone(), issued);
     }
 
+    /// The record for `name_or_node`, a name or a node id.
+    fn find(&mut self, name_or_node: &str) -> Option<(&String, &mut Issued)> {
+        self.issued
+            .iter_mut()
+            .find(|(name, issued)| *name == name_or_node || issued.node.to_string() == name_or_node)
+    }
+
     /// The current list, for checking certs against.
     fn revoked(&self, network: NetworkId) -> Revocations {
         let mut revocations = Revocations::new(network);
@@ -407,6 +414,25 @@ impl Issuer {
         Ok(renewed)
     }
 
+    /// Gives the node on record as `name_or_node` new tags. Its record changes, so renewals
+    /// keep them, and it gets a certificate with them right away, lasting as long as the
+    /// ones it had.
+    pub fn retag(&self, name_or_node: &str, tags: Vec<String>, now: u64) -> Result<Chain> {
+        let mut state = self.lock();
+        let (_, issued) = state.find(name_or_node).with_context(|| {
+            format!("{name_or_node} isn't on record here; the issuer that invited it can retag it")
+        })?;
+        let member = Member {
+            tags,
+            ..issued.member.clone()
+        };
+        let chain = self.sign(issued.node, &member, issued.cert_ttl, now)?;
+        issued.member = member;
+        issued.not_after = chain.member.body.not_after;
+        self.save(&state)?;
+        Ok(chain)
+    }
+
     /// Takes `name_or_node` off the record and revokes its key, so its certificates stop
     /// working everywhere once the new list spreads. Returns the node.
     pub fn revoke(&self, name_or_node: &str, now: u64) -> Result<EndpointId> {
@@ -416,11 +442,7 @@ impl Issuer {
             );
         }
         let mut state = self.lock();
-        let name = state
-            .issued
-            .iter()
-            .find(|(name, issued)| *name == name_or_node || issued.node.to_string() == name_or_node)
-            .map(|(name, _)| name.clone());
+        let name = state.find(name_or_node).map(|(name, _)| name.clone());
         // A node another issuer certified isn't on record here; revoke its key for as
         // long as any cert for it could last.
         let (node, until) = match name {
@@ -780,6 +802,11 @@ impl Service {
         Ok(policy)
     }
 
+    /// Retags a node through the issuer. See [`Issuer::retag`].
+    pub fn retag(&self, name_or_node: &str, tags: Vec<String>) -> Result<Chain> {
+        self.caught_up()?.retag(name_or_node, tags, cert::now())
+    }
+
     /// Revokes a node through the issuer, if this node is one. See [`Issuer::revoke`].
     pub fn revoke(&self, name_or_node: &str) -> Result<EndpointId> {
         let issuer = self.caught_up()?;
@@ -969,6 +996,55 @@ mod tests {
 
         let again = issuer.redeem(node(), &invite.secret, 1_200).unwrap_err();
         assert!(again.to_string().contains("unknown"), "{again}");
+    }
+
+    #[test]
+    fn retagging_changes_the_record_and_signs_a_new_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let invite = issuer.invite(spec("web1"), addr(), 0).unwrap();
+        let n = node();
+        let first = issuer.redeem(n, &invite.secret, 0).unwrap();
+
+        let retagged = issuer
+            .retag("web1", vec!["storage".into(), "prod".into()], 100)
+            .unwrap();
+        assert_eq!(member(&retagged).tags, ["storage", "prod"]);
+        assert_eq!(member(&retagged).name, "web1");
+        assert_eq!(retagged.member.body.subject, n);
+        assert_eq!(retagged.member.body.not_before, 100);
+        assert_eq!(
+            retagged.member.body.not_after - 100,
+            first.member.body.not_after
+        );
+        // By node id too, and renewals keep the new tags.
+        issuer
+            .retag(&n.to_string(), vec!["storage".into()], 200)
+            .unwrap();
+        let renewed = issuer.renew(n, &first, 300).unwrap();
+        assert_eq!(member(&renewed).tags, ["storage"]);
+        // Kept across a restart.
+        drop(issuer);
+        let reopened = Issuer::open(SecretKey::generate(), dir.path().join("issuer")).unwrap();
+        assert_eq!(reopened.lock().issued["web1"].member.tags, ["storage"]);
+    }
+
+    #[test]
+    fn retagging_needs_a_record_and_stays_within_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = delegated(&dir);
+        let err = issuer.retag("nobody", vec![], 0).unwrap_err();
+        assert!(err.to_string().contains("isn't on record"), "{err}");
+
+        let invite = issuer.invite(spec("web1"), addr(), 0).unwrap();
+        issuer.redeem(node(), &invite.secret, 0).unwrap();
+        let err = issuer.retag("web1", vec!["admin".into()], 0).unwrap_err();
+        assert!(format!("{err:#}").contains("limits"), "{err:#}");
+        // A refused retag leaves the record alone.
+        assert_eq!(issuer.lock().issued["web1"].member.tags, ["server"]);
+        issuer
+            .retag("web1", vec!["server-storage".into()], 0)
+            .unwrap();
     }
 
     #[test]

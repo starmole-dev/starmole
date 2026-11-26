@@ -217,6 +217,30 @@ async fn invite_and_join() {
     let out = x_daemon(node.path(), &["invite", "--name", "other"]).await;
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("isn't an issuer"));
+
+    // Retagged on the issuer, the node gets its new certificate from it through sync.
+    let out = x_daemon(admin.path(), &["retag", "work", "--tags", "storage,prod"]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("work ("));
+    let mut shown = String::new();
+    for _ in 0..100 {
+        shown = ok(node.path(), &["cert", "show"]);
+        if shown.contains("tags      storage, prod") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert!(shown.contains("tags      storage, prod"), "{shown}");
+    assert!(shown.contains("name      work"), "{shown}");
+
+    let out = x_daemon(admin.path(), &["retag", "nobody", "--tags", "x"]).await;
+    assert!(String::from_utf8_lossy(&out.stderr).contains("isn't on record"));
+    let out = x_daemon(node.path(), &["retag", "work", "--tags", "x"]).await;
+    assert!(String::from_utf8_lossy(&out.stderr).contains("isn't an issuer"));
 }
 
 #[test]

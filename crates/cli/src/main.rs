@@ -76,6 +76,14 @@ enum Command {
     /// Revoke a node's certificates, by name or node id (on the node holding the network
     /// key)
     Revoke { node: String },
+    /// Give a node new tags, replacing the ones it has (on the issuer that invited it)
+    Retag {
+        /// The node, by name or node id
+        node: String,
+        /// Its tags from now on, e.g. storage,prod; empty for none
+        #[arg(long, value_delimiter = ',', required = true, num_args = 0..)]
+        tags: Vec<String>,
+    },
     /// Join a network with an invite from `starmole invite`
     Join {
         /// The invite, or - for stdin
@@ -422,6 +430,7 @@ async fn cli() -> Result<()> {
         Command::Invite(args) => certs::invite(&socket, args).await,
         Command::Join { token } => certs::join(&socket, &token).await,
         Command::Revoke { node } => certs::revoke(&socket, &node).await,
+        Command::Retag { node, tags } => certs::retag(&socket, &node, tags).await,
         Command::Peer {
             command: PeerCommand::Add { name, node, caps },
         } => peer_add(&dir, &socket, &name, node, &caps).await,

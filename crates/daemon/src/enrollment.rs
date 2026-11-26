@@ -58,23 +58,48 @@ pub(crate) fn spawn_renewal(inner: Weak<Inner>) -> Task {
                 return;
             };
             let wait = this.renew_if_due().await;
-            let wake = this.cert_changed.clone();
+            let (wake, own) = (this.cert_changed.clone(), this.membership.own_changed());
             drop(this);
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
                 () = wake.notified() => {}
+                () = own.notified() => {
+                    if let Some(this) = inner.upgrade() {
+                        this.keep_newer_own().await;
+                    }
+                }
             }
         }
     }))
 }
 
 impl Inner {
-    pub(crate) fn invite(&self, spec: InviteSpec) -> Result<Response> {
+    pub(crate) fn invite(&self, spec: InviteSpec) -> Result<Invite> {
         let issuer = self.issuer.get().context(
             "this node isn't an issuer: it needs [network] id and network.key or issuer.cert",
         )?;
-        let invite = issuer.invite(spec, self.endpoint.addr(), cert::now())?;
-        Ok(Response::Invite(invite.to_text()))
+        issuer.invite(spec, self.endpoint.addr(), cert::now())
+    }
+
+    /// Retags a member through this node's issuer. Its new certificate goes to the others
+    /// now; the member takes it from them, or installs it here if it's this node.
+    pub(crate) async fn retag(&self, name_or_node: &str, tags: Vec<String>) -> Result<Chain> {
+        let chain = self.issuer.retag(name_or_node, tags)?;
+        if chain.member.body.subject == self.endpoint.id() {
+            self.install(&chain).await?;
+        } else {
+            self.membership.spread(Credential::Chain(chain.clone()))?;
+        }
+        Ok(chain)
+    }
+
+    /// Saves the newer certificate a peer passed on for this node, as after a retag.
+    async fn keep_newer_own(&self) {
+        if let Some((_, Credential::Chain(chain))) = self.membership.own()
+            && let Err(e) = self.install(&chain).await
+        {
+            tracing::warn!("couldn't save this node's new certificate: {e:#}");
+        }
     }
 
     pub(crate) async fn join(&self, token: &str) -> Result<Response> {
