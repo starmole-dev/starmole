@@ -147,10 +147,12 @@ environment. It answers with one JSON object per line:
 | `{"claims": {"user": "alice", "groups": ["eng"], "ttl": 3600}}` | the proof checks out |
 | `{"refuse": "not in the eng team"}` | it doesn't |
 
-`claims` may have `user`, `groups`, `tags` and `ttl` (seconds). The auth service
+`claims` may have `name`, `user`, `groups`, `tags` and `ttl` (seconds). The auth service
 keeps the name, tags and addresses of the machine's current certificate, adds the claims,
 cuts the result down to what its issuer certificate allows and to `[exchange] ttl`, and
-signs. A device-flow sign-in at an identity provider is a verifier that shows a URL and
+signs. Leave `name` out unless the verifier knows the machine, like one that looks its key
+up in a fleet's records. Rules can match names, so the issuer certificate should limit
+names to that fleet's pattern (`--names 'node-*'`). A device-flow sign-in at an identity provider is a verifier that shows a URL and
 waits; one that checks a password and a one-time code asks twice. Either way the program
 runs on the auth service, so the machines signing in need nothing but `starmole login`.
 

@@ -43,6 +43,8 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claims {
+    /// The machine's name, in place of the one on its current certificate.
+    name: Option<String>,
     user: Option<String>,
     #[serde(default)]
     groups: Vec<String>,
@@ -204,6 +206,15 @@ impl ExchangeServer {
         })?;
 
         let claims = run_verifier(&verifier, peer, hello, stream).await?;
+        match claims.name.as_deref() {
+            Some("") => return Err(Refusal::new("the verifier gave the machine an empty name")),
+            Some(name) if name.parse::<EndpointId>().is_ok() => {
+                return Err(Refusal::new(format!(
+                    "the verifier named the machine {name:?}, which looks like a node id"
+                )));
+            }
+            _ => {}
+        }
         let ttl = [
             ttl,
             limits.max_ttl,
@@ -225,8 +236,9 @@ impl ExchangeServer {
             .map_err(Refusal::internal)
     }
 
-    /// The member claims for `peer`: the user, groups and tags the verifier gave, plus the
-    /// name, tags and addresses of the certificate it holds now, so the machine keeps them.
+    /// The member claims for `peer`: the name, user, groups and tags the verifier gave, plus
+    /// the name, tags and addresses of the certificate it holds now, so the machine keeps
+    /// them. A name from the verifier still has to be one the issuer certificate allows.
     fn member(&self, peer: EndpointId, claims: Claims, now: u64) -> Member {
         let current = self
             .certs
@@ -246,8 +258,7 @@ impl ExchangeServer {
             }
         }
         Member {
-            // Never from the verifier: rules can match names.
-            name: Some(current.name)
+            name: Some(claims.name.unwrap_or(current.name))
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| peer.fmt_short().to_string()),
             tags,

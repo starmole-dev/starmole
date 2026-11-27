@@ -7,15 +7,18 @@ use starmole::ipc::{self, Request, Response};
 use starmole_core::cert::{Chain, Claims, IssuerLimits, Member};
 use starmole_core::exchange::{self, Hello};
 
-/// Takes proof `letmein`, says hello, asks for a code and wants `42`.
+/// Takes proof `letmein`, says hello, asks for a code and wants `42`. A proof ending in
+/// `as=NAME` names the machine.
 const VERIFIER: &str = r#"
 read -r first
 case "$first" in *letmein*) ;; *) echo '{"refuse":"bad proof"}'; exit 0;; esac
+name=
+case "$first" in *as=*) name=${first#*as=}; name=",\"name\":\"${name%%\"*}\"" ;; esac
 echo '{"show":"checking a '"$STARMOLE_KIND"' proof"}'
 echo '{"ask":{"text":"code","secret":true}}'
 read -r answer
 case "$answer" in
-  *'"42"'*) echo '{"claims":{"user":"alice","groups":["eng","admin"],"ttl":600}}' ;;
+  *'"42"'*) echo '{"claims":{"user":"alice","groups":["eng","admin"],"ttl":600'"$name"'}}' ;;
   *) echo '{"refuse":"wrong code"}' ;;
 esac
 "#;
@@ -223,6 +226,36 @@ async fn an_auth_service_only_signs_the_names_it_may() {
         err.contains("may not sign certificates named laptop"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn the_verifier_may_name_the_machine_within_the_limits() {
+    let m = Mesh::start().await;
+    m.add_auth(&["node-*"]).await;
+    let (_, chain) = m.sign_in("test", "letmein as=node-17", "42").await.unwrap();
+    assert_eq!(chain.name(), "node-17");
+    let Claims::Member(member) = &chain.member.body.claims else {
+        panic!("not a member cert");
+    };
+    assert_eq!(member.tags, ["laptop"], "the tags it had are kept");
+
+    let err = m
+        .sign_in("test", "letmein as=laptop-2", "42")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("may not sign certificates named laptop-2"),
+        "{err}"
+    );
+    m.add_auth(&["*"]).await;
+    let id = m.home.id();
+    let err = m
+        .sign_in("test", &format!("letmein as={id}"), "42")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("looks like a node id"), "{err}");
 }
 
 #[tokio::test]
