@@ -589,6 +589,35 @@ The laptop keeps its name, and its tags if the auth service may hand them out (`
 or the sign-in is refused; `'*'` lets every machine sign in under the name it already has.
 A certificate from a sign-in isn't renewed. When it runs out, `starmole login` again.
 
+### Servers that sign in by themselves
+
+A server can prove itself with a key of its own, like a fleet machine whose identity key signs
+an SSH certificate for its starmole key. Nobody is there to run `starmole login`, so let the
+daemon do it:
+
+```toml
+[credential]
+helper = "/usr/local/bin/sign-node-key"
+renew = true
+```
+
+The daemon then runs the helper and signs in when it has no certificate, and again before the
+one it got runs out. A verifier that asks a question fails the sign-in, since nobody is there
+to answer.
+
+A person's laptop with the same setting gets nothing it couldn't before: each renewal still
+needs a proof the verifier takes. Keep machines apart from people with a separate auth service
+for machines, whose issuer certificate can't name users or groups, only the tags and names of
+the fleet:
+
+```console
+$ starmole net auth add coordinator --kinds machine --names 'node-*' --tags 'k8s-*' --max-ttl 1d
+```
+
+A certificate from it has tags and no user, so rules for people never match it. Short
+certificates also mean a machine taken out of the fleet's records is off the network once its
+certificate runs out, without revoking it.
+
 ### Signing in at your identity provider
 
 `starmole-oidc` also comes with starmole. It signs people in at an OpenID Connect provider

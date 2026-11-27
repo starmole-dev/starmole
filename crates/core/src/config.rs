@@ -465,6 +465,11 @@ pub struct CredentialConfig {
     /// A command `starmole login` runs with this node's key as an OpenSSH public key on stdin,
     /// printing a credential `starmole cert install` takes.
     pub helper: Option<String>,
+    /// Whether the daemon runs the helper and signs in by itself, when it has no
+    /// certificate and before the one it got that way runs out. For machines nobody signs
+    /// in at, like servers proving themselves with a key of their own.
+    #[serde(default)]
+    pub renew: bool,
 }
 
 /// What this node lets peers with the `forward` cap reach.

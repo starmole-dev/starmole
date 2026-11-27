@@ -159,6 +159,7 @@ On an auth service: how machines sign in. See [Extending starmole](extending.md#
 | Key | What |
 |---|---|
 | `helper` | A command `starmole login` runs, with `sh -c`, to get this machine a credential. It gets the machine's key as an OpenSSH public key on stdin and `STARMOLE_NODE_ID` and `STARMOLE_NETWORK` in its environment, and prints anything `starmole cert install` takes. When the network has an auth service, what it prints is the proof sent there instead. See [setup](setup.md#signing-in-with-a-credential-helper). |
+| `renew` | `false` by default. When `true`, the daemon runs the helper and signs in by itself: when it has no certificate, and before the one it got runs out. For servers nobody signs in at. See [setup](setup.md#servers-that-sign-in-by-themselves). |
 
 ## Environment
 

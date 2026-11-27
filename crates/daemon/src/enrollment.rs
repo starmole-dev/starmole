@@ -8,9 +8,10 @@ use starmole_core::SecretKey;
 use starmole_core::cert::{self, Cert, Chain};
 use starmole_core::config::{Config, ConfigDir};
 use starmole_core::enroll::{self, Invite, InviteSpec, Issuer};
+use starmole_core::exchange::{self, Hello};
 use starmole_core::identity::Credential;
-use starmole_core::keyfile;
 use starmole_core::network::NetworkId;
+use starmole_core::{install, keyfile};
 
 use crate::ipc::Response;
 use crate::{Inner, Task};
@@ -169,17 +170,59 @@ impl Inner {
     /// Renews the certificate if it is due. Returns how long to wait before checking
     /// again.
     async fn renew_if_due(&self) -> Duration {
-        let Some((network, Credential::Chain(chain))) = self.membership.own() else {
-            return self.wait_for_the_clock().await;
+        let helper = {
+            let config = self.config.read().expect("config lock poisoned");
+            let credential = &config.credential;
+            credential.helper.clone().filter(|_| credential.renew)
         };
-        // A certificate from a sign-in isn't renewed: when it runs out, the person signs in again.
-        let signed_in = self
-            .membership
-            .policy()
-            .is_some_and(|policy| policy.signed_in(&chain));
-        if signed_in {
-            return CHECK;
+        let signed_in = |chain: &Chain| {
+            self.membership
+                .policy()
+                .is_some_and(|policy| policy.signed_in(chain))
+        };
+        let (due, helper) = match (self.membership.own(), helper) {
+            (Some((network, Credential::Chain(chain))), _) if !signed_in(&chain) => {
+                return self.renew_when_due(network, chain).await;
+            }
+            // Without the helper, a credential from a sign-in isn't renewed: when it runs
+            // out, the person signs in again.
+            (Some((_, Credential::Chain(_))), None) => return CHECK,
+            (_, None) => return self.wait_for_the_clock().await,
+            (Some((_, Credential::Chain(chain))), Some(helper)) => {
+                (enroll::renew_at(&chain), helper)
+            }
+            (Some((_, Credential::Ssh(ssh))), Some(helper)) => {
+                let (after, before) = (ssh.valid_after(), ssh.valid_before());
+                (after + before.saturating_sub(after) * 2 / 3, helper)
+            }
+            (None, Some(helper)) => {
+                let wait = self.wait_for_the_clock().await;
+                if wait == CLOCK_POLL {
+                    return wait;
+                }
+                if self.membership.own().is_some() {
+                    return Duration::ZERO;
+                }
+                (0, helper)
+            }
+        };
+        let now = cert::now();
+        if now < due {
+            return Duration::from_secs(due - now).min(CHECK);
         }
+        match self.sign_in(&helper).await {
+            Ok(()) => {
+                tracing::info!("signed in with the credential helper");
+                Duration::ZERO
+            }
+            Err(e) => {
+                tracing::warn!("signing in with the credential helper failed: {e:#}");
+                RETRY
+            }
+        }
+    }
+
+    async fn renew_when_due(&self, network: NetworkId, chain: Chain) -> Duration {
         let (now, due) = (cert::now(), enroll::renew_at(&chain));
         if now < due {
             return Duration::from_secs(due - now).min(CHECK);
@@ -194,6 +237,49 @@ impl Inner {
                 RETRY
             }
         }
+    }
+
+    /// Runs the credential helper and trades what it prints for a certificate at the
+    /// network's auth service, or installs it as it is when there's none, as `starmole
+    /// login` does. Nobody is there to answer questions, so a verifier asking one fails it.
+    async fn sign_in(&self, helper: &str) -> Result<()> {
+        let me = self.endpoint.id();
+        let network = self
+            .config
+            .read()
+            .expect("config lock poisoned")
+            .network
+            .id
+            .context("set [network] id in config.toml first")?;
+        let proof = exchange::run_helper(helper, &me, Some(network)).await?;
+        let policy = self.membership.policy();
+        let services = policy
+            .as_ref()
+            .map_or(&[][..], |policy| &policy.body().auth);
+        let Some((service, kind)) = exchange::pick(services, None, &proof) else {
+            install::install(&self.dir, &proof, &me, Some(network))?;
+            return self.reload().await;
+        };
+        let (send, recv) = self
+            .connection(service.node, exchange::ALPN)
+            .await?
+            .open_bi()
+            .await?;
+        let hello = Hello {
+            network,
+            kind,
+            proof,
+        };
+        let chain = exchange::sign_in(
+            &mut tokio::io::join(recv, send),
+            &hello,
+            |text| tracing::info!("the auth service says: {text}"),
+            |question, _| {
+                bail!("the auth service asked {question:?}, and nobody is here to answer")
+            },
+        )
+        .await?;
+        self.install(&chain).await
     }
 
     /// Renews with this node's own issuer if it has one and it can, or else with the

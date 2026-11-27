@@ -8,12 +8,13 @@ use starmole_core::cert::{Chain, Claims, IssuerLimits, Member};
 use starmole_core::exchange::{self, Hello};
 
 /// Takes proof `letmein`, says hello, asks for a code and wants `42`. A proof ending in
-/// `as=NAME` names the machine.
+/// `as=NAME` names the machine; one with `unattended` gets a short certificate right away.
 const VERIFIER: &str = r#"
 read -r first
 case "$first" in *letmein*) ;; *) echo '{"refuse":"bad proof"}'; exit 0;; esac
 name=
 case "$first" in *as=*) name=${first#*as=}; name=",\"name\":\"${name%%\"*}\"" ;; esac
+case "$first" in *unattended*) echo '{"claims":{"tags":["laptop"],"ttl":6}}'; exit 0;; esac
 echo '{"show":"checking a '"$STARMOLE_KIND"' proof"}'
 echo '{"ask":{"text":"code","secret":true}}'
 read -r answer
@@ -256,6 +257,51 @@ async fn the_verifier_may_name_the_machine_within_the_limits() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("looks like a node id"), "{err}");
+}
+
+/// The laptop's certificate as saved.
+fn saved_cert(node: &Node) -> Chain {
+    Chain::from_text(&std::fs::read_to_string(node.path().join("cert")).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn a_machine_set_to_renew_signs_in_again_by_itself() {
+    let m = Mesh::start().await;
+    let config = std::fs::read_to_string(m.laptop.path().join("config.toml")).unwrap();
+    let config =
+        format!("{config}[credential]\nhelper = \"echo letmein unattended\"\nrenew = true\n");
+    let (_, chain) = m.sign_in("test", "letmein unattended", "").await.unwrap();
+    std::fs::write(m.laptop.path().join("cert"), chain.to_text()).unwrap();
+    reload(&m.laptop, &config).await;
+
+    let first = chain.member.body.not_before;
+    let mut renewed = None;
+    for _ in 0..100 {
+        let saved = saved_cert(&m.laptop);
+        if saved.member.body.not_before > first {
+            renewed = Some(saved);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let renewed = renewed.expect("the laptop never signed in again");
+    assert_eq!(renewed.member.body.issuer, m.auth.key.public());
+    assert_eq!(renewed.name(), "laptop");
+}
+
+#[tokio::test]
+async fn without_renew_a_signed_in_machine_waits_for_a_person() {
+    let m = Mesh::start().await;
+    let config = std::fs::read_to_string(m.laptop.path().join("config.toml")).unwrap();
+    let config = format!("{config}[credential]\nhelper = \"echo letmein unattended\"\n");
+    let (_, chain) = m.sign_in("test", "letmein unattended", "").await.unwrap();
+    std::fs::write(m.laptop.path().join("cert"), chain.to_text()).unwrap();
+    reload(&m.laptop, &config).await;
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    assert_eq!(
+        saved_cert(&m.laptop).member.body.not_before,
+        chain.member.body.not_before
+    );
 }
 
 #[tokio::test]

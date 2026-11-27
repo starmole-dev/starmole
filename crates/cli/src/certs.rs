@@ -3,7 +3,6 @@
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::Path;
-use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
@@ -17,9 +16,8 @@ use starmole_core::enroll::InviteSpec;
 use starmole_core::exchange::{self, Hello};
 use starmole_core::install::{self, Installed};
 use starmole_core::network::NetworkId;
-use starmole_core::sshcert::{SshCert, openssh_public_key};
+use starmole_core::sshcert::SshCert;
 use starmole_core::{EndpointId, SecretKey, keyfile};
-use tokio::io::AsyncWriteExt;
 
 use crate::ThisNode;
 
@@ -395,16 +393,17 @@ pub async fn login(dir: &ConfigDir, socket: &Path, with: Option<String>) -> Resu
     });
     let node = super::this_node(dir, socket).await?;
     let proof = match &helper {
-        Some(helper) => run_helper(helper, &node.id, node.network).await?,
+        Some(helper) => exchange::run_helper(helper, &node.id, node.network).await?,
         None => String::new(),
     };
     let policy = match ipc::request(socket, &Request::Policy).await {
         Ok(Response::Policy(policy)) => policy,
         _ => None,
     };
-    let services = policy.iter().flat_map(|policy| &policy.body().auth);
-    let mut services = services.filter(|s| with.as_ref().is_none_or(|kind| s.kinds.contains(kind)));
-    let Some(service) = services.next() else {
+    let services = policy
+        .as_ref()
+        .map_or(&[][..], |policy| &policy.body().auth);
+    let Some((service, kind)) = exchange::pick(services, with.as_deref(), &proof) else {
         if let Some(kind) = with {
             bail!("no auth service in this network takes {kind} proofs");
         }
@@ -414,16 +413,6 @@ pub async fn login(dir: &ConfigDir, socket: &Path, with: Option<String>) -> Resu
             );
         }
         return install_text(dir, socket, &node, &proof).await;
-    };
-    let ssh = SshCert::looks_like(&proof) && service.kinds.iter().any(|kind| kind == "ssh");
-    let kind = match with {
-        Some(kind) => kind,
-        None if ssh => "ssh".to_string(),
-        None => service
-            .kinds
-            .first()
-            .context("the auth service takes no kinds of proof")?
-            .clone(),
     };
     let network = node
         .network
@@ -519,39 +508,6 @@ async fn install_text(dir: &ConfigDir, socket: &Path, node: &ThisNode, text: &st
         }
         other => bail!("unexpected response: {other:?}"),
     }
-}
-
-/// Runs `helper` with this node's key on stdin and returns what it prints.
-async fn run_helper(helper: &str, node: &EndpointId, network: Option<NetworkId>) -> Result<String> {
-    let mut command = tokio::process::Command::new("/bin/sh");
-    command
-        .arg("-c")
-        .arg(helper)
-        .env("STARMOLE_NODE_ID", node.to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    if let Some(network) = network {
-        command.env("STARMOLE_NETWORK", network.to_string());
-    }
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("running the credential helper `{helper}`"))?;
-    let key = format!("{}\n", openssh_public_key(node, "starmole"));
-    let mut stdin = child.stdin.take().expect("stdin is piped");
-    // A helper that doesn't read stdin may have exited already; that's fine.
-    let _ = stdin.write_all(key.as_bytes()).await;
-    drop(stdin);
-    let output = child.wait_with_output().await?;
-    if !output.status.success() {
-        bail!("the credential helper failed ({})", output.status);
-    }
-    let text =
-        String::from_utf8(output.stdout).context("the credential helper printed non-text")?;
-    if text.trim().is_empty() {
-        bail!("the credential helper printed nothing");
-    }
-    Ok(text)
 }
 
 /// Prints what was installed and where.
@@ -723,24 +679,6 @@ fn expiry(not_after: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn the_helper_gets_the_key_and_its_output_is_the_credential() {
-        let node = SecretKey::generate().public();
-        let network = NetworkId::new(SecretKey::generate().public());
-        let key = run_helper("cat", &node, None).await.unwrap();
-        assert_eq!(key, format!("{}\n", openssh_public_key(&node, "starmole")));
-        let env = run_helper(
-            "echo \"$STARMOLE_NODE_ID $STARMOLE_NETWORK\"",
-            &node,
-            Some(network),
-        );
-        assert_eq!(env.await.unwrap(), format!("{node} {network}\n"));
-        let failed = run_helper("cat >/dev/null; exit 3", &node, None).await;
-        assert!(failed.unwrap_err().to_string().contains("failed"));
-        let silent = run_helper("true", &node, None).await;
-        assert!(silent.unwrap_err().to_string().contains("nothing"));
-    }
 
     #[test]
     fn times_are_dates_or_rfc_3339() {
