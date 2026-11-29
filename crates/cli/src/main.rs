@@ -901,7 +901,7 @@ async fn ssh_mode() -> Result<()> {
         null_stdin,
     } = ssh_compat::parse(std::env::args().skip(1))?
     else {
-        bail!("starmole-ssh has no ssh config to print");
+        return Err(print_ssh_config());
     };
     let code = match (command.is_empty(), null_stdin) {
         (true, _) => shell(&socket, host, user, command, forward_agent).await?,
@@ -916,6 +916,18 @@ async fn ssh_mode() -> Result<()> {
     };
     // As with `starmole exec`: tokio's stdin reader may still be blocked on a read.
     std::process::exit(code);
+}
+
+/// Answers `-G` by becoming `ssh` with the same arguments, so programs asking what the ssh
+/// config says about a host, like greed checking `ForwardAgent`, get the answer from the
+/// user's own `~/.ssh/config`. `ssh -G` only prints; it never connects. Returns only if
+/// `ssh` couldn't be started.
+fn print_ssh_config() -> anyhow::Error {
+    use std::os::unix::process::CommandExt;
+    let err = std::process::Command::new("ssh")
+        .args(std::env::args_os().skip(1))
+        .exec();
+    anyhow!("starmole-ssh -G runs `ssh -G`, which couldn't start: {err}")
 }
 
 /// How many entries to ask the daemon for before filtering by peer or time.

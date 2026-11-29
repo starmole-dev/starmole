@@ -239,7 +239,10 @@ GREED_SSH=starmole-ssh greed ssh workstation
 
 `starmole-ssh` reads ssh's command line, runs the command through `starmole exec`, or opens a
 shell when there is none. Options that only tune ssh's connection (`-p`, `-i`, `-o ConnectTimeout=...`,
-`-T`) are ignored; `-A` and `-o ForwardAgent=yes` forward your agent. A user, as in
+`-T`) are ignored; `-A` and `-o ForwardAgent=yes` forward your agent. `starmole-ssh -G host`
+runs `ssh -G host`, so a program asking what your ssh config says about a host gets the real
+answer. Greed does that to decide whether to forward your agent, so `ForwardAgent yes` in
+`~/.ssh/config` works with `GREED_SSH=starmole-ssh`. A user, as in
 `deploy@workstation` or `-l deploy`, is passed on: a daemon running as root starts the
 session as that user if a rule allows it, and one running as a normal user refuses anyone
 but itself. Port forwarding options (`-L`, `-R`, `-D`) are refused: forwards come from

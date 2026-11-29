@@ -21,7 +21,7 @@ pub enum Invocation {
         /// `-n`: don't read stdin.
         null_stdin: bool,
     },
-    /// `-G`: print the resolved ssh config, which starmole doesn't have.
+    /// `-G`: print the resolved ssh config, which `ssh -G` answers from `~/.ssh/config`.
     Config,
 }
 

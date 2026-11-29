@@ -116,6 +116,8 @@ async fn ssh_command_lines_run_through_x() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("starmole forward"));
 
-    let out = run(&x_ssh, &socket, &["-G", "b"], "").await;
-    assert!(!out.status.success());
+    // -G is ssh's own question about its config, so ssh answers it.
+    let out = run(&x_ssh, &socket, &["-F", "/dev/null", "-G", "b"], "").await;
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hostname b\n"));
 }
