@@ -3,7 +3,7 @@
 # Nix), or a binary for this Mac on macOS. Each holds starmole, the starmole-ssh link,
 # starmole-verify-ssh, starmole-oidc, the systemd and launchd units, the README and the
 # license. Run it on both to get all three. Tagging a version (`v0.1.0`) builds them all
-# platforms in CI instead and publishes them as a GitHub release.
+# in CI instead and publishes them as a GitHub release.
 #
 #   scripts/release.sh                       # build and pack for this machine
 #   scripts/release.sh pack BIN_DIR PLATFORM # pack binaries built elsewhere, as CI does
