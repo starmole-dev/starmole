@@ -302,6 +302,23 @@ The difference from a forward is that the workstation decides what's reachable a
 which name, per service, and nothing else behind it is. A machine without the cap is told
 there's no such service, the same as for one that doesn't exist.
 
+`--stdio` connects stdin and stdout to the service instead of listening on a port, once,
+like `ssh -W`. That's for programs that run starmole themselves, and for ssh's ProxyCommand.
+With sshd offered as a service called `ssh`, plain `ssh`, `scp` and agent forwarding work
+over starmole without the tun device:
+
+```sshconfig
+Host workstation.mole
+  ProxyCommand starmole open --stdio workstation/ssh
+```
+
+Programs deciding whether to go through starmole can ask with `starmole services
+workstation --json`, which prints `{"peer":"workstation","services":["grafana","ssh"]}` and
+exits non-zero, with the reason on stderr, when the peer is unknown or can't be reached.
+
+Both open a stream through the daemon, which goes out as this machine, so they're for root,
+the daemon's own user and `[daemon] operators`, like `starmole shell`.
+
 A service can also learn who's connecting. With `identity = true`, the program behind it
 gets one line of JSON before anything else:
 

@@ -149,11 +149,18 @@ enum Command {
         /// Local port to listen on [default: any free one]
         #[arg(long, default_value_t = 0)]
         port: u16,
+        /// Connect stdin and stdout to the service once instead, like `ssh -W`, for
+        /// ProxyCommand and programs that run starmole themselves
+        #[arg(long, conflicts_with = "port")]
+        stdio: bool,
     },
     /// List the services a peer offers this machine
     Services {
         /// Peer name or node id
         peer: String,
+        /// Print one line of JSON: {"peer": ..., "services": [...]}
+        #[arg(long)]
+        json: bool,
     },
     /// Bring up the tun device (starmole0, or utunN on macOS) with this node's overlay address
     Up,
@@ -458,14 +465,27 @@ async fn cli() -> Result<()> {
         }
         Command::Forward { peer, spec } => forward(&socket, peer, spec).await,
         Command::Socks { peer, listen } => socks(&socket, peer, listen).await,
-        Command::Open { target, port } => open(&socket, &target, port).await,
-        Command::Services { peer } => {
+        Command::Open {
+            target,
+            stdio: true,
+            ..
+        } => {
+            open_stdio(&socket, &target).await?;
+            // As with `starmole exec`: tokio's stdin reader may still be blocked on a read.
+            std::process::exit(0);
+        }
+        Command::Open { target, port, .. } => open(&socket, &target, port).await,
+        Command::Services { peer, json } => {
             let offered = explain(&socket, &peer, offered(&socket, &peer).await).await?;
-            if offered.is_empty() {
+            if json {
+                let line = serde_json::json!({ "peer": peer, "services": offered });
+                println!("{line}");
+            } else if offered.is_empty() {
                 eprintln!("{peer} offers no services to this machine");
-            }
-            for name in offered {
-                println!("{name}");
+            } else {
+                for name in offered {
+                    println!("{name}");
+                }
             }
             Ok(())
         }
@@ -746,18 +766,33 @@ async fn offered(socket: &Path, peer: &str) -> Result<Vec<String>> {
     services::list(&mut stream).await
 }
 
-/// Listens on `port` and opens `target` (`PEER/SERVICE`) for each connection.
-async fn open(socket: &Path, target: &str, port: u16) -> Result<()> {
+/// Splits `target` into `PEER/SERVICE` and checks that the peer offers this machine that
+/// service.
+async fn offered_service<'a>(socket: &Path, target: &'a str) -> Result<(&'a str, &'a str)> {
     let (peer, service) = target
         .split_once('/')
         .context("expected PEER/SERVICE, like workstation/grafana")?;
-    // Find out now rather than on the first connection.
     let offered = explain(socket, peer, offered(socket, peer).await).await?;
     if !offered.iter().any(|name| name == service) {
         bail!(
             "{peer} doesn't offer {service} to this machine; `starmole services {peer}` lists what it does"
         );
     }
+    Ok((peer, service))
+}
+
+/// Opens `target` (`PEER/SERVICE`) once and copies stdin to it and it to stdout, until
+/// both sides are done.
+async fn open_stdio(socket: &Path, target: &str) -> Result<()> {
+    let (peer, service) = offered_service(socket, target).await?;
+    let mut stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
+    copy_through_service(socket, peer, service, &mut stdio).await
+}
+
+/// Listens on `port` and opens `target` (`PEER/SERVICE`) for each connection.
+async fn open(socket: &Path, target: &str, port: u16) -> Result<()> {
+    // Find out now rather than on the first connection.
+    let (peer, service) = offered_service(socket, target).await?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
         .await
         .with_context(|| format!("listening on port {port}"))?;
@@ -767,17 +802,25 @@ async fn open(socket: &Path, target: &str, port: u16) -> Result<()> {
     );
     accept_until_interrupted(listener, |mut tcp| {
         let (socket, peer, service) = (socket.to_path_buf(), peer.to_string(), service.to_string());
-        async move {
-            let result = async {
-                let mut stream = open_stream(&socket, peer.clone(), services::ALPN).await?;
-                services::open(&mut stream, &service).await?;
-                tokio::io::copy_bidirectional(&mut tcp, &mut stream).await?;
-                Ok(())
-            };
-            explain(&socket, &peer, result.await).await
-        }
+        async move { copy_through_service(&socket, &peer, &service, &mut tcp).await }
     })
     .await
+}
+
+/// Opens `service` on `peer` and copies between it and `io` until both sides are done.
+async fn copy_through_service(
+    socket: &Path,
+    peer: &str,
+    service: &str,
+    io: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+) -> Result<()> {
+    let result = async {
+        let mut stream = open_stream(socket, peer.to_string(), services::ALPN).await?;
+        services::open(&mut stream, service).await?;
+        tokio::io::copy_bidirectional(io, &mut stream).await?;
+        Ok(())
+    };
+    explain(socket, peer, result.await).await
 }
 
 /// Asks the daemon for a stream to `peer` on `alpn`.
