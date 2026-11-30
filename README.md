@@ -128,3 +128,7 @@ full setup, including the tun device, macOS and taking over from `[[peer]]` entr
 
 Early, and used daily by me on a few machines. The wire protocols may still change between
 versions, so update all machines together.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

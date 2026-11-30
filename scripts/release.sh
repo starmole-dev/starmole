@@ -20,7 +20,7 @@ pack() {
   mkdir -p "$stage/$name/bin"
   install -m 755 "$bin/starmole" "$bin/starmole-verify-ssh" "$stage/$name/bin/"
   ln -s starmole "$stage/$name/bin/starmole-ssh"
-  cp -R contrib README.md "$stage/$name/"
+  cp -R contrib README.md LICENSE "$stage/$name/"
   tar -C "$stage" -czf "dist/$name.tar.gz" "$name"
   rm -rf "$stage"
   echo "dist/$name.tar.gz"

@@ -38,6 +38,7 @@ rustPlatform.buildRustPackage {
   meta = {
     description = "Peer-to-peer connectivity addressed by public key";
     homepage = "https://starmole.com";
+    license = lib.licenses.asl20;
     mainProgram = "starmole";
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };
