@@ -1,0 +1,151 @@
+# Pushing a version tag (v0.1.0) builds static Linux binaries and a universal macOS binary
+# and publishes them, with checksums, as a GitHub release.
+#
+# The macOS binaries are signed with a Developer ID and notarized when these secrets are
+# set, so they open without Gatekeeper warnings: APPLE_CERTIFICATE (the .p12, base64),
+# APPLE_CERTIFICATE_PASSWORD, APPLE_SIGN_IDENTITY ("Developer ID Application: ..."),
+# APPLE_NOTARY_KEY (the App Store Connect API key's .p8 contents), APPLE_NOTARY_KEY_ID and
+# APPLE_NOTARY_ISSUER. Without them they're signed ad hoc: they run, but a browser download
+# has to be allowed in System Settings first.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches the version
+        run: |
+          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml" >&2
+            exit 1
+          fi
+
+  linux:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+      # ring builds C code; musl-gcc makes it link statically.
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        run: |
+          cargo build --release --locked --target "$TARGET" \
+            -p starmole-cli -p starmole-verify-ssh -p starmole-oidc
+      - name: Check the binaries are static
+        run: |
+          for bin in starmole starmole-verify-ssh starmole-oidc; do
+            file "target/$TARGET/release/$bin" | tee /dev/stderr | grep -q static
+          done
+      - run: scripts/release.sh pack "target/$TARGET/release" ${{ matrix.arch }}-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.arch }}-linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  macos:
+    needs: version
+    runs-on: macos-15
+    env:
+      SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build for Apple silicon and Intel
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target" \
+              -p starmole-cli -p starmole-verify-ssh -p starmole-oidc
+          done
+          mkdir -p out
+          for bin in starmole starmole-verify-ssh starmole-oidc; do
+            lipo -create -output "out/$bin" \
+              "target/aarch64-apple-darwin/release/$bin" "target/x86_64-apple-darwin/release/$bin"
+          done
+      - name: Import the signing certificate
+        if: env.SIGNING == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+        run: |
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          echo "$APPLE_NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+      - name: Sign
+        env:
+          IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+        run: |
+          for bin in out/*; do
+            if [ "$SIGNING" = true ]; then
+              codesign --force --timestamp --options runtime --sign "$IDENTITY" "$bin"
+            else
+              codesign --force --sign - "$bin"
+            fi
+          done
+      - name: Notarize
+        if: env.SIGNING == 'true'
+        env:
+          KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          ditto -c -k out notarize.zip
+          xcrun notarytool submit notarize.zip --key "$RUNNER_TEMP/notary.p8" \
+            --key-id "$KEY_ID" --issuer "$ISSUER" --wait
+      - run: out/starmole --version
+      - run: scripts/release.sh pack out macos
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum starmole-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" starmole-*.tar.gz SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --title "starmole ${GITHUB_REF_NAME#v}" --generate-notes

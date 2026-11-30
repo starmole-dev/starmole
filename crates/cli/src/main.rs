@@ -29,7 +29,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 #[derive(Parser)]
 #[command(
     name = "starmole",
-    about = "Peer-to-peer connectivity addressed by public key"
+    about = "Peer-to-peer connectivity addressed by public key",
+    version
 )]
 struct Cli {
     /// Config directory [default: $XDG_CONFIG_HOME/starmole, or /etc/starmole for root or when

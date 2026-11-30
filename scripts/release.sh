@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Builds release tarballs into dist/: static x86_64 and aarch64 binaries on Linux (with
 # Nix), or a binary for this Mac on macOS. Each holds starmole, the starmole-ssh link,
-# starmole-verify-ssh, the systemd and launchd units and the README. Run it on both to get
-# all three.
+# starmole-verify-ssh, starmole-oidc, the systemd and launchd units, the README and the
+# license. Run it on both to get all three. Tagging a version (`v0.1.0`) builds them all
+# platforms in CI instead and publishes them as a GitHub release.
 #
-#   scripts/release.sh
+#   scripts/release.sh                       # build and pack for this machine
+#   scripts/release.sh pack BIN_DIR PLATFORM # pack binaries built elsewhere, as CI does
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -18,13 +20,18 @@ pack() {
   local stage
   stage=$(mktemp -d)
   mkdir -p "$stage/$name/bin"
-  install -m 755 "$bin/starmole" "$bin/starmole-verify-ssh" "$stage/$name/bin/"
+  install -m 755 "$bin/starmole" "$bin/starmole-verify-ssh" "$bin/starmole-oidc" "$stage/$name/bin/"
   ln -s starmole "$stage/$name/bin/starmole-ssh"
   cp -R contrib README.md LICENSE "$stage/$name/"
   tar -C "$stage" -czf "dist/$name.tar.gz" "$name"
   rm -rf "$stage"
   echo "dist/$name.tar.gz"
 }
+
+if [[ ${1:-} == pack ]]; then
+  pack "$2" "$3"
+  exit
+fi
 
 case $(uname -s) in
   Linux)
@@ -35,7 +42,7 @@ case $(uname -s) in
     ;;
   Darwin)
     scripts/build-macos.sh
-    pack target/release "$(uname -m)-macos"
+    pack target/release "$(uname -m | sed s/arm64/aarch64/)-macos"
     ;;
   *)
     echo "unsupported: $(uname -s)" >&2

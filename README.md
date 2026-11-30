@@ -54,16 +54,24 @@ network's key signs, so adding a machine doesn't mean editing every other machin
 
 ## Install
 
-There are no published releases yet. Build it from this repository with Rust 1.91 or later:
+[Releases](https://github.com/starmole-dev/starmole/releases) have static Linux binaries
+(x86_64 and aarch64) and a macOS binary for Apple silicon and Intel, each with the
+`starmole-ssh` link, the systemd and launchd units and `SHA256SUMS` to check them against:
+
+```bash
+curl -L https://github.com/starmole-dev/starmole/releases/download/v0.1.0/starmole-0.1.0-x86_64-linux.tar.gz | tar xz
+install -m 755 starmole-0.1.0-x86_64-linux/bin/* ~/.local/bin/
+```
+
+Or build it from this repository with Rust 1.91 or later:
 
 ```bash
 cargo build --release -p starmole-cli
 install -m 755 target/release/starmole ~/.local/bin/starmole
 ```
 
-`scripts/release.sh` builds tarballs with static Linux binaries (x86_64 and aarch64, with
-Nix) or a macOS binary, each with the systemd and launchd units. With Nix, the repository is
-a flake with modules for NixOS, home-manager and nix-darwin; see [docs/nix.md](docs/nix.md).
+With Nix, the repository is a flake with modules for NixOS, home-manager and nix-darwin; see
+[docs/nix.md](docs/nix.md).
 
 Linux and macOS work. Most of starmole runs as your user. The tun device needs `CAP_NET_ADMIN`
 on Linux and root on macOS, and sessions as other local users need the daemon to run as root.
