@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Starmole: secure access anywhere</title>
+<meta name="description" content="Starmole connects your machines directly by public key, through NAT and firewalls. Shells, services, forwards and an optional tun device, with access decided by certificates your network key signs. No control plane. Built on iroh.">
+<meta name="theme-color" content="#0F3D44">
+<link rel="canonical" href="https://starmole.com/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Starmole: secure access anywhere">
+<meta property="og:description" content="Connect your machines directly by public key, through NAT and firewalls. No control plane. Built on iroh.">
+<meta property="og:url" content="https://starmole.com/">
+<meta property="og:image" content="https://starmole.com/assets/og-image.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32.png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<link rel="preload" href="assets/fonts/fraunces.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="styles.css">
+<script src="main.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <nav class="container nav" aria-label="Main">
+    <a class="nav-logo" href="#top" aria-label="Starmole home">
+      <img src="assets/starmole-logo.webp" alt="Starmole" width="168" height="56">
+    </a>
+    <div class="nav-links">
+      <a href="#how">How it works</a>
+      <a href="#services">Services</a>
+      <a href="#use">Use cases</a>
+      <a href="#library">Library</a>
+    </div>
+    <a class="btn btn-primary btn-outlined" href="#install">Get Starmole</a>
+  </nav>
+</header>
+
+<main id="main">
+
+<!-- ================= HERO ================= -->
+<section id="top" class="hero dark">
+  <div class="container hero-inner">
+    <div class="hero-copy">
+      <p class="pill">
+        <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24"><path class="star" d="M12 0 L14.2 9.8 L24 12 L14.2 14.2 L12 24 L9.8 14.2 L0 12 L9.8 9.8 Z"/></svg>
+        Peer-to-peer · built on iroh
+      </p>
+      <h1>Your machines,<br><em>directly</em> connected.</h1>
+      <p class="lead">Starmole connects your machines to each other by public key, wherever they are. Shells, commands, services and port forwards go straight through NAT and firewalls, with no open ports, no VPN server and no control plane. Who gets in, and to what, is decided by certificates your own network key signs.</p>
+      <div class="actions">
+        <a class="btn btn-primary btn-lg" href="#install">Install Starmole</a>
+        <a class="btn btn-ghost btn-lg" href="#how">See how it works
+          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </a>
+      </div>
+    </div>
+
+    <div class="hero-visual">
+      <div class="panel panel-shadow-right">
+        <div class="panel-bar">
+          <span class="dot" aria-hidden="true"></span>
+          <span class="dot" aria-hidden="true"></span>
+          <span class="dot" aria-hidden="true"></span>
+          <span class="panel-title">laptop</span>
+        </div>
+<pre><span class="t-dim">$</span> starmole status
+<span class="t-dim">node    3b6f0d2e8c41a7e9…
+network 9a41c7f2b0e6d3a8…</span>
+workstation  51f8a2c9e3  <span class="t-ok">direct</span> 192.168.20.31:41641 (6.8ms)
+mac          c07e4b1d9a  relay euc1-1.relay.n0.iroh.link (31.2ms)
+nas          9d2e7a4f1b  <span class="t-dim">last seen 2h 5m ago</span>
+
+<span class="t-dim">$</span> starmole shell workstation
+john@workstation:~$ <span class="cursor" aria-hidden="true"></span></pre>
+      </div>
+    </div>
+  </div>
+
+  <svg class="swoosh" aria-hidden="true" viewBox="0 0 1440 80" preserveAspectRatio="none">
+    <path class="fill" d="M0 80 C 380 10, 900 10, 1440 60 L1440 80 Z"/>
+    <path class="line" d="M0 70 C 380 0, 900 0, 1440 50"/>
+  </svg>
+</section>
+
+<!-- ================= PILLARS ================= -->
+<section class="container pillars" aria-labelledby="pillars-h">
+  <h2 id="pillars-h" class="visually-hidden">What Starmole gives you</h2>
+  <div class="grid-3">
+    <article class="card">
+      <div class="icon-badge"><svg aria-hidden="true" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h14l-4-4M20 16H6l4 4"/></svg></div>
+      <h3>NAT &amp; firewall traversal</h3>
+      <p>Connections start through a relay and switch to a direct path once hole punching works. Home routers, CGNAT and hotel wifi are fine, and there's nothing to forward.</p>
+    </article>
+    <article class="card">
+      <div class="icon-badge"><svg aria-hidden="true" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2l8 3v6c0 5-3.5 9-8 11-4.5-2-8-6-8-11V5z"/><circle cx="12" cy="10" r="2"/><path d="M12 12v4"/></svg></div>
+      <h3>Bring your own auth</h3>
+      <p>Invite machines with one-time tokens, trust the SSH certificate authority you already run, or have people sign in at your identity provider over OIDC for a short certificate with their groups.</p>
+    </article>
+    <article class="card">
+      <div class="icon-badge"><svg aria-hidden="true" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M4 22L20 2"/></svg></div>
+      <h3>No control plane required</h3>
+      <p>Your network is a key you hold. Machines check each other's certificates offline, pass revocations along among themselves, and decide with their own rules what peers may do.</p>
+    </article>
+  </div>
+</section>
+
+<!-- ================= HOW IT WORKS ================= -->
+<section id="how" class="container section">
+  <div class="section-head">
+    <p class="eyebrow">How it works</p>
+    <h2 class="h2">Dial a key, <em>not</em> an address.</h2>
+    <p class="section-lead">Each machine has a key, and that key is its address. Connections are QUIC over <a href="https://iroh.computer">iroh</a>, which finds peers and punches through NAT. A machine's IP address changes; its key doesn't.</p>
+  </div>
+
+  <div class="diagram" role="img" aria-label="Diagram: a laptop behind NAT and a workstation behind a firewall connect directly over QUIC after hole punching. A relay starts the connection and carries it if no direct path exists, and sees only encrypted traffic.">
+    <div class="relay">
+      <strong>relay</strong>
+      <span>starts the connection, carries it if it must · sees ciphertext only</span>
+    </div>
+    <div class="diagram-row">
+      <div class="node">
+        <span class="node-tag">Behind NAT</span>
+        <span class="node-name">Laptop</span>
+        <span class="node-id">node 9d2e7a4f1b</span>
+      </div>
+      <div class="link">
+        <span class="link-label">direct · QUIC</span>
+        <div class="link-bar"></div>
+        <span class="link-note">after hole punching</span>
+      </div>
+      <div class="node">
+        <span class="node-tag">Behind firewall</span>
+        <span class="node-name">Workstation</span>
+        <span class="node-id">node 51f8a2c9e3</span>
+      </div>
+    </div>
+  </div>
+
+  <ol class="steps">
+    <li>
+      <span class="step-num">01</span>
+      <h3>Keys</h3>
+      <p>Every machine makes an Ed25519 key with <code>starmole init</code>. Your network has a key too, made once with <code>starmole net init</code>.</p>
+    </li>
+    <li>
+      <span class="step-num">02</span>
+      <h3>Certificates</h3>
+      <p>The network key signs each machine a certificate with its name, tags and groups. <code>starmole invite</code> and <code>join</code> hand one out without anyone copying keys around.</p>
+    </li>
+    <li>
+      <span class="step-num">03</span>
+      <h3>Rules</h3>
+      <p>Each machine's <code>[[allow]]</code> rules say what certificates may do there: a shell for <code>tag:admin</code>, a service for <code>group:eng</code>.</p>
+    </li>
+    <li>
+      <span class="step-num">04</span>
+      <h3>Revocation</h3>
+      <p>Certificates renew themselves and expire. <code>starmole revoke</code> cuts a machine off everywhere within seconds, passed from machine to machine.</p>
+    </li>
+  </ol>
+</section>
+
+<!-- ================= SERVICES ================= -->
+<section id="services" class="band">
+  <div class="container section split">
+    <div class="split-copy">
+      <p class="eyebrow">Services</p>
+      <h2 class="h2">Offer things by name. Grant them by group.</h2>
+      <p class="section-lead">A machine offers a program as a named service, and members with the right group or tag open it. Nothing else behind the machine is reachable. With <code>identity = true</code> the program is told who's connecting, so it can tell people apart without a login of its own.</p>
+      <ul class="checks">
+        <li><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#A8410E" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>Groups come from your identity provider when people sign in</li>
+        <li><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#A8410E" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>Open one on a local port, or over stdin and stdout as an ssh ProxyCommand</li>
+        <li><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#A8410E" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>A machine without access is told the service doesn't exist</li>
+      </ul>
+    </div>
+    <div class="stack">
+      <div class="panel panel-shadow-left">
+        <div class="panel-bar">workstation · config.toml</div>
+<pre class="code"><span class="t-kw">[services.grafana]</span>
+connect = <span class="t-str">"127.0.0.1:3000"</span>
+
+<span class="t-kw">[[allow]]</span>
+from = [<span class="t-str">"group:eng"</span>]
+caps = [<span class="t-str">"service:grafana"</span>]</pre>
+      </div>
+      <div class="panel panel-shadow-left">
+        <div class="panel-bar">laptop</div>
+<pre class="code"><span class="t-dim">$</span> starmole services workstation
+grafana
+<span class="t-dim">$</span> starmole open workstation/grafana --port 3000
+grafana on workstation at 127.0.0.1:3000 (Ctrl-C to stop)</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= USE CASES ================= -->
+<section id="use" class="container section">
+  <div class="section-head">
+    <p class="eyebrow">Use cases</p>
+    <h2 class="h2">Start with one box. Grow from there.</h2>
+  </div>
+  <div class="grid-3">
+    <article class="use use-featured">
+      <span class="tag">Day one</span>
+      <h3>Replace SSH to your workstation</h3>
+      <p><code>starmole shell</code> and <code>exec</code> with agent forwarding, from anywhere, without sshd on an open port. Link it as <code>starmole-ssh</code> and rsync, git and other ssh-driven tools use it too.</p>
+    </article>
+    <article class="use">
+      <span class="tag">Per machine</span>
+      <h3>Reach the network behind a node</h3>
+      <p>Port forwards and a SOCKS proxy through a peer, or a tun device with an address per machine. A machine can expose the subnet behind it to peers its rules allow: the NAS, the printer, the lab rack.</p>
+    </article>
+    <article class="use">
+      <span class="tag">Teams and fleets</span>
+      <h3>Access through your identity provider</h3>
+      <p>People sign in at an auth service and get a short certificate with their groups. Servers can sign themselves in and renew on their own. <code>starmole log</code> shows who connected and what they ran.</p>
+    </article>
+  </div>
+</section>
+
+<!-- ================= LIBRARY ================= -->
+<section id="library" class="band">
+  <div class="container section split">
+    <div class="split-copy">
+      <p class="eyebrow">Library first</p>
+      <h2 class="h2">Your program can be a node.</h2>
+      <p class="section-lead">The daemon is a Rust crate. Build on it and your program gets its own key and certificate, renewal, revocations and the same rules as everything else, while serving protocols of its own.</p>
+      <ul class="checks">
+        <li><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#A8410E" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>Async Rust on iroh and QUIC</li>
+        <li><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#A8410E" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>Strangers are turned away before your code runs</li>
+        <li><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#A8410E" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>Invite, retag and revoke machines from code</li>
+      </ul>
+    </div>
+    <div>
+      <div class="panel panel-shadow-left">
+        <div class="panel-bar">main.rs</div>
+<pre class="code"><span class="t-kw">let</span> dir = ConfigDir::new(<span class="t-str">"/var/lib/hello"</span>);
+<span class="t-kw">let</span> socket = starmole::bind_socket(
+    &amp;dir.path().join(<span class="t-str">"daemon.sock"</span>)).<span class="t-kw">await</span>?;
+<span class="t-kw">let</span> config = dir.load_config()?;
+<span class="t-kw">let</span> builder = Builder::new(dir, config);
+<span class="t-kw">let</span> peers = builder.peers();
+
+<span class="t-dim">// only members of the network reach Hello</span>
+<span class="t-kw">let</span> node = builder
+    .serve(ALPN, Access::Members, Hello(peers))
+    .start().<span class="t-kw">await</span>?;
+node.serve(socket).<span class="t-kw">await</span>?;</pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= INSTALL ================= -->
+<section id="install" class="dark">
+  <div class="container cta">
+    <svg aria-hidden="true" width="44" height="44" viewBox="0 0 24 24"><path class="star" d="M12 0 L14.2 9.8 L24 12 L14.2 14.2 L12 24 L9.8 14.2 L0 12 L9.8 9.8 Z"/></svg>
+    <h2 class="h2">Dig out of the NAT. <em>Reach for the stars.</em></h2>
+    <p class="lead">Static binaries for Linux (x86_64 and aarch64) and macOS are on the releases page. Unpack one and put its <code>bin</code> on your PATH. The Nix flake has modules for NixOS, home-manager and nix-darwin.</p>
+    <div class="install">
+      <code id="install-cmd">curl -L https://github.com/starmole-dev/starmole/releases/download/v0.1.0/starmole-0.1.0-x86_64-linux.tar.gz | tar xz</code>
+      <button type="button" class="btn btn-primary" data-copy="#install-cmd">Copy</button>
+    </div>
+    <div class="cta-links">
+      <a href="https://github.com/starmole-dev/starmole/releases/latest">Releases</a>
+      <a href="https://github.com/starmole-dev/starmole/blob/main/docs/setup.md">Set up a network</a>
+      <a href="https://github.com/starmole-dev/starmole/blob/main/docs/how-it-works.md">How it works</a>
+      <a href="https://github.com/starmole-dev/starmole">Source code</a>
+    </div>
+  </div>
+</section>
+
+<!-- ================= POSTER ================= -->
+<!-- TODO(starmole): the banner artwork says "OIDC/SAML"; starmole has no SAML support. Redo the art or drop SAML from it. -->
+<section class="container poster" aria-label="Starmole poster">
+  <img src="assets/starmole-banner.webp" width="1600" height="533" loading="lazy"
+       alt="Starmole poster: a mole in a space helmet on an orange streak. Secure access anywhere.">
+</section>
+
+</main>
+
+<footer class="container site-footer">
+  <span><span class="footer-mark">Starmole</span> · peer-to-peer access, built on <a href="https://iroh.computer">iroh</a></span>
+  <nav class="footer-nav" aria-label="Footer">
+    <a href="https://github.com/starmole-dev/starmole/tree/main/docs">Docs</a>
+    <a href="https://github.com/starmole-dev/starmole">Source</a>
+  </nav>
+</footer>
+</body>
+</html>
