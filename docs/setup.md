@@ -11,11 +11,11 @@ the binaries somewhere on your `PATH`. The Linux builds are static, for x86_64 a
 one is signed and runs on Apple silicon and Intel:
 
 ```bash
-curl -LO https://github.com/starmole-dev/starmole/releases/download/v0.1.0/starmole-0.1.0-x86_64-linux.tar.gz
-curl -LO https://github.com/starmole-dev/starmole/releases/download/v0.1.0/SHA256SUMS
+curl -LO https://github.com/starmole-dev/starmole/releases/latest/download/starmole-x86_64-linux.tar.gz
+curl -LO https://github.com/starmole-dev/starmole/releases/latest/download/SHA256SUMS
 sha256sum --ignore-missing -c SHA256SUMS
-tar xzf starmole-0.1.0-x86_64-linux.tar.gz
-cp -P starmole-0.1.0-x86_64-linux/bin/* ~/.local/bin/
+tar xzf starmole-x86_64-linux.tar.gz
+cp -P starmole-x86_64-linux/bin/* ~/.local/bin/
 ```
 
 Swap in `aarch64-linux` or `macos` for other machines (on a Mac, check with
@@ -763,17 +763,25 @@ All machines in a network need the same settings to find each other.
 
 ## Upgrading
 
-Replace the binary with the one from a newer release, restart the daemon, and check that
-it's back:
+Download the latest release as in [Install](#1-install), copy the binaries over the old ones,
+restart the daemon, and check that it's back. With the user service and `~/.local/bin`:
 
 ```bash
-sudo install -m 755 starmole /usr/local/bin/starmole
-sudo systemctl restart starmole@$USER
+cp -P starmole-x86_64-linux/bin/* ~/.local/bin/
+systemctl --user restart starmole
 starmole check
 ```
 
-With the user service it's `systemctl --user restart starmole` (and `setcap` again if you use
-tun), and on a Mac running as root `sudo launchctl kickstart -k system/dev.starmole`.
+If you use tun this way, run `setcap` again before the restart. If the daemon runs from
+`/usr/local/bin` (for tun, or as root), replace it there and restart its unit, `starmole@$USER`
+or `starmole`:
+
+```bash
+sudo install -m 755 starmole-x86_64-linux/bin/starmole /usr/local/bin/starmole
+sudo systemctl restart starmole@$USER
+```
+
+On a Mac running as root, it's `sudo launchctl kickstart -k system/dev.starmole`.
 
 `starmole check` waits until the daemon answers and reaches another member, and says which:
 

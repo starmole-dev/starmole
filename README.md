@@ -59,8 +59,8 @@ network's key signs, so adding a machine doesn't mean editing every other machin
 `starmole-ssh` link, the systemd and launchd units and `SHA256SUMS` to check them against:
 
 ```bash
-curl -L https://github.com/starmole-dev/starmole/releases/download/v0.1.0/starmole-0.1.0-x86_64-linux.tar.gz | tar xz
-cp -P starmole-0.1.0-x86_64-linux/bin/* ~/.local/bin/
+curl -L https://github.com/starmole-dev/starmole/releases/latest/download/starmole-x86_64-linux.tar.gz | tar xz
+cp -P starmole-x86_64-linux/bin/* ~/.local/bin/
 ```
 
 Or build it from this repository with Rust 1.91 or later:

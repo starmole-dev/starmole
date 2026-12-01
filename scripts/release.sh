@@ -10,13 +10,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
 mkdir -p dist
 
-# pack <bin dir> <platform>: dist/starmole-<version>-<platform>.tar.gz
+# pack <bin dir> <platform>: dist/starmole-<platform>.tar.gz. Names carry no version, so
+# releases/latest/download/ URLs keep working from one release to the next.
 pack() {
   local bin=$1 platform=$2
-  local name="starmole-$version-$platform"
+  local name="starmole-$platform"
   local stage
   stage=$(mktemp -d)
   mkdir -p "$stage/$name/bin"
@@ -50,4 +50,4 @@ case $(uname -s) in
     ;;
 esac
 
-(cd dist && shasum -a 256 starmole-"$version"-*.tar.gz > "SHA256SUMS-$(uname -s | tr '[:upper:]' '[:lower:]')")
+(cd dist && shasum -a 256 starmole-*.tar.gz > "SHA256SUMS-$(uname -s | tr '[:upper:]' '[:lower:]')")
