@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$pagetitle$ · Starmole docs</title>
+<meta name="description" content="$description$">
+<meta name="theme-color" content="#0F3D44">
+<link rel="canonical" href="https://starmole.com/docs/$page$.html">
+<meta property="og:title" content="$pagetitle$ · Starmole docs">
+<meta property="og:image" content="https://starmole.com/assets/og-image.jpg">
+<link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<link rel="stylesheet" href="../styles.css">
+<link rel="stylesheet" href="../docs.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <nav class="container nav" aria-label="Main">
+    <a class="nav-logo" href="../" aria-label="Starmole home">
+      <img src="../assets/starmole-logo.webp" alt="Starmole" width="168" height="56">
+    </a>
+    <div class="nav-links">
+      <a href="./" aria-current="page">Docs</a>
+      <a href="https://github.com/starmole-dev/starmole/releases/latest">Releases</a>
+      <a href="https://github.com/starmole-dev/starmole">Source</a>
+    </div>
+    <a class="btn btn-primary btn-outlined" href="../#install">Get Starmole</a>
+  </nav>
+</header>
+
+<div class="container docs">
+  <nav class="docs-nav" aria-label="Docs">
+$nav$
+  </nav>
+
+  <main id="main" class="doc">
+    <h1>$title$</h1>
+$if(toc)$
+    <details class="doc-toc">
+      <summary>On this page</summary>
+$table-of-contents$
+    </details>
+$endif$
+$body$
+    <p class="doc-edit"><a href="https://github.com/starmole-dev/starmole/blob/main/docs/$page$.md">Edit this page on GitHub</a></p>
+  </main>
+</div>
+
+<footer class="container site-footer">
+  <span><span class="footer-mark">Starmole</span> · peer-to-peer access, built on <a href="https://iroh.computer">iroh</a></span>
+  <nav class="footer-nav" aria-label="Footer">
+    <a href="./">Docs</a>
+    <a href="https://github.com/starmole-dev/starmole">Source</a>
+  </nav>
+</footer>
+</body>
+</html>

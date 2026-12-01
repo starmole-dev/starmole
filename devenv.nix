@@ -22,6 +22,8 @@
       cargo-deny
       # Local relay for integration tests and the phase 4 self-hosted setup.
       iroh-relay
+      # Renders docs/ for the website (scripts/build-docs.sh).
+      pandoc
       # Throughput benchmark over the tun device.
       iperf3
     ]

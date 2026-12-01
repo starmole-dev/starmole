@@ -122,6 +122,8 @@ full setup, including the tun device, macOS and taking over from `[[peer]]` entr
 
 ## Docs
 
+Also on the website, at [starmole.com/docs](https://starmole.com/docs/).
+
 - [Setting up a network](docs/setup.md): install, invites, access rules, tun, macOS.
 - [How it works](docs/how-it-works.md): keys, NAT traversal, certificates, revocation, and how a
   small network grows into one with sign-in.

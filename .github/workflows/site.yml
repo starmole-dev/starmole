@@ -1,10 +1,10 @@
-# Publishes site/ to starmole.com with GitHub Pages.
+# Renders docs/ into site/docs/ and publishes site/ to starmole.com with GitHub Pages.
 name: Site
 
 on:
   push:
     branches: [main]
-    paths: ["site/**", ".github/workflows/site.yml"]
+    paths: ["site/**", "docs/**", "scripts/build-docs.sh", "scripts/docs/**", ".github/workflows/site.yml"]
   workflow_dispatch:
 
 permissions:
@@ -24,6 +24,8 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y pandoc
+      - run: scripts/build-docs.sh
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
