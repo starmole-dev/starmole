@@ -60,7 +60,7 @@ network's key signs, so adding a machine doesn't mean editing every other machin
 
 ```bash
 curl -L https://github.com/starmole-dev/starmole/releases/download/v0.1.0/starmole-0.1.0-x86_64-linux.tar.gz | tar xz
-install -m 755 starmole-0.1.0-x86_64-linux/bin/* ~/.local/bin/
+cp -P starmole-0.1.0-x86_64-linux/bin/* ~/.local/bin/
 ```
 
 Or build it from this repository with Rust 1.91 or later:

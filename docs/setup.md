@@ -6,17 +6,30 @@ ports. The same steps work for any number of machines.
 
 ## 1. Install
 
-Build `starmole` from the repository (Rust 1.91 or later) and put it on your `PATH`:
+Download a release from [GitHub](https://github.com/starmole-dev/starmole/releases) and copy
+the binaries somewhere on your `PATH`. The Linux builds are static, for x86_64 and aarch64, and the macOS
+one is signed and runs on Apple silicon and Intel:
+
+```bash
+curl -LO https://github.com/starmole-dev/starmole/releases/download/v0.1.0/starmole-0.1.0-x86_64-linux.tar.gz
+curl -LO https://github.com/starmole-dev/starmole/releases/download/v0.1.0/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+tar xzf starmole-0.1.0-x86_64-linux.tar.gz
+cp -P starmole-0.1.0-x86_64-linux/bin/* ~/.local/bin/
+```
+
+Swap in `aarch64-linux` or `macos` for other machines (on a Mac, check with
+`shasum -a 256 --ignore-missing -c SHA256SUMS`). Each tarball also holds `starmole-ssh` and
+the systemd and launchd files used further down.
+
+To build it yourself instead, with Rust 1.91 or later:
 
 ```bash
 cargo build --release -p starmole-cli
 install -m 755 target/release/starmole ~/.local/bin/starmole
 ```
 
-For Linux machines without Rust, `scripts/release.sh` builds tarballs with static x86_64
-and aarch64 binaries; copy one over (`scp`, or through whatever jump host you use today;
-you won't need it afterwards). On a Mac with Nix, `scripts/build-macos.sh` builds one that
-only links system libraries. On NixOS, use the module in [Nix](nix.md) instead.
+On NixOS, use the module in [Nix](nix.md).
 
 ## 2. Give each machine a key
 
@@ -227,7 +240,8 @@ off under the launchd agent above, which runs as you. Run the daemon as root to 
 ## Programs that run ssh
 
 Some programs start ssh themselves and talk to the remote side over its stdin and stdout:
-rsync, git, greed. Link `starmole` as `starmole-ssh` and point them at it:
+rsync, git, greed. Point them at `starmole-ssh`, which comes in the release tarball. If you
+built `starmole` yourself, link it under that name first:
 
 ```bash
 ln -s ~/.local/bin/starmole ~/.local/bin/starmole-ssh
@@ -749,7 +763,8 @@ All machines in a network need the same settings to find each other.
 
 ## Upgrading
 
-Replace the binary, restart the daemon, and check that it's back:
+Replace the binary with the one from a newer release, restart the daemon, and check that
+it's back:
 
 ```bash
 sudo install -m 755 starmole /usr/local/bin/starmole
