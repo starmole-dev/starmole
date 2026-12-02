@@ -952,21 +952,21 @@ mod tests {
                 [[allow]]
                 from = ["tag:admin"]
                 caps = ["shell"]
-                as = ["john", "root"]
+                as = ["alice", "root"]
 
                 [[allow]]
                 from = ["tag:ci"]
                 caps = ["exec"]
-                as = ["ci", "john"]
+                as = ["ci", "alice"]
                 "#,
             );
-            assert_eq!(p.users(&admin, &Capability::Shell), ["john", "root"]);
+            assert_eq!(p.users(&admin, &Capability::Shell), ["alice", "root"]);
             assert_eq!(
                 p.users(&admin, &Capability::Exec),
-                ["john", "root", "ci"],
+                ["alice", "root", "ci"],
                 "shell rules count for exec, in order, without repeats"
             );
-            assert_eq!(p.users(&ci, &Capability::Exec), ["ci", "john"]);
+            assert_eq!(p.users(&ci, &Capability::Exec), ["ci", "alice"]);
             assert!(p.users(&ci, &Capability::Shell).is_empty());
             assert!(p.users(&ci, &Capability::Tun).is_empty());
             assert!(p.users(&node(), &Capability::Exec).is_empty(), "no cert");

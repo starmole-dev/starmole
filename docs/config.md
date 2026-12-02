@@ -16,7 +16,7 @@ issuer = "3b6f0d2e8c41a7e95d0c2f6b8e1a4d7c9f3b5e2a8d6c1f4e7b9a2d5c8e1f3a6b"
 [[allow]]
 from = ["tag:admin", "user:alice@example.com"]
 caps = ["shell", "exec", "forward", "tun"]
-as = ["john"]
+as = ["alice"]
 
 [[allow]]
 from = ["tag:ci"]
@@ -32,7 +32,7 @@ enable = true
 accept_routes = true
 
 [daemon]
-operators = ["john"]
+operators = ["alice"]
 ```
 
 ## `[network]`
@@ -57,7 +57,7 @@ edit these from the command line.
 
 | Key | What |
 |---|---|
-| `from` | Selectors, any of which may match: `tag:server`, `group:ops`, `user:alice@example.com`, `name:workstation`, `principal:deploy` (a principal in an SSH certificate), `node:<node id>`, or `member` for any machine with a certificate this machine accepts. |
+| `from` | Selectors, any of which may match: `tag:server`, `group:ops`, `user:alice@example.com`, `name:vega`, `principal:deploy` (a principal in an SSH certificate), `node:<node id>`, or `member` for any machine with a certificate this machine accepts. |
 | `caps` | `shell`, `exec`, `forward`, `tun`, and `service:<name>` to open one of this machine's [services](#servicesname), or `service:*` for all of them. `shell` includes `exec`. |
 | `as` | Local users shells and commands may run as, when the daemon runs as root. The first is the default; `starmole shell deploy@host` picks another. Root is allowed only when listed, as in `as = ["root"]`. A daemon running as a normal user runs everything as itself and ignores this. |
 

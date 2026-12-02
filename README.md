@@ -1,23 +1,23 @@
 starmole connects your machines to each other directly, wherever they are, by public key. Shells,
 commands, port forwards, a SOCKS proxy and an optional tun device, between machines behind
-NAT, without opening ports or running a VPN server. I built it to reach my workstation
-from home and the other way around.
+NAT, without opening ports or running a VPN server. I built it to reach my machines
+at home from anywhere, and the other way around.
 
 ```console
 $ starmole status
 node    3b6f0d2e8c41a7e95d0c2f6b8e1a4d7c9f3b5e2a8d6c1f4e7b9a2d5c8e1f3a6b
 network 9a41c7f2b0e6d3a8c5f1b7e4d2a9c6f3b8e5d1a7c4f2b9e6d3a8c5f1b7e4d2a9
-workstation  51f8a2c9e3  direct 192.168.20.31:41641 (6.8ms)
-mac          c07e4b1d9a  relay https://euc1-1.relay.n0.iroh.link./ (31.2ms)
-nas          9d2e7a4f1b  last seen 2h 5m ago
+vega  51f8a2c9e3  direct 192.168.1.31:41641 (6.8ms)
+mac   c07e4b1d9a  relay https://euc1-1.relay.n0.iroh.link./ (31.2ms)
+nas   9d2e7a4f1b  last seen 2h 5m ago
 
-$ starmole shell workstation
-john@workstation:~$
+$ starmole shell vega
+alice@vega:~$
 
-$ starmole exec workstation uptime
+$ starmole exec vega uptime
  09:41:02 up 12 days,  3:14,  2 users,  load average: 0.31, 0.40, 0.38
 
-$ rsync -av -e "starmole exec" ./notes/ workstation:notes/
+$ rsync -av -e "starmole exec" ./notes/ vega:notes/
 ```
 
 Each machine has a key, and that key is its address. Connections are QUIC over
@@ -36,7 +36,7 @@ network's key signs, so adding a machine doesn't mean editing every other machin
 - `starmole forward` and `starmole socks`: local port forwards and a SOCKS5 proxy through a peer,
   one-off or always on.
 - Services: a machine offers things by name (`[services.grafana]`), and others open them with
-  `starmole open workstation/grafana`. The program behind a service can be told who's
+  `starmole open vega/grafana`. The program behind a service can be told who's
   connecting.
 - `starmole up`: a tun device with an IPv6 address per machine (and IPv4 if you want), so normal
   programs can reach peers. Peers can expose subnets behind them.
@@ -100,7 +100,7 @@ invite another:
 starmole daemon &
 starmole net sign --name home --tags admin | starmole cert install -
 starmole reload
-starmole invite --name workstation --tags server
+starmole invite --name vega --tags server
 ```
 
 On the other machine, after `starmole init` and starting its daemon:
@@ -109,7 +109,7 @@ On the other machine, after `starmole init` and starting its daemon:
 starmole join starmole1:4ba8edda...
 ```
 
-Then let admins in on the workstation by adding to its `config.toml` and running `starmole reload`:
+Then let admins in on vega by adding to its `config.toml` and running `starmole reload`:
 
 ```toml
 [[allow]]
@@ -117,7 +117,7 @@ from = ["tag:admin"]
 caps = ["shell", "exec", "forward"]
 ```
 
-`starmole shell workstation` from home now works. [docs/setup.md](docs/setup.md) walks through a
+`starmole shell vega` from home now works. [docs/setup.md](docs/setup.md) walks through a
 full setup, including the tun device, macOS and taking over from `[[peer]]` entries.
 
 ## Docs

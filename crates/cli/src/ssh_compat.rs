@@ -154,11 +154,11 @@ mod tests {
             "-o",
             "ConnectTimeout=15",
             "-T",
-            "workstation",
+            "vega",
             "sh",
             "-s",
         ];
-        assert_eq!(run(&args), command("workstation", &["sh", "-s"]));
+        assert_eq!(run(&args), command("vega", &["sh", "-s"]));
     }
 
     #[test]
@@ -166,26 +166,26 @@ mod tests {
         assert_eq!(
             run(&[
                 "-l",
-                "john",
-                "workstation",
+                "alice",
+                "vega",
                 "rsync",
                 "--server",
                 "-vlogDtpre.iLsfxCIvu",
                 "."
             ]),
             as_user(
-                Some("john"),
-                "workstation",
+                Some("alice"),
+                "vega",
                 &["rsync", "--server", "-vlogDtpre.iLsfxCIvu", "."]
             )
         );
         assert_eq!(
-            run(&["-p22", "git@workstation", "git-upload-pack 'repo.git'"]),
-            as_user(Some("git"), "workstation", &["git-upload-pack 'repo.git'"])
+            run(&["-p22", "git@vega", "git-upload-pack 'repo.git'"]),
+            as_user(Some("git"), "vega", &["git-upload-pack 'repo.git'"])
         );
         assert_eq!(
-            run(&["-ljohn", "git@workstation", "true"]),
-            as_user(Some("git"), "workstation", &["true"]),
+            run(&["-lalice", "git@vega", "true"]),
+            as_user(Some("git"), "vega", &["true"]),
             "user@host wins over -l"
         );
     }
@@ -193,8 +193,8 @@ mod tests {
     #[test]
     fn options_after_the_host_belong_to_the_command() {
         assert_eq!(
-            run(&["workstation", "ls", "-la"]),
-            command("workstation", &["ls", "-la"])
+            run(&["vega", "ls", "-la"]),
+            command("vega", &["ls", "-la"])
         );
         assert_eq!(run(&["--", "-odd"]), command("-odd", &[]));
     }
@@ -205,7 +205,7 @@ mod tests {
             forward_agent,
             null_stdin,
             ..
-        } = run(&["-nqA4", "workstation", "true"])
+        } = run(&["-nqA4", "vega", "true"])
         else {
             panic!("expected a run")
         };
@@ -222,12 +222,12 @@ mod tests {
 
     #[test]
     fn no_command_means_a_shell() {
-        assert_eq!(run(&["-T", "workstation"]), command("workstation", &[]));
+        assert_eq!(run(&["-T", "vega"]), command("vega", &[]));
     }
 
     #[test]
     fn config_query() {
-        assert_eq!(run(&["-G", "workstation"]), Invocation::Config);
+        assert_eq!(run(&["-G", "vega"]), Invocation::Config);
     }
 
     #[test]

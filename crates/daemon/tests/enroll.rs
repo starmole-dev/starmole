@@ -87,7 +87,7 @@ async fn invited_node_joins_and_is_reachable_by_name() {
     assert_eq!(joined_config.network.id, Some(net.id));
     assert_eq!(joined_config.network.issuer, Some(home.key.public()));
 
-    // The workstation lets admins in; home reaches it by the name it issued.
+    // Vega lets admins in; home reaches it by the name it issued.
     let rules = "[[allow]]\nfrom = [\"tag:admin\"]\ncaps = [\"exec\"]\n";
     let path = work.path().join("config.toml");
     let text = std::fs::read_to_string(&path).unwrap() + rules;
@@ -96,7 +96,7 @@ async fn invited_node_joins_and_is_reachable_by_name() {
     introduce(&home, &work);
     assert_eq!(exec_on(&home, "work").await.unwrap(), b"hi\n");
 
-    // The workstation learned home's certificate after joining.
+    // Vega learned home's certificate after joining.
     eventually("work to resolve home", async || {
         let ping = Request::Ping {
             peer: "home".into(),
@@ -197,7 +197,7 @@ async fn joined_nodes_learn_each_other_through_the_issuer() {
         .unwrap();
     introduce(&laptop, &work);
     introduce(&work, &laptop);
-    // The laptop never met the workstation; it knows its name from syncing with home.
+    // The laptop never met vega; it knows its name from syncing with home.
     eventually("laptop to reach work by name", async || {
         ping(&laptop, "work").await.ok()
     })

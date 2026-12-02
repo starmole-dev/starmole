@@ -3,7 +3,7 @@
 ## The parts
 
 ```text
-   home                                                     workstation
+   home                                                     vega
   ┌────────────────────┐                                   ┌────────────────────┐
   │ starmole daemon        │◀════════ QUIC, direct ═══════════▶│ starmole daemon        │
   │  identity.key      │       (TLS bound to node keys)    │  identity.key      │
@@ -93,7 +93,7 @@ listed in a `[[peer]]` entry. Unknown peers are dropped right after the handshak
 ### Certificates
 
 The network is named by the public half of its network key. A member certificate says
-"in network N, node K is called `workstation`, has tags `server`, may use 100.64.0.2", is
+"in network N, node K is called `vega`, has tags `server`, may use 100.64.0.2", is
 valid for a time window, and is signed by the network key. Any machine can check that
 against the network id in its config, without asking anyone.
 
@@ -219,7 +219,7 @@ read until it's upgraded. Its log says which version it's waiting on.
 
 A service is something a machine offers by name: a web app, a database, a socket. The
 machine lists it under `[services.<name>]` with where to connect, and rules grant
-`service:<name>`. Another member runs `starmole open workstation/grafana` and gets a local
+`service:<name>`. Another member runs `starmole open vega/grafana` and gets a local
 port that leads to it. With `identity = true`, the program behind the service first gets a
 line of JSON with who's connecting (name, user, groups, tags), so it can tell people apart
 without a login of its own. A service a peer may not open looks the same to it as one that

@@ -206,7 +206,7 @@ mod tests {
                 target: TARGET,
                 event = "shell.start",
                 peer = "abc",
-                user = "john",
+                user = "alice",
                 code = 3,
                 "shell session started"
             );
@@ -216,7 +216,7 @@ mod tests {
         let entry = &entries[0];
         assert_eq!(entry.event, "shell.start");
         assert_eq!(entry.peer.as_deref(), Some("abc"));
-        assert_eq!(entry.fields["user"], "john");
+        assert_eq!(entry.fields["user"], "alice");
         assert_eq!(entry.fields["code"], "3");
         assert!(!entry.fields.contains_key("message"));
     }

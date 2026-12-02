@@ -1,4 +1,4 @@
-//! The setup starmole runs in every day: home holds the network key, the workstation and the
+//! The setup starmole runs in every day: home holds the network key, vega and the
 //! Mac joined through it, and their configs are the real ones with names changed. Whatever
 //! changes in starmole, these have to keep passing without touching the configs.
 //!
@@ -28,13 +28,13 @@ caps = ["shell", "exec", "forward", "tun"]
 from = ["tag:server"]
 caps = ["tun"]
 
-# The workstation may reach back here.
+# Vega may reach back here.
 [[allow]]
-from = ["name:workstation"]
+from = ["name:vega"]
 caps = ["shell", "exec", "forward"]
 "#;
 
-const WORKSTATION: &str = r#"
+const VEGA: &str = r#"
 [daemon]
 operators = ["alice"]
 
@@ -61,7 +61,7 @@ as = ["alice"]
 struct Mesh {
     net: Net,
     home: Node,
-    workstation: Node,
+    vega: Node,
     mac: Node,
 }
 
@@ -75,25 +75,25 @@ impl Mesh {
             ..Setup::default()
         })
         .await;
-        let workstation = join(&net, &home, "workstation", &["admin"], WORKSTATION).await;
+        let vega = join(&net, &home, "vega", &["admin"], VEGA).await;
         let mac = join(&net, &home, "mac", &["admin"], MAC).await;
         // Introduced only after they've started, like a laptop that boots before its
         // network is up: their first sync fails and is retried.
         let mesh = Self {
             net,
             home,
-            workstation,
+            vega,
             mac,
         };
         mesh.introduce(&mesh.home);
-        mesh.introduce(&mesh.workstation);
+        mesh.introduce(&mesh.vega);
         mesh.introduce(&mesh.mac);
         mesh
     }
 
     /// Lets every node and `node` dial each other, as address lookup would.
     fn introduce(&self, node: &Node) {
-        for other in [&self.home, &self.workstation, &self.mac] {
+        for other in [&self.home, &self.vega, &self.mac] {
             if other.id() != node.id() {
                 introduce(node, other);
                 introduce(other, node);
@@ -139,35 +139,34 @@ fn denied(result: anyhow::Result<Vec<u8>>) -> String {
 #[tokio::test]
 async fn my_machines_reach_each_other_by_name() {
     let m = Mesh::start().await;
-    // The workstation and the Mac only know home to begin with; they learn each other
-    // through it.
+    // Vega and the Mac only know home to begin with; they learn each other through it.
     for (from, to) in [
-        (&m.workstation, "home"),
+        (&m.vega, "home"),
         (&m.mac, "home"),
-        (&m.home, "workstation"),
+        (&m.home, "vega"),
         (&m.home, "mac"),
-        (&m.mac, "workstation"),
-        (&m.workstation, "mac"),
+        (&m.mac, "vega"),
+        (&m.vega, "mac"),
     ] {
         eventually_exec(from, to).await;
     }
 }
 
 #[tokio::test]
-async fn the_workstation_forwards_anywhere_for_my_machines() {
+async fn vega_forwards_anywhere_for_my_machines() {
     let m = Mesh::start().await;
     let target = echo_server().await;
-    eventually_exec(&m.mac, "workstation").await;
+    eventually_exec(&m.mac, "vega").await;
     assert_eq!(
-        forward(&m.mac, "workstation", target).await.unwrap(),
+        forward(&m.mac, "vega", target).await.unwrap(),
         b"ping"
     );
     assert_eq!(
-        forward(&m.home, "workstation", target).await.unwrap(),
+        forward(&m.home, "vega", target).await.unwrap(),
         b"ping"
     );
     // The Mac exposes nothing.
-    let refused = denied(forward(&m.workstation, "mac", target).await);
+    let refused = denied(forward(&m.vega, "mac", target).await);
     assert!(refused.contains("doesn't allow"), "{refused}");
 }
 
@@ -176,11 +175,11 @@ async fn a_server_gets_no_shell_or_forwards() {
     let m = Mesh::start().await;
     let nas = join(&m.net, &m.home, "nas", &["server"], "").await;
     m.introduce(&nas);
-    for peer in [&m.home, &m.workstation, &m.mac] {
+    for peer in [&m.home, &m.vega, &m.mac] {
         let refused = denied(exec_on(&nas, &peer.id()).await);
         assert!(refused.contains("denied"), "{refused}");
     }
-    let refused = denied(forward(&nas, &m.workstation.id(), echo_server().await).await);
+    let refused = denied(forward(&nas, &m.vega.id(), echo_server().await).await);
     assert!(refused.contains("doesn't allow"), "{refused}");
 }
 
@@ -193,7 +192,7 @@ async fn machines_without_a_cert_are_turned_away() {
     })
     .await;
     m.introduce(&stranger);
-    for peer in [&m.home, &m.workstation, &m.mac] {
+    for peer in [&m.home, &m.vega, &m.mac] {
         assert!(exec_on(&stranger, &peer.id()).await.is_err());
         let why = why_refused(&stranger, &peer.id()).await;
         assert!(why.contains("no valid certificate"), "{why}");

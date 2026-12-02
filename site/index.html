@@ -72,12 +72,12 @@
 <pre><span class="t-dim">$</span> starmole status
 <span class="t-dim">node    3b6f0d2e8c41a7e9…
 network 9a41c7f2b0e6d3a8…</span>
-workstation  51f8a2c9e3  <span class="t-ok">direct</span> 192.168.20.31:41641 (6.8ms)
-mac          c07e4b1d9a  relay euc1-1.relay.n0.iroh.link (31.2ms)
-nas          9d2e7a4f1b  <span class="t-dim">last seen 2h 5m ago</span>
+vega  51f8a2c9e3  <span class="t-ok">direct</span> 192.168.1.31:41641 (6.8ms)
+mac   c07e4b1d9a  relay euc1-1.relay.n0.iroh.link (31.2ms)
+nas   9d2e7a4f1b  <span class="t-dim">last seen 2h 5m ago</span>
 
-<span class="t-dim">$</span> starmole shell workstation
-john@workstation:~$ <span class="cursor" aria-hidden="true"></span></pre>
+<span class="t-dim">$</span> starmole shell vega
+alice@vega:~$ <span class="cursor" aria-hidden="true"></span></pre>
       </div>
     </div>
   </div>
@@ -118,7 +118,7 @@ john@workstation:~$ <span class="cursor" aria-hidden="true"></span></pre>
     <p class="section-lead">Each machine has a key, and that key is its address. Connections are QUIC over <a href="https://iroh.computer">iroh</a>, which finds peers and punches through NAT. A machine's IP address changes; its key doesn't.</p>
   </div>
 
-  <div class="diagram" role="img" aria-label="Diagram: a laptop behind NAT and a workstation behind a firewall connect directly over QUIC after hole punching. A relay starts the connection and carries it if no direct path exists, and sees only encrypted traffic.">
+  <div class="diagram" role="img" aria-label="Diagram: a laptop behind NAT and a server behind a firewall connect directly over QUIC after hole punching. A relay starts the connection and carries it if no direct path exists, and sees only encrypted traffic.">
     <div class="relay">
       <strong>relay</strong>
       <span>starts the connection, carries it if it must · sees ciphertext only</span>
@@ -136,7 +136,7 @@ john@workstation:~$ <span class="cursor" aria-hidden="true"></span></pre>
       </div>
       <div class="node">
         <span class="node-tag">Behind firewall</span>
-        <span class="node-name">Workstation</span>
+        <span class="node-name">Server</span>
         <span class="node-id">node 51f8a2c9e3</span>
       </div>
     </div>
@@ -181,7 +181,7 @@ john@workstation:~$ <span class="cursor" aria-hidden="true"></span></pre>
     </div>
     <div class="stack">
       <div class="panel panel-shadow-left">
-        <div class="panel-bar">workstation · config.toml</div>
+        <div class="panel-bar">vega · config.toml</div>
 <pre class="code"><span class="t-kw">[services.grafana]</span>
 connect = <span class="t-str">"127.0.0.1:3000"</span>
 
@@ -191,10 +191,10 @@ caps = [<span class="t-str">"service:grafana"</span>]</pre>
       </div>
       <div class="panel panel-shadow-left">
         <div class="panel-bar">laptop</div>
-<pre class="code"><span class="t-dim">$</span> starmole services workstation
+<pre class="code"><span class="t-dim">$</span> starmole services vega
 grafana
-<span class="t-dim">$</span> starmole open workstation/grafana --port 3000
-grafana on workstation at 127.0.0.1:3000 (Ctrl-C to stop)</pre>
+<span class="t-dim">$</span> starmole open vega/grafana --port 3000
+grafana on vega at 127.0.0.1:3000 (Ctrl-C to stop)</pre>
       </div>
     </div>
   </div>
@@ -209,7 +209,7 @@ grafana on workstation at 127.0.0.1:3000 (Ctrl-C to stop)</pre>
   <div class="grid-3">
     <article class="use use-featured">
       <span class="tag">Day one</span>
-      <h3>Replace SSH to your workstation</h3>
+      <h3>Replace SSH to your servers</h3>
       <p><code>starmole shell</code> and <code>exec</code> with agent forwarding, from anywhere, without sshd on an open port. Link it as <code>starmole-ssh</code> and rsync, git and other ssh-driven tools use it too.</p>
     </article>
     <article class="use">

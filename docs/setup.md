@@ -1,7 +1,7 @@
 # Setting up a network
 
 This walks through a small network: a Linux machine at home that holds the network key, a
-Linux workstation behind a NAT you don't control, and a Mac. Neither side needs open
+Linux server called vega behind a NAT you don't control, and a Mac. Neither side needs open
 ports. The same steps work for any number of machines.
 
 ## 1. Install
@@ -115,19 +115,19 @@ starmole reload
 On home:
 
 ```console
-$ starmole invite --name workstation --tags server --ipv4 100.64.0.2
-invite for workstation, valid 1h 0m; on the new node run:
+$ starmole invite --name vega --tags server --ipv4 100.64.0.2
+invite for vega, valid 1h 0m; on the new node run:
   starmole join starmole1:4ba8edda0c...
 ```
 
-On the workstation, with its daemon running and nothing in its config yet:
+On vega, with its daemon running and nothing in its config yet:
 
 ```console
 $ starmole join starmole1:4ba8edda0c...
-joined network 9a41c7f2b0... as workstation
+joined network 9a41c7f2b0... as vega
 ```
 
-The invite holds home's node id and relay, so the workstation finds home without any
+The invite holds home's node id and relay, so vega finds home without any
 address. It works once, within the hour (`--expires` changes that), and the name and tags
 stay with home: editing the token can't get you more. `starmole join` writes the certificate,
 sets `[network] id` and `issuer` in `config.toml` (keeping whatever else is in there), and
@@ -145,7 +145,7 @@ A valid certificate makes a machine a member: it can connect, and it learns abou
 others. What it may do on each machine is up to that machine's `[[allow]]` rules. Nothing
 is allowed by default.
 
-On the workstation, to let admins open shells and forward ports:
+On vega, to let admins open shells and forward ports:
 
 ```toml
 [[allow]]
@@ -169,10 +169,10 @@ starmole allow remove 1
 From home:
 
 ```bash
-starmole shell workstation
-starmole exec workstation 'df -h /'
-starmole forward workstation 8080:localhost:80
-starmole socks workstation                       # SOCKS5 on localhost:1080
+starmole shell vega
+starmole exec vega 'df -h /'
+starmole forward vega 8080:localhost:80
+starmole socks vega  # SOCKS5 on localhost:1080
 ```
 
 Selectors are `tag:`, `group:`, `user:`, `name:` and `node:`. Caps are `shell`, `exec`
@@ -246,9 +246,9 @@ built `starmole` yourself, link it under that name first:
 ```bash
 ln -s ~/.local/bin/starmole ~/.local/bin/starmole-ssh
 
-rsync -av -e starmole-ssh ./notes/ workstation:notes/
-GIT_SSH=starmole-ssh git clone workstation:src/repo.git
-GREED_SSH=starmole-ssh greed ssh workstation
+rsync -av -e starmole-ssh ./notes/ vega:notes/
+GIT_SSH=starmole-ssh git clone vega:src/repo.git
+GREED_SSH=starmole-ssh greed ssh vega
 ```
 
 `starmole-ssh` reads ssh's command line, runs the command through `starmole exec`, or opens a
@@ -257,7 +257,7 @@ shell when there is none. Options that only tune ssh's connection (`-p`, `-i`, `
 runs `ssh -G host`, so a program asking what your ssh config says about a host gets the real
 answer. Greed does that to decide whether to forward your agent, so `ForwardAgent yes` in
 `~/.ssh/config` works with `GREED_SSH=starmole-ssh`. A user, as in
-`deploy@workstation` or `-l deploy`, is passed on: a daemon running as root starts the
+`deploy@vega` or `-l deploy`, is passed on: a daemon running as root starts the
 session as that user if a rule allows it, and one running as a normal user refuses anyone
 but itself. Port forwarding options (`-L`, `-R`, `-D`) are refused: forwards come from
 `config.toml` or `starmole forward`, as below.
@@ -270,13 +270,13 @@ machine that wants the ports, with an empty `caps` so it grants nothing:
 
 ```toml
 [[peer]]
-name = "workstation"
+name = "vega"
 node = "51f8a2c9e3d7b1f5a8c2e6d4b9f3a7c1e5d8b2f6a4c9e3d7b1f5a8c2e6d4b9f3"
 caps = []
 forward = [
   "8250:127.0.0.1:8250",   # vault login callback
   "8000:127.0.0.1:8000",
-  "12222:127.0.0.1:22",    # ssh to the workstation: ssh -p 12222 localhost
+  "12222:127.0.0.1:22",    # ssh to vega: ssh -p 12222 localhost
 ]
 socks = "1080"             # like ssh -D 1080
 ```
@@ -291,8 +291,8 @@ run `starmole reload`.
 
 ## Offering services
 
-A service is something on a machine that others reach by name instead of by port. On the
-workstation, to offer the Grafana that listens on its loopback to my own machines:
+A service is something on a machine that others reach by name instead of by port. On vega,
+to offer the Grafana that listens on its loopback to my own machines:
 
 ```toml
 [services.grafana]
@@ -306,13 +306,13 @@ caps = ["service:grafana"]
 From the laptop:
 
 ```console
-$ starmole services workstation
+$ starmole services vega
 grafana
-$ starmole open workstation/grafana --port 3000
-grafana on workstation at 127.0.0.1:3000 (Ctrl-C to stop)
+$ starmole open vega/grafana --port 3000
+grafana on vega at 127.0.0.1:3000 (Ctrl-C to stop)
 ```
 
-The difference from a forward is that the workstation decides what's reachable and under
+The difference from a forward is that vega decides what's reachable and under
 which name, per service, and nothing else behind it is. A machine without the cap is told
 there's no such service, the same as for one that doesn't exist.
 
@@ -322,12 +322,12 @@ With sshd offered as a service called `ssh`, plain `ssh`, `scp` and agent forwar
 over starmole without the tun device:
 
 ```sshconfig
-Host workstation.mole
-  ProxyCommand starmole open --stdio workstation/ssh
+Host vega.mole
+  ProxyCommand starmole open --stdio vega/ssh
 ```
 
 Programs deciding whether to go through starmole can ask with `starmole services
-workstation --json`, which prints `{"peer":"workstation","services":["grafana","ssh"]}` and
+vega --json`, which prints `{"peer":"vega","services":["grafana","ssh"]}` and
 exits non-zero, with the reason on stderr, when the peer is unknown or can't be reached.
 
 Both open a stream through the daemon, which goes out as this machine, so they're for root,
@@ -374,17 +374,17 @@ Then say who sessions run as, and let yourself use the daemon without `sudo`, in
 
 ```toml
 [daemon]
-operators = ["john"]
+operators = ["alice"]
 
 [[allow]]
 from = ["tag:admin"]
 caps = ["shell", "exec", "forward", "tun"]
-as = ["john"]
+as = ["alice"]
 ```
 
-and `sudo starmole reload`. Now `starmole shell workstation` opens a shell as john there. With
-`as = ["john", "deploy"]`, `starmole shell deploy@workstation` gets you deploy instead, and
-`starmole-ssh` passes on `deploy@workstation` and `-l deploy` the same way. A rule without `as`
+and `sudo starmole reload`. Now `starmole shell vega` opens a shell as alice there. With
+`as = ["alice", "deploy"]`, `starmole shell deploy@vega` gets you deploy instead, and
+`starmole-ssh` passes on `deploy@vega` and `-l deploy` the same way. A rule without `as`
 grants no sessions on a root daemon.
 
 The CLI finds the root daemon at `/var/run/starmole/daemon.sock` when you don't run one of your
@@ -424,8 +424,7 @@ section above, lets its own UDP port through the host firewall, so peers behind 
 can reach it directly (see [How it works](how-it-works.md#getting-through-nat)). Without
 that, those peers use the relay.
 
-If a host firewall drops traffic on the tun device, allow it there. With ufw on the
-workstation:
+If a host firewall drops traffic on the tun device, allow it there. With ufw on vega:
 
 ```bash
 sudo ufw allow in on starmole0
@@ -436,10 +435,10 @@ sudo ufw allow in on starmole0
 On the machine that invited it:
 
 ```bash
-starmole retag workstation --tags server,prod
+starmole retag vega --tags server,prod
 ```
 
-The tags replace the ones it had, and `--tags ''` clears them. The workstation gets a new
+The tags replace the ones it had, and `--tags ''` clears them. Vega gets a new
 certificate with them right away, and so does every other machine, so rules that match
 `tag:prod` apply to it within seconds. Its renewals keep the new tags. A delegated issuer
 can only give tags its issuer certificate allows.
@@ -455,14 +454,14 @@ certificate replaces that one. Its user signs in again.
 On home:
 
 ```bash
-starmole revoke workstation
+starmole revoke vega
 ```
 
 Home signs a new revocation list and sends it to a few members right away, and each one
 passes it on as soon as it has it. A member that was offline catches up when it next
 syncs.
-Each member drops the workstation and closes its connections as soon as it has the list.
-The workstation can't renew either.
+Each member drops vega and closes its connections as soon as it has the list.
+Vega can't renew either.
 
 To move a name to a new machine, invite it with `--replace`. The old machine is revoked as
 the new one joins.
@@ -523,7 +522,7 @@ ssh_ca = ["ssh-ed25519 AAAA… vault"]   # the CA's public key, as for TrustedUs
 [[allow]]
 from = ["principal:dev"]
 caps = ["shell", "exec", "forward"]
-as = ["john"]
+as = ["alice"]
 ```
 
 The certificate's key id shows up as the machine's name in `starmole status` and `starmole log`.
@@ -582,14 +581,14 @@ machine check SSH certificates and hand out short starmole certificates in retur
 service. The other machines only need to trust the network key, as before, and the rules
 match users and groups instead of principals.
 
-On home, which holds the network key, make the workstation an auth service that may hand
+On home, which holds the network key, make vega an auth service that may hand
 out users and the groups `alice` and `eng`, for up to 12 hours:
 
 ```bash
-starmole net auth add workstation --kinds ssh --names '*' --users --groups alice,eng --max-ttl 12h
+starmole net auth add vega --kinds ssh --names '*' --users --groups alice,eng --max-ttl 12h
 ```
 
-On the workstation, point it at the CA:
+On vega, point it at the CA:
 
 ```toml
 [exchange.verifiers]
@@ -664,10 +663,10 @@ that lists groups. In Keycloak that's a client with "OAuth 2.0 Device Authorizat
 turned on and a "Group Membership" mapper with "Full group path" off. Then, on home:
 
 ```bash
-starmole net auth add workstation --kinds oidc --names '*' --users --groups 'eng,oncall' --max-ttl 12h
+starmole net auth add vega --kinds oidc --names '*' --users --groups 'eng,oncall' --max-ttl 12h
 ```
 
-And on the workstation:
+And on vega:
 
 ```toml
 [exchange.verifiers]
@@ -787,7 +786,7 @@ On a Mac running as root, it's `sudo launchctl kickstart -k system/dev.starmole`
 
 ```console
 $ starmole check
-reached home: direct 192.168.20.120:39099 (6.1ms)
+reached home: direct 192.168.1.120:39099 (6.1ms)
 ```
 
 After a minute (`--timeout` changes that) it gives up, prints why and exits non-zero, so a
@@ -816,7 +815,7 @@ When a machine turns yours away, `starmole shell`, `exec`, `forward` and `socks`
 what to do, for example:
 
 ```text
-workstation turned this machine away: this machine's key is revoked. `starmole cert show`
+vega turned this machine away: this machine's key is revoked. `starmole cert show`
 shows this machine's certificate.
 ```
 
@@ -826,7 +825,7 @@ expired or revoked certificate, one for another network, or one it has no reason
 trust.
 
 - `starmole status` on both machines: is the peer connected, and over which path?
-- `starmole ping workstation` shows the round trip and whether it's direct or relayed.
+- `starmole ping vega` shows the round trip and whether it's direct or relayed.
 - `starmole netcheck` reports the NAT type, public addresses and relay latency.
 - A pair of machines that stays on `relay` usually has a hard NAT on one side and no port
   mapping on the other. It still works, only slower; turning on UPnP, PCP or NAT-PMP on

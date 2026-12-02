@@ -927,12 +927,12 @@ mod tests {
             id = "{}"
 
             [daemon]
-            operators = ["john"]
+            operators = ["alice"]
 
             [[allow]]
             from = ["tag:admin"]
             caps = ["shell"]
-            as = ["john", "root"]
+            as = ["alice", "root"]
 
             [[allow]]
             from = ["tag:server"]
@@ -948,8 +948,8 @@ mod tests {
             node()
         ))
         .unwrap();
-        assert_eq!(c.daemon.operators, ["john"]);
-        assert_eq!(c.allow[0].users, ["john", "root"]);
+        assert_eq!(c.daemon.operators, ["alice"]);
+        assert_eq!(c.allow[0].users, ["alice", "root"]);
         assert!(c.allow[1].users.is_empty());
         assert_eq!(c.peers[0].users, ["ci"]);
     }
@@ -962,7 +962,7 @@ mod tests {
                 r#"[[allow]]
                 from = ["tag:a"]
                 caps = ["tun"]
-                as = ["john"]"#,
+                as = ["alice"]"#,
                 "only applies",
             ),
             (

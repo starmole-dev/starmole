@@ -145,7 +145,7 @@ enum Command {
     },
     /// Open a service a peer offers on a local port, until interrupted
     Open {
-        /// `PEER/SERVICE`, like workstation/grafana
+        /// `PEER/SERVICE`, like vega/grafana
         target: String,
         /// Local port to listen on [default: any free one]
         #[arg(long, default_value_t = 0)]
@@ -231,7 +231,7 @@ enum NetCommand {
 enum RulesCommand {
     /// Sign a rule into the network policy (on the node holding the network key)
     Add {
-        /// Which machines take it, by their certificates: tag:server, name:workstation, or
+        /// Which machines take it, by their certificates: tag:server, name:vega, or
         /// member for all
         #[arg(long, value_delimiter = ',', required = true)]
         on: Vec<String>,
@@ -772,7 +772,7 @@ async fn offered(socket: &Path, peer: &str) -> Result<Vec<String>> {
 async fn offered_service<'a>(socket: &Path, target: &'a str) -> Result<(&'a str, &'a str)> {
     let (peer, service) = target
         .split_once('/')
-        .context("expected PEER/SERVICE, like workstation/grafana")?;
+        .context("expected PEER/SERVICE, like vega/grafana")?;
     let offered = explain(socket, peer, offered(socket, peer).await).await?;
     if !offered.iter().any(|name| name == service) {
         bail!(
