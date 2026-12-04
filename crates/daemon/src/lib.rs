@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 pub use iroh;
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
@@ -822,7 +822,8 @@ impl Inner {
     }
 
     /// A peer by `[[peer]]` name, node id, or the name in a certificate this node has
-    /// seen or issued, its own included.
+    /// seen or issued, its own included. A name more than one node holds is refused, so
+    /// nobody can step in for a machine by claiming its name.
     fn resolve(&self, peer: &str) -> Result<EndpointId> {
         let resolved = self
             .config
@@ -830,9 +831,18 @@ impl Inner {
             .expect("config lock poisoned")
             .resolve_peer(peer);
         resolved.or_else(|err| {
-            self.policy
-                .cache
-                .find_name(peer, cert::now())
+            let holders = self.policy.cache.find_name(peer, cert::now());
+            if holders.len() > 1 {
+                let ids: Vec<_> = holders.iter().map(ToString::to_string).collect();
+                bail!(
+                    "{} machines hold the name {peer}; use a node id: {}",
+                    holders.len(),
+                    ids.join(", ")
+                );
+            }
+            holders
+                .first()
+                .copied()
                 .or_else(|| {
                     self.issuer
                         .get()?

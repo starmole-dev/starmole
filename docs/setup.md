@@ -487,6 +487,9 @@ so an issuer that could hand out any name could hand out `home`. Use `'*'` if yo
 any name. It can't revoke; `starmole revoke` stays with the network key. It does check the
 network's revocation list, and won't renew a machine that's on it.
 
+If two machines end up with the same name, commands like `starmole shell vega` refuse it and
+list both node ids. Use the right one, and revoke the other if it shouldn't be there.
+
 ## Moving from `[[peer]]` entries
 
 Older configs list each peer with its node id and caps. Those keep working next to

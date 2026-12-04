@@ -275,12 +275,14 @@ impl CertCache {
         Some(f(&entry.verified.identity, people))
     }
 
-    /// The node holding a valid credential with name `name`, if any.
-    pub fn find_name(&self, name: &str, now: u64) -> Option<EndpointId> {
+    /// The nodes holding a valid credential with name `name`. More than one means someone
+    /// else claims the name too, as an issuer allowed any name or an SSH CA can.
+    pub fn find_name(&self, name: &str, now: u64) -> Vec<EndpointId> {
         self.read()
             .iter()
-            .find(|(_, h)| h.verified.identity.name == name && h.valid_at(now))
+            .filter(|(_, h)| h.verified.identity.name == name && h.valid_at(now))
             .map(|(peer, _)| *peer)
+            .collect()
     }
 
     /// `peer`'s credential, for handing on to others.
@@ -740,7 +742,7 @@ mod tests {
                 )
                 .unwrap();
             assert!(!changes.has_changed().unwrap());
-            assert_eq!(net.certs.find_name("new", now), Some(node));
+            assert_eq!(net.certs.find_name("new", now), [node]);
 
             net.certs.clear();
             assert!(changes.has_changed().unwrap());
@@ -965,6 +967,19 @@ mod tests {
         }
 
         #[test]
+        fn find_name_returns_every_holder() {
+            let net = net();
+            let real = admit(&net, tagged(&[]));
+            assert_eq!(net.certs.find_name("n", cert::now()), [real]);
+            let impostor = admit(&net, tagged(&[]));
+            let mut holders = net.certs.find_name("n", cert::now());
+            holders.sort();
+            let mut both = [real, impostor];
+            both.sort();
+            assert_eq!(holders, both);
+        }
+
+        #[test]
         fn find_name_skips_expired_chains() {
             let net = net();
             let laptop = admit(
@@ -975,9 +990,9 @@ mod tests {
                 },
             );
             let now = cert::now();
-            assert_eq!(net.certs.find_name("laptop", now), Some(laptop));
-            assert_eq!(net.certs.find_name("desktop", now), None);
-            assert_eq!(net.certs.find_name("laptop", now + 2 * 86_400), None);
+            assert_eq!(net.certs.find_name("laptop", now), [laptop]);
+            assert!(net.certs.find_name("desktop", now).is_empty());
+            assert!(net.certs.find_name("laptop", now + 2 * 86_400).is_empty());
         }
 
         #[test]
