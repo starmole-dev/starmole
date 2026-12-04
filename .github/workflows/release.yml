@@ -20,7 +20,7 @@ jobs:
   version:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Check the tag matches the version
         run: |
           version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
@@ -40,10 +40,10 @@ jobs:
     env:
       TARGET: ${{ matrix.arch }}-unknown-linux-musl
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
       # ring builds C code; musl-gcc makes it link statically.
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build
@@ -56,7 +56,7 @@ jobs:
             file "target/$TARGET/release/$bin" | tee /dev/stderr | grep -q static
           done
       - run: scripts/release.sh pack "target/$TARGET/release" ${{ matrix.arch }}-linux
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.arch }}-linux
           path: dist/*.tar.gz
@@ -69,10 +69,11 @@ jobs:
       SIGNING: ${{ secrets.APPLE_CERTIFICATE != '' }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          rustup toolchain install stable --profile minimal \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup default stable
       - name: Build for Apple silicon and Intel
         run: |
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -124,7 +125,7 @@ jobs:
             --key-id "$KEY_ID" --issuer "$ISSUER" --wait
       - run: out/starmole --version
       - run: scripts/release.sh pack out macos
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: macos
           path: dist/*.tar.gz
@@ -136,7 +137,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
