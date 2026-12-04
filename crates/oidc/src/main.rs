@@ -335,6 +335,10 @@ fn claims(id_token: &str, issuer: &str, args: &Args, now: u64) -> Result<Value, 
             args.user_claim
         ));
     };
+    // Anyone can put any address on an account at many providers.
+    if args.user_claim == "email" && token.get("email_verified") != Some(&Value::Bool(true)) {
+        return refuse("the identity provider hasn't verified your email address");
+    }
     let groups: Vec<&str> = match token.get(&args.groups_claim) {
         None => Vec::new(),
         Some(Value::Array(groups)) => groups.iter().filter_map(Value::as_str).collect(),
@@ -414,10 +418,26 @@ mod tests {
     }
 
     #[test]
+    fn an_unverified_email_is_refused() {
+        let email = ["--user-claim", "email"];
+        for token in [
+            json!({ "email": "alice@example.com" }),
+            json!({ "email": "alice@example.com", "email_verified": false }),
+            json!({ "email": "alice@example.com", "email_verified": "true" }),
+        ] {
+            assert!(refused(worth(token, &email)).contains("verified"));
+        }
+    }
+
+    #[test]
     fn groups_can_be_the_keys_of_an_object() {
         // Zitadel lists project roles this way.
         let Ok(claims) = worth(
-            json!({ "email": "alice@example.com", "roles": { "eng": { "123": "example.com" } } }),
+            json!({
+                "email": "alice@example.com",
+                "email_verified": true,
+                "roles": { "eng": { "123": "example.com" } }
+            }),
             &["--user-claim", "email", "--groups-claim", "roles"],
         ) else {
             panic!("refused")

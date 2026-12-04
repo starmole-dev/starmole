@@ -697,11 +697,15 @@ user      alice
 ```
 
 The user is the `preferred_username` claim and the groups come from `groups`.
-`--user-claim email` or `--groups-claim roles` pick others; a claim that's an object, the
-way Zitadel lists project roles, counts its keys as the groups. `--require-group` turns
-away anyone outside those groups before a certificate is signed. Leave it out and everyone
-who can sign in at the provider gets one, with whatever groups they have. A provider that
-wants a client secret gets it from `--client-secret-file`.
+`--user-claim email` or `--groups-claim roles` pick others. A groups claim that's an object,
+the way Zitadel lists project roles, counts its keys as the groups.
+
+Make sure people can't change the user claim themselves: some providers let them edit their
+username. With `email`, only addresses the provider has verified (`email_verified`) get in.
+
+`--require-group` turns away anyone outside those groups before a certificate is signed.
+Leave it out and everyone who can sign in at the provider gets one, with whatever groups
+they have. A provider that wants a client secret gets it from `--client-secret-file`.
 
 Only sign in with a code you started yourself. Someone who gets you to enter their code
 gets a certificate with your user and groups for their machine. That's how the device
