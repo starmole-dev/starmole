@@ -408,14 +408,25 @@ impl Issuer {
     /// certificate for a name with no record (signed by hand) creates the record.
     ///
     /// Only certificates this issuer signed are renewed. Others, like the short ones an auth
-    /// service hands out after a sign-in, would otherwise last forever.
-    pub fn renew(&self, node: EndpointId, chain: &Chain, now: u64) -> Result<Chain> {
+    /// service hands out after a sign-in, would otherwise last forever. `network_list` is the
+    /// newest revocation list this node has: a delegated issuer signs none of its own.
+    pub fn renew(
+        &self,
+        node: EndpointId,
+        chain: &Chain,
+        network_list: Option<RevocationList>,
+        now: u64,
+    ) -> Result<Chain> {
         if chain.member.body.issuer != self.key.public() {
             bail!("this issuer only renews certificates it signed itself");
         }
         let mut state = self.lock();
+        let mut revocations = state.revoked(self.network);
+        if let Some(list) = network_list {
+            revocations.update(list)?;
+        }
         let member = chain
-            .verify(&self.network, &node, now, &state.revoked(self.network))?
+            .verify(&self.network, &node, now, &revocations)?
             .clone();
         let (member, cert_ttl) = match state.issued.get(&member.name) {
             Some(issued) if issued.node == node => (issued.member.clone(), issued.cert_ttl),
@@ -736,7 +747,12 @@ impl Issuer {
         self.state.lock().expect("issuer lock poisoned")
     }
 
-    fn answer(&self, node: EndpointId, request: Request) -> Result<Chain> {
+    fn answer(
+        &self,
+        node: EndpointId,
+        request: Request,
+        network_list: Option<RevocationList>,
+    ) -> Result<Chain> {
         let now = cert::now();
         match request {
             Request::Join { network, .. } | Request::Renew { network, .. }
@@ -745,7 +761,7 @@ impl Issuer {
                 bail!("this issuer is for another network")
             }
             Request::Join { secret, .. } => self.redeem(node, &secret, now),
-            Request::Renew { chain, .. } => self.renew(node, &chain, now),
+            Request::Renew { chain, .. } => self.renew(node, &chain, network_list, now),
         }
     }
 }
@@ -869,7 +885,7 @@ impl Service {
             .context("peer closed without a request")?;
         let result = match self.get() {
             Some(issuer) => {
-                let result = issuer.answer(node, request);
+                let result = issuer.answer(node, request, self.membership.revocations());
                 self.publish(&issuer);
                 result
             }
@@ -943,7 +959,11 @@ mod tests {
 
     /// An issuer the network key delegated to, allowed `server*` tags for up to a week.
     fn delegated(dir: &TempDir) -> Issuer {
-        let (root, node) = (SecretKey::generate(), SecretKey::generate());
+        delegated_by(dir, &SecretKey::generate())
+    }
+
+    fn delegated_by(dir: &TempDir, root: &SecretKey) -> Issuer {
+        let node = SecretKey::generate();
         let limits = IssuerLimits {
             max_ttl: 7 * DAY,
             names: vec!["*".into()],
@@ -958,7 +978,7 @@ mod tests {
             365 * DAY,
             Claims::Issuer(limits),
         );
-        let cert = Cert::sign(body, &root).unwrap();
+        let cert = Cert::sign(body, root).unwrap();
         Issuer::delegated(node, cert, dir.path().join("issuer"), 0).unwrap()
     }
 
@@ -1046,7 +1066,7 @@ mod tests {
         issuer
             .retag(&n.to_string(), vec!["storage".into()], 200)
             .unwrap();
-        let renewed = issuer.renew(n, &first, 300).unwrap();
+        let renewed = issuer.renew(n, &first, None, 300).unwrap();
         assert_eq!(member(&renewed).tags, ["storage"]);
         // Kept across a restart.
         drop(issuer);
@@ -1126,7 +1146,7 @@ mod tests {
         let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
         let first = issuer.redeem(n, &invite.secret, 0).unwrap();
 
-        let renewed = issuer.renew(n, &first, 20 * DAY).unwrap();
+        let renewed = issuer.renew(n, &first, None, 20 * DAY).unwrap();
         let body = &renewed.member.body;
         assert_eq!(body.not_before, 20 * DAY);
         assert_eq!(body.not_after, 50 * DAY);
@@ -1141,16 +1161,16 @@ mod tests {
         let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
         let first = issuer.redeem(n, &invite.secret, 0).unwrap();
 
-        let expired = issuer.renew(n, &first, 31 * DAY).unwrap_err();
+        let expired = issuer.renew(n, &first, None, 31 * DAY).unwrap_err();
         assert!(expired.to_string().contains("expired"), "{expired}");
         // Someone else presenting the chain.
-        assert!(issuer.renew(node(), &first, DAY).is_err());
+        assert!(issuer.renew(node(), &first, None, DAY).is_err());
 
         let mut replace = spec("a");
         replace.replace = true;
         let invite = issuer.invite(replace, addr(), DAY).unwrap();
         issuer.redeem(node(), &invite.secret, DAY).unwrap();
-        let replaced = issuer.renew(n, &first, 2 * DAY).unwrap_err();
+        let replaced = issuer.renew(n, &first, None, 2 * DAY).unwrap_err();
         assert!(replaced.to_string().contains("revoked"), "{replaced}");
         let list = issuer.revocations().unwrap();
         assert_eq!(list.body.entries, [(Revoked::Key(n), 30 * DAY)]);
@@ -1175,7 +1195,7 @@ mod tests {
                 .verify(&issuer.network(), &n, DAY, &revocations)
                 .is_err()
         );
-        assert!(issuer.renew(n, &first, DAY).is_err());
+        assert!(issuer.renew(n, &first, None, DAY).is_err());
         assert!(issuer.peers().is_empty());
         assert!(issuer.revoke("a", DAY).is_err());
         // The name is free again.
@@ -1271,7 +1291,7 @@ mod tests {
             member: Cert::sign(body, &key).unwrap(),
             issuer: None,
         };
-        let renewed = issuer.renew(n, &chain, 5 * DAY).unwrap();
+        let renewed = issuer.renew(n, &chain, None, 5 * DAY).unwrap();
         assert_eq!(renewed.member.body.not_after, 12 * DAY);
         assert_eq!(issuer.peers(), [peer("home", n)]);
     }
@@ -1289,8 +1309,25 @@ mod tests {
         chain
             .verify(&network, &n, DAY, &Revocations::new(network))
             .unwrap();
-        let renewed = issuer.renew(n, &chain, 5 * DAY).unwrap();
+        let renewed = issuer.renew(n, &chain, None, 5 * DAY).unwrap();
         assert!(renewed.issuer.is_some());
+    }
+
+    #[test]
+    fn delegated_issuer_wont_renew_what_the_network_revoked() {
+        let (dir, root) = (tempfile::tempdir().unwrap(), SecretKey::generate());
+        let issuer = delegated_by(&dir, &root);
+        let n = node();
+        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
+        let chain = issuer.redeem(n, &invite.secret, 0).unwrap();
+        let body = RevocationBody {
+            network: issuer.network(),
+            serial: 1,
+            entries: vec![(Revoked::Key(n), 30 * DAY)],
+        };
+        let list = RevocationList::sign(body, &root).unwrap();
+        let err = issuer.renew(n, &chain, Some(list), 5 * DAY).unwrap_err();
+        assert!(err.to_string().contains("revoked"), "{err}");
     }
 
     #[test]
@@ -1448,13 +1485,13 @@ mod tests {
         let n = node();
         let invite = other.invite(spec("a"), addr(), 0).unwrap();
         let chain = other.redeem(n, &invite.secret, 0).unwrap();
-        let err = root.renew(n, &chain, 60).unwrap_err();
+        let err = root.renew(n, &chain, None, 60).unwrap_err();
         assert!(
             err.to_string()
                 .contains("only renews certificates it signed"),
             "{err}"
         );
-        assert!(other.renew(n, &chain, 60).is_ok());
+        assert!(other.renew(n, &chain, None, 60).is_ok());
     }
 
     #[test]

@@ -484,7 +484,8 @@ Install the printed `starmoleissuer1:` text on that machine with `starmole cert 
 It can then `starmole invite` and renew machines, but only with names and tags matching
 `server-*` and certificates of at most 7 days. `--names` is required: rules can match names,
 so an issuer that could hand out any name could hand out `home`. Use `'*'` if you trust it with
-any name. It can't revoke; `starmole revoke` stays with the network key.
+any name. It can't revoke; `starmole revoke` stays with the network key. It does check the
+network's revocation list, and won't renew a machine that's on it.
 
 ## Moving from `[[peer]]` entries
 

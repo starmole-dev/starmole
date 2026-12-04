@@ -291,7 +291,7 @@ impl Inner {
             .issuer
             .get()
             .filter(|issuer| issuer.network() == network)
-            .map(|issuer| issuer.renew(me, &chain, cert::now()));
+            .map(|issuer| issuer.renew(me, &chain, self.membership.revocations(), cert::now()));
         let remote = self
             .config
             .read()
