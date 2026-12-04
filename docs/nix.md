@@ -69,7 +69,9 @@ That's a systemd user service on Linux and a launchd agent on macOS, with config
 `~/.config/starmole` as usual. It takes `settings` too.
 
 For the tun device under a user service on NixOS, install the capability wrapper in the system
-config and point the user service at it. Unlike `setcap`, it survives upgrades:
+config and point the user service at it. Unlike `setcap`, it survives upgrades. Whoever can run
+the wrapper can change the host's network, so only `wheel` may (`tunWrapperGroup` changes
+that):
 
 ```nix
 # NixOS

@@ -92,8 +92,15 @@ in
         default = false;
         description = ''
           Install /run/wrappers/bin/starmole with CAP_NET_ADMIN and CAP_NET_RAW, so daemons users run themselves
-          (for example from home-manager) can bring up the tun device.
+          (for example from home-manager) can bring up the tun device. Whoever can run it controls the
+          host's network: it's limited to `tunWrapperGroup`.
         '';
+      };
+
+      tunWrapperGroup = lib.mkOption {
+        type = lib.types.str;
+        default = "wheel";
+        description = "The group allowed to run the capability wrapper.";
       };
     };
   };
@@ -105,7 +112,8 @@ in
         starmole = {
           source = lib.getExe prog.package;
           owner = "root";
-          group = "root";
+          group = prog.tunWrapperGroup;
+          permissions = "u+rx,g+x";
           capabilities = "cap_net_admin,cap_net_raw+ep";
         };
       };

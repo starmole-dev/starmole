@@ -167,9 +167,13 @@ mod linux {
         run_output(tool, args).await.map(drop)
     }
 
-    async fn run_output(tool: &str, args: &[&str]) -> Result<String> {
+    /// Where tools are looked up. The tool runs with network capabilities the caller may
+    /// lack, so neither the caller's PATH nor its environment (LD_PRELOAD) may reach it.
+    pub(super) const SAFE_PATH: &str = "/run/current-system/sw/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+    pub(super) async fn run_output(tool: &str, args: &[&str]) -> Result<String> {
         let mut command = Command::new(tool);
-        command.args(args);
+        command.args(args).env_clear().env("PATH", SAFE_PATH);
         // The daemon may hold CAP_NET_ADMIN and CAP_NET_RAW without being root; the tool needs them.
         // SAFETY: pass_network_caps is fit for pre_exec.
         unsafe { command.pre_exec(crate::caps::pass_network_caps) };
@@ -230,7 +234,7 @@ mod macos {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::linux::leftovers;
+    use super::linux::{SAFE_PATH, leftovers, run_output};
 
     #[test]
     fn finds_only_its_own_leftovers() {
@@ -261,5 +265,11 @@ mod tests {
             ]]
         );
         assert!(leftovers("-P INPUT ACCEPT\n").is_empty());
+    }
+
+    #[tokio::test]
+    async fn tools_get_only_a_fixed_path() {
+        let env = run_output("env", &[]).await.unwrap();
+        assert_eq!(env, format!("PATH={SAFE_PATH}\n"));
     }
 }

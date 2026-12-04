@@ -212,9 +212,11 @@ On NixOS, where `/etc/systemd/system` is read-only, use the module instead (see
 [Nix](nix.md)).
 
 To stay with the user service, put the capabilities on the binary instead. That has to be
-done again whenever you replace the binary:
+done again whenever you replace the binary. Anyone who can run that binary can change the
+host's network with it, so keep it where only you can:
 
 ```bash
+chmod 700 ~/.local/bin/starmole
 sudo setcap cap_net_admin,cap_net_raw+ep ~/.local/bin/starmole
 systemctl --user restart starmole
 ```
