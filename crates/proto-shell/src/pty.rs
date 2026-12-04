@@ -5,8 +5,17 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
+
+/// Held while a new pty's fds lack close-on-exec, and while a child starts, so no child
+/// inherits another session's terminal. openpty can't set close-on-exec itself.
+static SPAWNING: Mutex<()> = Mutex::new(());
+
+pub(crate) fn spawning() -> MutexGuard<'static, ()> {
+    SPAWNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The terminal side of a running session.
 pub struct Pty {
@@ -51,7 +60,10 @@ impl Pty {
                 Ok(())
             });
         }
-        let child = cmd.spawn().context("starting the shell")?;
+        let child = {
+            let _spawning = spawning();
+            cmd.spawn().context("starting the shell")?
+        };
         let pid = libc::pid_t::try_from(child.id())?;
         Ok((Self { master, pid }, child))
     }
@@ -88,6 +100,7 @@ pub fn exit_code(status: ExitStatus) -> i32 {
 fn open(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd)> {
     let (mut master, mut slave) = (-1, -1);
     let mut size = winsize(cols, rows);
+    let _spawning = spawning();
     // SAFETY: openpty writes two fds; the name and termios pointers may be null.
     let rc = unsafe {
         libc::openpty(

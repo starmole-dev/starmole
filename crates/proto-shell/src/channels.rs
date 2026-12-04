@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::JoinHandle;
 
 const CHUNK: usize = 16 * 1024;
@@ -48,7 +49,11 @@ pub enum ChannelMsg {
 
 /// Open channels on one side of a session. Cloneable so any task reading session frames
 /// can hand channel messages to it.
-type Writers = HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>;
+type Writers = HashMap<u32, mpsc::Sender<Vec<u8>>>;
+
+/// Chunks held for a channel whose local end isn't reading. Past that the channel closes,
+/// so a stalled connection can't make the other side buffer without limit.
+const BACKLOG: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct Channels {
@@ -73,8 +78,13 @@ impl Channels {
         match msg {
             ChannelMsg::Open { id, forward } => return Some((id, forward)),
             ChannelMsg::Data { id, data } => {
-                if let Some(writer) = self.lock().get(&id) {
-                    let _ = writer.send(data);
+                let mut writers = self.lock();
+                let full = writers.get(&id).is_some_and(|writer| {
+                    matches!(writer.try_send(data), Err(TrySendError::Full(_)))
+                });
+                if full {
+                    tracing::debug!(id, "channel closed: its local end stopped reading");
+                    writers.remove(&id);
                 }
             }
             ChannelMsg::Close { id } => {
@@ -86,14 +96,14 @@ impl Channels {
     }
 
     /// Reserves `id`; data for it is buffered until [`Channels::attach`].
-    fn register(&self, id: u32) -> mpsc::UnboundedReceiver<Vec<u8>> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    fn register(&self, id: u32) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel(BACKLOG);
         self.lock().insert(id, tx);
         rx
     }
 
     /// Pumps `stream` both ways for channel `id` until either side closes.
-    fn attach<S>(&self, id: u32, stream: S, mut incoming: mpsc::UnboundedReceiver<Vec<u8>>)
+    fn attach<S>(&self, id: u32, stream: S, mut incoming: mpsc::Receiver<Vec<u8>>)
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
@@ -288,5 +298,28 @@ impl ClientForwards {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_channel_nobody_reads_closes_instead_of_buffering() {
+        let (channels, _out) = Channels::new();
+        let _incoming = channels.register(7);
+        for _ in 0..BACKLOG {
+            channels.handle(ChannelMsg::Data {
+                id: 7,
+                data: vec![0; 8],
+            });
+        }
+        assert!(channels.lock().contains_key(&7));
+        channels.handle(ChannelMsg::Data {
+            id: 7,
+            data: vec![0; 8],
+        });
+        assert!(!channels.lock().contains_key(&7));
     }
 }

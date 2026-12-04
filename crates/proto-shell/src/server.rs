@@ -148,51 +148,58 @@ impl Session {
         let mut frames = spawn_frame_reader(recv);
         let mut exited = tokio::task::spawn_blocking(move || child.wait());
 
-        let mut exit_code = None;
-        let mut output_done = false;
-        let drain = tokio::time::sleep(Duration::MAX);
-        tokio::pin!(drain);
+        let result = async {
+            let mut exit_code = None;
+            let mut output_done = false;
+            let drain = tokio::time::sleep(Duration::MAX);
+            tokio::pin!(drain);
 
-        while exit_code.is_none() || !output_done {
-            tokio::select! {
-                frame = frames.recv() => match frame {
-                    Some(ClientFrame::Data(data)) => {
-                        let _ = input.send(data);
-                    }
-                    Some(ClientFrame::Resize { cols, rows }) => {
-                        if let Err(e) = pty.resize(cols, rows) {
-                            tracing::debug!("resize failed: {e:#}");
+            while exit_code.is_none() || !output_done {
+                tokio::select! {
+                    // Stops reading while the shell isn't taking input, holding the client back.
+                    frame = frames.recv(), if input.capacity() > 0 => match frame {
+                        Some(ClientFrame::Data(data)) => {
+                            let _ = input.try_send(data);
                         }
+                        Some(ClientFrame::Resize { cols, rows }) => {
+                            if let Err(e) = pty.resize(cols, rows) {
+                                tracing::debug!("resize failed: {e:#}");
+                            }
+                        }
+                        Some(ClientFrame::Eof) => {
+                            let _ = input.try_send(vec![EOF_CHAR]);
+                        }
+                        Some(ClientFrame::Channel(msg)) => {
+                            channels.handle(msg);
+                        }
+                        None => return Err(anyhow!("client disconnected")),
+                    },
+                    Some(msg) = channel_out.recv() => {
+                        write_frame(send, &ServerFrame::Channel(msg)).await?
                     }
-                    Some(ClientFrame::Eof) => {
-                        let _ = input.send(vec![EOF_CHAR]);
+                    chunk = output.recv(), if !output_done => match chunk {
+                        Some(data) => write_frame(send, &ServerFrame::Data(data)).await?,
+                        None => output_done = true,
+                    },
+                    status = &mut exited, if exit_code.is_none() => {
+                        let status = status?.context("waiting for shell")?;
+                        exit_code = Some(pty::exit_code(status));
+                        drain.as_mut().reset(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
                     }
-                    Some(ClientFrame::Channel(msg)) => {
-                        channels.handle(msg);
-                    }
-                    None => {
-                        // Client went away: hang up on the shell.
-                        pty.hang_up();
-                        return Err(anyhow!("client disconnected"));
-                    }
-                },
-                Some(msg) = channel_out.recv() => write_frame(send, &ServerFrame::Channel(msg)).await?,
-                chunk = output.recv(), if !output_done => match chunk {
-                    Some(data) => write_frame(send, &ServerFrame::Data(data)).await?,
-                    None => output_done = true,
-                },
-                status = &mut exited, if exit_code.is_none() => {
-                    let status = status?.context("waiting for shell")?;
-                    exit_code = Some(pty::exit_code(status));
-                    drain.as_mut().reset(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
+                    () = &mut drain => break,
                 }
-                () = &mut drain => break,
             }
-        }
 
-        let code = exit_code.expect("loop only ends after exit");
-        write_frame(send, &ServerFrame::Exit(code)).await?;
-        Ok(code)
+            let code = exit_code.expect("loop only ends after exit");
+            write_frame(send, &ServerFrame::Exit(code)).await?;
+            Ok(code)
+        }
+        .await;
+        // The client went away or can't be written to: hang up on the shell.
+        if result.is_err() {
+            pty.hang_up();
+        }
+        result
     }
 }
 
@@ -216,8 +223,8 @@ fn spawn_reader(mut reader: File) -> mpsc::Receiver<Vec<u8>> {
 }
 
 /// Writes PTY input on a blocking thread.
-fn spawn_writer(mut writer: File) -> mpsc::UnboundedSender<Vec<u8>> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+fn spawn_writer(mut writer: File) -> mpsc::Sender<Vec<u8>> {
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
     std::thread::spawn(move || {
         while let Some(data) = rx.blocking_recv() {
             if writer
@@ -230,4 +237,39 @@ fn spawn_writer(mut writer: File) -> mpsc::UnboundedSender<Vec<u8>> {
         }
     });
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_client_that_cant_be_written_to_hangs_up_the_shell() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo hi; sleep 30"]);
+        let (pty, child) = Pty::spawn(cmd, 80, 24, None).unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        let (_client_send, recv) = tokio::io::duplex(64);
+        let (mut send, gone) = tokio::io::duplex(64);
+        drop(gone);
+        let (channels, channel_out) = Channels::new();
+        let session = Session { pty, child };
+        assert!(
+            session
+                .run(recv, &mut send, &channels, channel_out)
+                .await
+                .is_err()
+        );
+        // SAFETY: signal 0 only checks that the process exists.
+        let alive = || unsafe { libc::kill(pid, 0) } == 0;
+        for _ in 0..50 {
+            if !alive() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the shell is still running");
+    }
 }

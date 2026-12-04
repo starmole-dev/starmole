@@ -156,7 +156,11 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = match cmd.spawn() {
+    let spawned = {
+        let _spawning = crate::pty::spawning();
+        cmd.spawn()
+    };
+    let mut child = match spawned {
         Ok(child) => child,
         Err(e) => {
             write_frame(&mut send, &ShellReply::Error(e.to_string())).await?;
