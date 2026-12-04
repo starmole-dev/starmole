@@ -274,7 +274,7 @@ impl Cert {
         if now + MAX_SKEW < body.not_before {
             return Err(CertError::NotYetValid);
         }
-        if now > body.not_after + MAX_SKEW {
+        if now > body.not_after.saturating_add(MAX_SKEW) {
             return Err(CertError::Expired);
         }
         Ok(())

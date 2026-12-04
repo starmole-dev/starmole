@@ -1021,7 +1021,11 @@ async fn show_log(
     }
     let who: Vec<String> = shown
         .iter()
-        .map(|e| e.peer.as_deref().map_or_else(|| "-".into(), name_of))
+        .map(|e| {
+            e.peer
+                .as_deref()
+                .map_or_else(|| "-".into(), |id| printable(&name_of(id)))
+        })
         .collect();
     let width = who.iter().map(String::len).max().unwrap_or(1);
     for (entry, who) in shown.iter().zip(&who) {
@@ -1045,12 +1049,20 @@ fn local_time(unix: u64) -> String {
         .unwrap_or_else(|| unix.to_string())
 }
 
-/// `key=value` pairs, quoting values with spaces.
+/// `text` with control characters replaced, for names that come from certificates.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// `key=value` pairs, quoting values with spaces. Quoting escapes control characters, which
+/// peers could otherwise send to the terminal.
 fn log_fields(fields: &BTreeMap<String, String>) -> String {
     fields
         .iter()
         .map(|(key, value)| {
-            if value.contains(' ') || value.is_empty() {
+            if value.contains(' ') || value.is_empty() || value.chars().any(char::is_control) {
                 format!("{key}={value:?}")
             } else {
                 format!("{key}={value}")
@@ -1405,6 +1417,13 @@ mod tests {
             ("command".to_string(), "ls -l".to_string()),
         ]);
         assert_eq!(log_fields(&fields), r#"code=0 command="ls -l""#);
+    }
+
+    #[test]
+    fn control_characters_dont_reach_the_terminal() {
+        let fields = BTreeMap::from([("user".to_string(), "x\u{1b}]0;hi\u{7}".to_string())]);
+        assert_eq!(log_fields(&fields), r#"user="x\u{1b}]0;hi\u{7}""#);
+        assert_eq!(printable("vega\u{1b}[2J"), "vega?[2J");
     }
 
     #[test]

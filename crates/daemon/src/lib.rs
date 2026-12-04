@@ -220,6 +220,8 @@ struct Inner {
     exchange_config: Arc<RwLock<ExchangeConfig>>,
     /// Peer `addrs` from config.
     static_addrs: Option<MemoryLookup>,
+    /// ALPNs anyone may use, member or not.
+    open: Vec<&'static [u8]>,
     /// For handing to tasks that must not keep the daemon alive.
     this: Weak<Inner>,
 }
@@ -261,6 +263,8 @@ pub struct Builder {
     config: Config,
     policy: Arc<SharedPolicy>,
     protocols: Vec<(&'static [u8], Protocol)>,
+    /// The ALPNs of protocols added with [`Access::Open`].
+    open: Vec<&'static [u8]>,
 }
 
 impl Builder {
@@ -272,6 +276,7 @@ impl Builder {
             config,
             policy,
             protocols: Vec::new(),
+            open: Vec::new(),
         }
     }
 
@@ -295,6 +300,9 @@ impl Builder {
             Access::Open => Box::new(|_, _| Box::new(handler)),
             Access::Members => Box::new(|policy, membership| guarded(handler, policy, membership)),
         };
+        if access == Access::Open {
+            self.open.push(alpn);
+        }
         self.protocols.push((alpn, protocol));
         self
     }
@@ -316,7 +324,13 @@ impl Builder {
             config,
             policy,
             protocols,
+            mut open,
         } = self;
+        open.extend([
+            membership::ALPN,
+            enroll::ALPN,
+            starmole_core::exchange::ALPN,
+        ]);
         let shared: Arc<dyn Policy> = policy.clone();
         let certs = policy.cache.clone();
         let membership = Membership::new(endpoint.clone(), certs, Some(dir.known_peers()));
@@ -417,6 +431,7 @@ impl Builder {
             services,
             exchange_config,
             static_addrs,
+            open,
             this: this.clone(),
         });
         inner.forwards.apply(wanted, &inner.this);
@@ -812,9 +827,7 @@ impl Inner {
         }
         for conn in self.live_connections() {
             let peer = conn.remote_id();
-            // Joining nodes aren't members yet.
-            let open_to_all = [membership::ALPN, enroll::ALPN].contains(&conn.alpn());
-            if !open_to_all && !self.policy.is_member(&peer) {
+            if !self.open.contains(&conn.alpn()) && !self.policy.is_member(&peer) {
                 tracing::info!(peer = %peer.fmt_short(), "closing connection: no longer a member");
                 conn.close(CLOSE_NOT_ALLOWED.into(), b"not a member");
             }
