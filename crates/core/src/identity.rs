@@ -5,6 +5,8 @@
 use std::cmp::Ordering;
 use std::net::Ipv4Addr;
 
+use ipnet::IpNet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::EndpointId;
@@ -26,6 +28,9 @@ pub struct Identity {
     pub principals: Vec<String>,
     /// Its address on the tun device.
     pub ipv4: Option<Ipv4Addr>,
+    /// Subnets it may advertise on the tun device.
+    #[serde(skip)]
+    pub routes: Vec<IpNet>,
 }
 
 impl From<&Member> for Identity {
@@ -37,6 +42,7 @@ impl From<&Member> for Identity {
             groups: member.groups.clone(),
             principals: Vec::new(),
             ipv4: member.ipv4,
+            routes: member.routes.clone(),
         }
     }
 }
@@ -102,6 +108,7 @@ impl Credential {
                         groups: Vec::new(),
                         principals: claims.principals,
                         ipv4: None,
+                        routes: Vec::new(),
                     },
                     not_after: claims.not_after,
                     issued_under: None,

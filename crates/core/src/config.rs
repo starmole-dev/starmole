@@ -439,6 +439,9 @@ pub struct PeerConfig {
     pub socks: Option<SocksListen>,
     /// The peer's IPv4 address on the tun device, if it has one (its `[tun] ipv4`).
     pub ipv4: Option<Ipv4Addr>,
+    /// Subnets this machine routes to the peer when it advertises them (`accept_routes`).
+    #[serde(default)]
+    pub routes: Vec<IpNet>,
     /// Addresses to dial this peer at directly, e.g. on a LAN without address lookup.
     #[serde(default)]
     pub addrs: Vec<SocketAddr>,

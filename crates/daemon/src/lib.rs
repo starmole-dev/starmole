@@ -51,6 +51,7 @@ use starmole_proto_fwd::ForwardServer;
 use starmole_proto_shell::account::Account;
 use starmole_proto_shell::exec::ExecServer;
 use starmole_proto_shell::server::ShellServer;
+use starmole_proto_tun::engine::Peer;
 use tokio::io::{AsyncWriteExt, Join};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
@@ -775,22 +776,30 @@ impl Inner {
 
     /// Peers the tun device routes to: `[[peer]]` entries and members known by
     /// certificate. The engine skips those the policy denies tun.
-    pub(crate) fn tun_peers(&self, config: &Config) -> Vec<starmole_proto_tun::engine::Peer> {
+    pub(crate) fn tun_peers(&self, config: &Config) -> Vec<Peer> {
         let Some(net) = config.network.id else {
             return Vec::new();
         };
         let me = self.endpoint.id();
-        let configured = config.peers.iter().map(|p| (p.node, p.ipv4));
+        let configured = config
+            .peers
+            .iter()
+            .map(|p| (p.node, p.ipv4, p.routes.clone()));
         let certified = self
             .policy
             .cache
             .members(cert::now())
             .into_iter()
             .filter(|(node, _)| *node != me && !config.peers.iter().any(|p| p.node == *node))
-            .map(|(node, member)| (node, member.ipv4));
+            .map(|(node, member)| (node, member.ipv4, member.routes));
         configured
             .chain(certified)
-            .map(|(node, ipv4)| (node, overlay_addr(&net, &node), ipv4))
+            .map(|(id, ipv4, routes)| Peer {
+                id,
+                overlay: overlay_addr(&net, &id),
+                ipv4,
+                routes,
+            })
             .collect()
     }
 

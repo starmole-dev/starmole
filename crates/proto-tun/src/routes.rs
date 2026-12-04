@@ -24,9 +24,21 @@ impl RouteTable {
         self.entries.insert(at, (net, peer));
     }
 
-    pub fn remove(&mut self, net: IpNet, peer: EndpointId) {
+    /// Removes the route for exactly `net` if it goes to `peer`, and says whether it did.
+    pub fn remove(&mut self, net: IpNet, peer: EndpointId) -> bool {
         let net = net.trunc();
+        let before = self.entries.len();
         self.entries.retain(|entry| *entry != (net, peer));
+        self.entries.len() != before
+    }
+
+    /// The peer routed for exactly `net`.
+    pub fn owner(&self, net: IpNet) -> Option<EndpointId> {
+        let net = net.trunc();
+        self.entries
+            .iter()
+            .find(|(n, _)| *n == net)
+            .map(|(_, p)| *p)
     }
 
     pub fn lookup(&self, ip: IpAddr) -> Option<EndpointId> {
@@ -103,10 +115,11 @@ mod tests {
         let (a, b) = (peer(), peer());
         let mut t = RouteTable::default();
         t.insert(net("192.168.1.0/24"), a);
-        t.remove(net("192.168.1.0/24"), b);
-        assert_eq!(t.lookup(ip("192.168.1.1")), Some(a));
-        t.remove(net("192.168.1.0/24"), a);
+        assert!(!t.remove(net("192.168.1.0/24"), b));
+        assert_eq!(t.owner(net("192.168.1.9/24")), Some(a));
+        assert!(t.remove(net("192.168.1.0/24"), a));
         assert_eq!(t.lookup(ip("192.168.1.1")), None);
+        assert_eq!(t.owner(net("192.168.1.0/24")), None);
     }
 
     #[test]

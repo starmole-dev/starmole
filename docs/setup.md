@@ -227,9 +227,11 @@ Machines only know each other's IPv4 addresses from their certificates, so for I
 two machines, both need `--ipv4` in their certificates (or `ipv4` in `[tun]` plus a
 `[[peer]]` entry on the other side). IPv6 works without it.
 
-To reach a LAN behind a machine, list it in that machine's `[expose] routes` and turn on
-`accept_routes` in `[tun]` on the others. The exposing machine has to forward and usually
-masquerade for that subnet.
+To reach a LAN behind a machine, list it in that machine's `[expose] routes`, put it in its
+certificate with `--route 192.168.1.0/24` (on `starmole net sign` or `invite`), and turn on
+`accept_routes` in `[tun]` on the others. They only route a subnet to a machine whose
+certificate covers it, and the first machine to advertise a subnet keeps it while it's
+connected. The exposing machine has to forward and usually masquerade for that subnet.
 
 ### macOS
 

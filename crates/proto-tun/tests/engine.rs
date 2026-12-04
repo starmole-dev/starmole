@@ -12,7 +12,7 @@ use starmole_core::config::Config;
 use starmole_core::network::NetworkId;
 use starmole_core::policy::AllowlistPolicy;
 use starmole_core::testing::{bind_with, loopback_addr};
-use starmole_proto_tun::engine::{Dialer, Engine, EngineConfig, RouteEvent, RouteHook};
+use starmole_proto_tun::engine::{Dialer, Engine, EngineConfig, Peer, RouteEvent, RouteHook};
 use starmole_proto_tun::frag::Packet;
 use starmole_proto_tun::{ALPN, TunServer};
 use tokio::sync::mpsc;
@@ -91,6 +91,10 @@ struct Setup {
     a_max_datagram: Option<usize>,
     /// Extra IPv4 address A routes to B, which B doesn't own.
     a_extra_route_to_b: Option<Ipv4Addr>,
+    /// Subnets B advertises.
+    b_exposed: &'static [&'static str],
+    /// Subnets B's certificate lets it advertise, as A knows it.
+    b_may_route: &'static [&'static str],
 }
 
 impl Default for Setup {
@@ -101,7 +105,18 @@ impl Default for Setup {
             a_accepts_routes: true,
             a_max_datagram: None,
             a_extra_route_to_b: None,
+            b_exposed: &[SUBNET],
+            b_may_route: &[SUBNET],
         }
+    }
+}
+
+fn peer(id: EndpointId, overlay: Ipv6Addr, ipv4: Option<Ipv4Addr>, routes: &[&str]) -> Peer {
+    Peer {
+        id,
+        overlay,
+        ipv4,
+        routes: routes.iter().map(|r| r.parse().unwrap()).collect(),
     }
 }
 
@@ -177,8 +192,8 @@ async fn pair(setup: Setup) -> (Node, Node) {
             me: b_id,
             overlay: overlay_addr(&net, &b_id),
             ipv4: Some(b_v4),
-            peers: vec![(a_id, overlay_addr(&net, &a_id), Some(a_v4))],
-            exposed: vec![SUBNET.parse().unwrap()],
+            peers: vec![peer(a_id, overlay_addr(&net, &a_id), Some(a_v4), &[])],
+            exposed: setup.b_exposed.iter().map(|r| r.parse().unwrap()).collect(),
             accept_routes: false,
             policy: Arc::new(b_policy),
             dialer: dialer(&b_ep, None),
@@ -189,9 +204,14 @@ async fn pair(setup: Setup) -> (Node, Node) {
         b_routes,
     );
 
-    let mut a_peers = vec![(b_id, overlay_addr(&net, &b_id), Some(b_v4))];
+    let mut a_peers = vec![peer(
+        b_id,
+        overlay_addr(&net, &b_id),
+        Some(b_v4),
+        setup.b_may_route,
+    )];
     if let Some(extra) = setup.a_extra_route_to_b {
-        a_peers.push((b_id, overlay_addr(&net, &b_id), Some(extra)));
+        a_peers.push(peer(b_id, overlay_addr(&net, &b_id), Some(extra), &[]));
     }
     let (a_routes, a_hook) = recorder();
     let a = start_node(
@@ -383,6 +403,91 @@ async fn routes_are_ignored_without_accept_routes() {
     );
 }
 
+/// Connects A to B and gives B's advert time to arrive.
+async fn connect_and_settle(a: &Node, b: &mut Node) {
+    let warmup = packet(a.overlay.into(), b.overlay.into(), b"warm");
+    a.send.send(warmup.clone()).await.unwrap();
+    b.expect(&warmup).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+#[tokio::test]
+async fn routes_outside_the_certificate_are_refused() {
+    for may_route in [&[][..], &["192.168.50.0/25"][..]] {
+        let (a, mut b) = pair(Setup {
+            b_may_route: may_route,
+            ..Setup::default()
+        })
+        .await;
+        connect_and_settle(&a, &mut b).await;
+        let subnet: IpNet = SUBNET.parse().unwrap();
+        assert!(!a.engine.routes().iter().any(|(n, _)| *n == subnet));
+        assert!(
+            !a.routes
+                .lock()
+                .unwrap()
+                .contains(&RouteEvent::Added(subnet))
+        );
+        a.send
+            .send(packet(a.ipv4.into(), subnet_host(), b"lan"))
+            .await
+            .unwrap();
+        b.expect_nothing().await;
+    }
+}
+
+#[tokio::test]
+async fn an_advert_cannot_take_over_a_host_route() {
+    // B's certificate covers its own address; advertising it must not make the host route
+    // go away with the connection.
+    let (a, mut b) = pair(Setup {
+        b_exposed: &["100.64.0.2/32"],
+        b_may_route: &["100.64.0.0/10"],
+        ..Setup::default()
+    })
+    .await;
+    connect_and_settle(&a, &mut b).await;
+    let b_id = b.router.endpoint().id();
+    let b_v4: IpNet = "100.64.0.2/32".parse().unwrap();
+    b.engine.shutdown();
+    wait_for(|| a.engine.links().is_empty()).await;
+    assert!(a.engine.routes().contains(&(b_v4, b_id)));
+    assert!(
+        !a.routes
+            .lock()
+            .unwrap()
+            .contains(&RouteEvent::Removed(b_v4))
+    );
+}
+
+#[tokio::test]
+async fn a_narrower_certificate_removes_the_route() {
+    let (a, mut b) = pair(Setup::default()).await;
+    connect_and_settle(&a, &mut b).await;
+    let subnet: IpNet = SUBNET.parse().unwrap();
+    assert!(a.engine.routes().iter().any(|(n, _)| *n == subnet));
+
+    let b_id = b.router.endpoint().id();
+    a.engine
+        .set_peers(vec![peer(b_id, b.overlay, Some(b.ipv4), &[])]);
+    assert!(!a.engine.routes().iter().any(|(n, _)| *n == subnet));
+    assert_eq!(
+        a.routes.lock().unwrap().last(),
+        Some(&RouteEvent::Removed(subnet))
+    );
+    // The connection closing later doesn't report it removed twice.
+    b.engine.shutdown();
+    wait_for(|| a.engine.links().is_empty()).await;
+    let removed = a
+        .routes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| **e == RouteEvent::Removed(subnet))
+        .count();
+    assert_eq!(removed, 1);
+}
+
 #[tokio::test]
 async fn peer_without_tun_cap_is_refused() {
     // B doesn't give A the tun cap.
@@ -481,7 +586,7 @@ async fn duplicate_connections_settle_on_one_and_keep_routes() {
 async fn peers_can_change_while_running() {
     let (a, mut b) = pair(Setup::default()).await;
     let b_id = b.router.endpoint().id();
-    let b_peer = (b_id, b.overlay, Some(b.ipv4));
+    let b_peer = peer(b_id, b.overlay, Some(b.ipv4), &[SUBNET]);
     let b_v4: IpNet = "100.64.0.2/32".parse().unwrap();
     let ping = packet(a.overlay.into(), b.overlay.into(), b"ping");
     a.send.send(ping.clone()).await.unwrap();
@@ -496,7 +601,7 @@ async fn peers_can_change_while_running() {
     a.send.send(ping.clone()).await.unwrap();
     b.expect_nothing().await;
 
-    a.engine.set_peers(vec![b_peer]);
+    a.engine.set_peers(vec![b_peer.clone()]);
     assert_eq!(
         a.routes.lock().unwrap().last(),
         Some(&RouteEvent::Added(b_v4))
@@ -505,6 +610,6 @@ async fn peers_can_change_while_running() {
     b.expect(&ping).await;
     // Setting the same peers again changes nothing.
     let events = a.routes.lock().unwrap().len();
-    a.engine.set_peers(vec![b_peer]);
+    a.engine.set_peers(vec![b_peer.clone()]);
     assert_eq!(a.routes.lock().unwrap().len(), events);
 }

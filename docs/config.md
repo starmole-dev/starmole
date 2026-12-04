@@ -70,7 +70,7 @@ What peers may reach through this machine.
 | Key | What |
 |---|---|
 | `forward` | Destinations for forwards and SOCKS from peers with the `forward` cap: `ADDR:PORT` for one port, or an address or CIDR for any port. Names aren't allowed here; the rules match the addresses names resolve to. Empty means nothing. |
-| `routes` | Subnets behind this machine that peers with the `tun` cap may reach over the tun device. This machine has to forward, and usually masquerade, for them. |
+| `routes` | Subnets behind this machine that peers with the `tun` cap may reach over the tun device. Others only route them here if this machine's certificate has them (`--route`). This machine has to forward, and usually masquerade, for them. |
 
 ## `[tun]`
 
@@ -78,7 +78,7 @@ What peers may reach through this machine.
 |---|---|---|
 | `enable` | `false` | Bring the device up when the daemon starts. `starmole up` and `starmole down` work either way. |
 | `ipv4` | from certificate | This machine's IPv4 address on the device. Without it, the `ipv4` in its certificate is used, if there is one. |
-| `accept_routes` | `false` | Install routes for subnets peers expose. |
+| `accept_routes` | `false` | Install routes for subnets peers expose, when the peer's certificate covers them (`--route`) and no other peer has the subnet. |
 | `congestion` | `"fixed"` | Congestion control for tun connections: `"fixed"` (a fixed 8 MiB window, best on lossy links), `"cubic"` or `"bbr"`. |
 
 The device is `starmole0` on Linux and a `utunN` on macOS. It needs `CAP_NET_ADMIN` on
@@ -107,6 +107,7 @@ socks = "1080"
 | `caps` | What it may do here: `shell`, `exec`, `forward`, `tun`, `service:<name>`, `service:*`. |
 | `as` | Local users it may run as, as in `[[allow]]`. |
 | `ipv4` | Its IPv4 address on the tun device, if it has one. |
+| `routes` | Subnets it may expose to this machine, for `accept_routes`. |
 | `addrs` | Addresses to dial it at directly, e.g. on a LAN without address lookup. |
 | `forward` | Always-on local forwards through it: `[BIND:]LPORT:HOST:RPORT`, as in `ssh -L`. A port that's taken shows as an error in `starmole status` and is retried until it frees up. |
 | `socks` | An always-on SOCKS5 proxy through it, on `PORT` or `ADDR:PORT`. |

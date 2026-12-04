@@ -235,7 +235,9 @@ from a peer are only accepted if their source address belongs to that peer.
 
 Routes come from `[[peer]]` entries and from members' certificates, and change as members
 join, leave or are revoked. Subnets a machine exposes are announced to peers when the tun
-connection comes up.
+connection comes up, and a peer only routes them if the machine's certificate lists them.
+So a member can't announce someone else's address or a default route and pull traffic to
+itself.
 
 ## What each part is trusted with
 

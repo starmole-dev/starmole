@@ -8,7 +8,8 @@
 //!
 //! When a connection comes up, each side sends the subnets it exposes on a
 //! unidirectional stream. A side with `accept_routes` routes those subnets to the peer
-//! for as long as the connection lives.
+//! for as long as the connection lives, if the peer's certificate lets it advertise them
+//! and no other peer holds the same subnet.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -43,6 +44,8 @@ pub const CLOSE_DUPLICATE: u32 = 0x409;
 const MAX_QUEUED: usize = 32;
 /// Most packets handled in one go, each way.
 const BATCH: usize = 64;
+/// Most subnets taken from one peer's advert.
+const MAX_ADVERTISED: usize = 64;
 
 pub type DialFuture = Pin<Box<dyn Future<Output = Result<Connection>> + Send>>;
 pub type Dialer = Arc<dyn Fn(EndpointId) -> DialFuture + Send + Sync>;
@@ -62,8 +65,15 @@ struct Advert {
     routes: Vec<IpNet>,
 }
 
-/// A peer to route to: its id, overlay address and optional IPv4 address.
-pub type Peer = (EndpointId, Ipv6Addr, Option<Ipv4Addr>);
+/// A peer to route to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    pub id: EndpointId,
+    pub overlay: Ipv6Addr,
+    pub ipv4: Option<Ipv4Addr>,
+    /// Subnets it may advertise, from its certificate. Adverts outside them are ignored.
+    pub routes: Vec<IpNet>,
+}
 
 pub struct EngineConfig {
     /// This node's id.
@@ -162,6 +172,13 @@ pub struct Engine {
     to_device: mpsc::Sender<Bytes>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     pub counters: Counters,
+}
+
+/// Whether `peer`'s certificate lets it advertise `net`.
+fn may_advertise(peers: &[Peer], peer: EndpointId, net: IpNet) -> bool {
+    peers
+        .iter()
+        .any(|p| p.id == peer && p.routes.iter().any(|allowed| allowed.contains(&net)))
 }
 
 fn bump(counter: &AtomicU64) {
@@ -308,16 +325,33 @@ impl Engine {
         let policy = &self.config.policy;
         let hosts: Vec<(IpNet, EndpointId)> = peers
             .iter()
-            .filter(|(peer, _, _)| policy.authorize(peer, &Capability::Tun))
-            .flat_map(|&(peer, overlay, ipv4)| {
-                std::iter::once(IpAddr::V6(overlay))
-                    .chain(ipv4.map(IpAddr::V4))
-                    .map(move |ip| (IpNet::from(ip), peer))
+            .filter(|p| policy.authorize(&p.id, &Capability::Tun))
+            .flat_map(|p| {
+                std::iter::once(IpAddr::V6(p.overlay))
+                    .chain(p.ipv4.map(IpAddr::V4))
+                    .map(move |ip| (IpNet::from(ip), p.id))
             })
             .collect();
         {
+            // Held throughout, in the order adverts take them, so an advert can't be
+            // checked against certificates that are being replaced.
+            let mut held_peers = self.peers.lock().expect("peers lock");
             let mut table = self.table.write().expect("table lock");
             let mut old = self.hosts.lock().expect("hosts lock");
+            // Advertised subnets the peer's new certificate no longer covers.
+            let revoked: Vec<(IpNet, EndpointId)> = table
+                .entries()
+                .iter()
+                .filter(|&&(net, peer)| {
+                    !old.contains(&(net, peer)) && !may_advertise(&peers, peer, net)
+                })
+                .copied()
+                .collect();
+            for (net, peer) in revoked {
+                table.remove(net, peer);
+                (self.config.on_route)(RouteEvent::Removed(net));
+                tracing::info!(peer = %peer.fmt_short(), %net, "route removed");
+            }
             // The overlay /48 is routed to the device already; IPv4 hosts aren't.
             for &(net, peer) in old.iter().filter(|route| !hosts.contains(route)) {
                 table.remove(net, peer);
@@ -332,8 +366,8 @@ impl Engine {
                 }
             }
             *old = hosts;
+            *held_peers = peers;
         }
-        *self.peers.lock().expect("peers lock") = peers;
         for (peer, conn) in self.lock_conns().iter() {
             if !policy.authorize(peer, &Capability::Tun) {
                 tracing::info!(peer = %peer.fmt_short(), "tun no longer allowed");
@@ -346,8 +380,14 @@ impl Engine {
     /// first packet doesn't wait for a dial. A peer that comes up later dials this node.
     pub fn connect_peers(self: &Arc<Self>) {
         let connected = self.links();
-        let peers = self.peers.lock().expect("peers lock").clone();
-        for (peer, _, _) in peers {
+        let peers: Vec<EndpointId> = self
+            .peers
+            .lock()
+            .expect("peers lock")
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        for peer in peers {
             if self.config.policy.authorize(&peer, &Capability::Tun)
                 && !connected.iter().any(|link| link.peer == peer)
             {
@@ -445,8 +485,10 @@ impl Engine {
             }
             let mut table = engine.table.write().expect("table lock");
             for net in routes {
-                table.remove(net, peer);
-                (engine.config.on_route)(RouteEvent::Removed(net));
+                // Gone already if the peer's certificate stopped covering it.
+                if table.remove(net, peer) {
+                    (engine.config.on_route)(RouteEvent::Removed(net));
+                }
             }
         });
         self.lock_tasks().push(task);
@@ -514,13 +556,35 @@ impl Engine {
         let (_, received) = tokio::join!(send, receive);
         let mut added = Vec::new();
         if self.config.accept_routes {
+            let peers = self.peers.lock().expect("peers lock");
             let mut table = self.table.write().expect("table lock");
-            for net in received.unwrap_or_default() {
+            let hosts = self.hosts.lock().expect("hosts lock");
+            for net in received
+                .unwrap_or_default()
+                .into_iter()
+                .take(MAX_ADVERTISED)
+            {
                 let net = net.trunc();
-                // A later advert for the same subnet takes it over.
-                table.insert(net, peer);
-                (self.config.on_route)(RouteEvent::Added(net));
-                tracing::info!(peer = %peer.fmt_short(), %net, "route added");
+                let held_by = table.owner(net);
+                let is_host = hosts.iter().any(|(host, _)| *host == net);
+                if !may_advertise(&peers, peer, net)
+                    || is_host
+                    || held_by.is_some_and(|p| p != peer)
+                {
+                    tracing::warn!(
+                        target: audit::TARGET,
+                        event = "tun.route_refused",
+                        %peer,
+                        %net,
+                        "route refused: outside the peer's certificate, or already routed"
+                    );
+                    continue;
+                }
+                if held_by.is_none() {
+                    table.insert(net, peer);
+                    (self.config.on_route)(RouteEvent::Added(net));
+                    tracing::info!(peer = %peer.fmt_short(), %net, "route added");
+                }
                 added.push(net);
             }
         }
