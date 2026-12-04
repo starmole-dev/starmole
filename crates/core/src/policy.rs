@@ -13,7 +13,7 @@ use crate::audit;
 use crate::cert::{self, CertError, CertId, MAX_SKEW};
 use crate::config::{AllowRule, CapName, Config, Selector};
 use crate::forward::ExposeRule;
-use crate::identity::{Credential, Identity, Trust, Verified};
+use crate::identity::{Credential, Identity, Source, Trust, Verified};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Capability {
@@ -190,11 +190,12 @@ impl Debug for CertCache {
 }
 
 impl CertCache {
-    /// Verifies `credential` for `peer` and remembers it, unless the one held for `peer`
-    /// was issued later.
+    /// Verifies `credential` for `peer` and remembers it, unless the valid one held for
+    /// `peer` should stay (see [`Credential::replaces`]).
     pub fn insert(
         &self,
         credential: Credential,
+        source: Source,
         trust: &Trust<'_>,
         peer: &EndpointId,
         now: u64,
@@ -202,9 +203,9 @@ impl CertCache {
         let verified = credential.verify(trust, peer, now)?;
         let identity = verified.identity.clone();
         let mut held = self.write();
-        let keep_held = held
-            .get(peer)
-            .is_some_and(|old| !credential.supersedes(&old.credential));
+        let keep_held = held.get(peer).is_some_and(|old| {
+            old.valid_at(now) && !credential.replaces(&old.credential, source, trust.network)
+        });
         if !keep_held {
             held.insert(
                 *peer,
@@ -668,6 +669,7 @@ mod tests {
             net.certs
                 .insert(
                     Credential::Chain(chain),
+                    Source::Subject,
                     &net.trust(&revocations),
                     &node,
                     now,
@@ -711,6 +713,7 @@ mod tests {
             net.certs
                 .insert(
                     Credential::Chain(newer.clone()),
+                    Source::Subject,
                     &net.trust(&revocations),
                     &node,
                     now,
@@ -721,6 +724,7 @@ mod tests {
             net.certs
                 .insert(
                     Credential::Chain(older),
+                    Source::Subject,
                     &net.trust(&revocations),
                     &node,
                     now,
@@ -729,6 +733,7 @@ mod tests {
             net.certs
                 .insert(
                     Credential::Chain(newer),
+                    Source::Subject,
                     &net.trust(&revocations),
                     &node,
                     now,
@@ -758,12 +763,116 @@ mod tests {
                 for credential in [first, second] {
                     let trust = net.trust(&revocations);
                     net.certs
-                        .insert(credential.clone(), &trust, &node, now)
+                        .insert(credential.clone(), Source::Subject, &trust, &node, now)
                         .unwrap();
                 }
                 net.certs.credential(&node).unwrap()
             };
             assert_eq!(kept(&a, &b), kept(&b, &a));
+        }
+
+        /// A chain for `node` named `ci-x`, signed by an issuer limited to `ci-*`.
+        fn from_issuer(net: &Net, issuer: &SecretKey, node: EndpointId, not_before: u64) -> Chain {
+            let limits = IssuerLimits {
+                max_ttl: 86_400,
+                names: vec!["ci-*".into()],
+                ..IssuerLimits::default()
+            };
+            let issuer_body = CertBody::new(
+                net.id,
+                net.key.public(),
+                issuer.public(),
+                not_before,
+                86_400,
+                Claims::Issuer(limits),
+            );
+            let body = CertBody::new(
+                net.id,
+                issuer.public(),
+                node,
+                not_before,
+                3_600,
+                Claims::Member(Member {
+                    name: "ci-x".into(),
+                    ..Member::default()
+                }),
+            );
+            Chain {
+                member: Cert::sign(body, issuer).unwrap(),
+                issuer: Some(Cert::sign(issuer_body, &net.key).unwrap()),
+            }
+        }
+
+        #[test]
+        fn another_issuer_cannot_take_over_a_node_through_others() {
+            let (net, ci) = (net(), SecretKey::generate());
+            let node = node();
+            let now = cert::now();
+            let revocations = Revocations::new(net.id);
+            let trust = net.trust(&revocations);
+            let held =
+                || Credential::Chain(chain(&net, node, tagged(&["server"]), now - 60, 3_600));
+            let take = |credential: Chain, source| {
+                net.certs.clear();
+                net.certs
+                    .insert(held(), Source::Subject, &trust, &node, now)
+                    .unwrap();
+                net.certs
+                    .insert(Credential::Chain(credential), source, &trust, &node, now)
+                    .unwrap();
+                net.certs.credential(&node).unwrap() != held()
+            };
+            let forged = || from_issuer(&net, &ci, node, now - 10);
+            // Passed on by others: refused, though newer.
+            assert!(!take(forged(), Source::Relayed));
+            // From the node itself, it's the node's choice.
+            assert!(take(forged(), Source::Subject));
+            // The same signer, or the network key, may replace it through others.
+            assert!(take(
+                chain(&net, node, tagged(&[]), now - 10, 3_600),
+                Source::Relayed
+            ));
+            // But not with an older one.
+            assert!(!take(
+                chain(&net, node, tagged(&[]), now - 90, 3_600),
+                Source::Relayed
+            ));
+        }
+
+        #[test]
+        fn an_issuers_newer_chain_replaces_its_own_through_others() {
+            let (net, ci) = (net(), SecretKey::generate());
+            let node = node();
+            let now = cert::now();
+            let revocations = Revocations::new(net.id);
+            let trust = net.trust(&revocations);
+            let older = Credential::Chain(from_issuer(&net, &ci, node, now - 60));
+            let newer = Credential::Chain(from_issuer(&net, &ci, node, now - 10));
+            net.certs
+                .insert(older, Source::Subject, &trust, &node, now)
+                .unwrap();
+            net.certs
+                .insert(newer.clone(), Source::Relayed, &trust, &node, now)
+                .unwrap();
+            assert_eq!(net.certs.credential(&node), Some(newer));
+        }
+
+        #[test]
+        fn an_expired_chain_is_replaced_by_any_valid_one() {
+            let (net, ci) = (net(), SecretKey::generate());
+            let node = node();
+            let now = cert::now();
+            let revocations = Revocations::new(net.id);
+            let trust = net.trust(&revocations);
+            let expired = Credential::Chain(chain(&net, node, tagged(&[]), now - 7_200, 3_600));
+            net.certs
+                .insert(expired, Source::Subject, &trust, &node, now - 4_000)
+                .unwrap();
+            let other = Credential::Chain(from_issuer(&net, &ci, node, now - 10));
+            net.certs
+                .insert(other.clone(), Source::Relayed, &trust, &node, now)
+                .unwrap();
+            assert_eq!(net.certs.credential(&node), Some(other));
         }
 
         #[test]
@@ -816,6 +925,7 @@ mod tests {
             net.certs
                 .insert(
                     Credential::Chain(chain),
+                    Source::Subject,
                     &net.trust(&revocations),
                     &peer,
                     now,
@@ -993,6 +1103,7 @@ mod tests {
             net.certs
                 .insert(
                     Credential::Chain(chain),
+                    Source::Subject,
                     &net.trust(&Revocations::new(net.id)),
                     &node,
                     hour_ago,
@@ -1016,10 +1127,22 @@ mod tests {
             let expired = chain(&net, gone, tagged(&[]), hour_ago - 60, 120);
             let valid = chain(&net, here, tagged(&[]), cert::now() - 60, 3_600);
             net.certs
-                .insert(Credential::Chain(expired), &trust, &gone, hour_ago)
+                .insert(
+                    Credential::Chain(expired),
+                    Source::Subject,
+                    &trust,
+                    &gone,
+                    hour_ago,
+                )
                 .unwrap();
             net.certs
-                .insert(Credential::Chain(valid), &trust, &here, cert::now())
+                .insert(
+                    Credential::Chain(valid),
+                    Source::Subject,
+                    &trust,
+                    &here,
+                    cert::now(),
+                )
                 .unwrap();
 
             assert!(net.certs.drop_expired(cert::now()));
@@ -1037,6 +1160,7 @@ mod tests {
             assert_eq!(
                 net.certs.insert(
                     Credential::Chain(chain),
+                    Source::Subject,
                     &net.trust(&revocations),
                     &node,
                     cert::now()

@@ -32,7 +32,7 @@ use crate::cert::{self, CertError, RevocationList, Revocations};
 use crate::config::AllowRule;
 use crate::framing::{read_frame, write_frame};
 use crate::guard::Admission;
-use crate::identity::{Credential, Trust};
+use crate::identity::{Credential, Source, Trust};
 use crate::keyfile;
 use crate::network::NetworkId;
 use crate::network_policy::NetworkPolicy;
@@ -454,9 +454,13 @@ impl Membership {
         {
             let state = self.0.state.read().expect("membership lock poisoned");
             let state = state.as_ref().context("this node has no network")?;
-            self.0
-                .certs
-                .insert(credential, &state.trust(), &subject, cert::now())?;
+            self.0.certs.insert(
+                credential,
+                Source::Subject,
+                &state.trust(),
+                &subject,
+                cert::now(),
+            )?;
         }
         self.save_if_changed();
         self.sync_soon();
@@ -592,7 +596,10 @@ impl Membership {
             for credential in known.credentials.into_iter().take(MAX_CREDENTIALS) {
                 match credential.subject() {
                     Some(subject) if subject != me => {
-                        let _ = self.0.certs.insert(credential, &trust, &subject, now);
+                        let _ =
+                            self.0
+                                .certs
+                                .insert(credential, Source::Relayed, &trust, &subject, now);
                     }
                     Some(_) => {
                         let held = own.as_ref().or(state.own.as_ref());
@@ -725,9 +732,13 @@ impl Membership {
             .as_ref()
             .filter(|s| s.network == network)
             .context("network changed meanwhile")?;
-        self.0
-            .certs
-            .insert(credential, &state.trust(), &peer, cert::now())?;
+        self.0.certs.insert(
+            credential,
+            Source::Subject,
+            &state.trust(),
+            &peer,
+            cert::now(),
+        )?;
         Ok(())
     }
 
@@ -759,11 +770,13 @@ impl Membership {
         if hello.network != state.network {
             return Reply::Refused(refusal(&CertError::WrongNetwork));
         }
-        match self
-            .0
-            .certs
-            .insert(hello.credential, &state.trust(), &peer, cert::now())
-        {
+        match self.0.certs.insert(
+            hello.credential,
+            Source::Subject,
+            &state.trust(),
+            &peer,
+            cert::now(),
+        ) {
             Ok(_) => Reply::Credential(Box::new(own.clone())),
             Err(e) => Reply::Refused(refusal(&e)),
         }
@@ -803,7 +816,8 @@ impl Membership {
 
 /// Whether `credential`, passed on by a peer, should replace the certificate this node
 /// holds, as when its issuer retagged it. Only certificate chains replace chains: an SSH
-/// certificate comes from this node's own helper.
+/// certificate comes from this node's own helper. Only its own issuer or the network key
+/// can, or another issuer could take the node over.
 fn newer_own(
     credential: &Credential,
     held: Option<&Credential>,
@@ -815,7 +829,7 @@ fn newer_own(
         return false;
     };
     matches!(credential, Credential::Chain(_))
-        && credential.supersedes(held)
+        && credential.replaces(held, Source::Relayed, trust.network)
         && credential.verify(trust, me, now).is_ok()
 }
 
@@ -903,7 +917,9 @@ mod tests {
     use iroh::protocol::Router;
 
     use super::*;
-    use crate::cert::{Cert, CertBody, Chain, Claims, Member, RevocationBody, Revoked};
+    use crate::cert::{
+        Cert, CertBody, Chain, Claims, IssuerLimits, Member, RevocationBody, Revoked,
+    };
     use crate::network_policy::PolicyBody;
     use crate::testing::{bind_with, loopback_addr};
 
@@ -1198,6 +1214,38 @@ mod tests {
         let other = SecretKey::generate();
         assert!(!newer(&tagged(&net, &other, &[], 30), Some(&held)));
         assert!(!newer(&tagged(&Net::new(), &node, &[], 30), Some(&held)));
+        // Not one from another issuer, however new.
+        let issuer = SecretKey::generate();
+        let limits = IssuerLimits {
+            max_ttl: 3_600,
+            names: vec!["*".into()],
+            ..IssuerLimits::default()
+        };
+        let issuer_body = CertBody::new(
+            net.id,
+            net.key.public(),
+            issuer.public(),
+            cert::now() - 30,
+            3_600,
+            Claims::Issuer(limits),
+        );
+        let body = CertBody::new(
+            net.id,
+            issuer.public(),
+            me,
+            cert::now() - 10,
+            3_600,
+            Claims::Member(Member {
+                name: "ci-x".into(),
+                ..Member::default()
+            }),
+        );
+        let forged = Credential::Chain(Chain {
+            member: Cert::sign(body, &issuer).unwrap(),
+            issuer: Some(Cert::sign(issuer_body, &net.key).unwrap()),
+        });
+        assert!(forged.verify(&trust, &me, cert::now()).is_ok());
+        assert!(!newer(&forged, Some(&held)));
     }
 
     #[tokio::test]

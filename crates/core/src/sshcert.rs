@@ -320,6 +320,7 @@ mod tests {
         let identity = certs
             .insert(
                 Credential::Ssh(cert),
+                crate::identity::Source::Subject,
                 &Trust {
                     network: &network,
                     revocations: &revocations,

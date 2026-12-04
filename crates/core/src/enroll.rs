@@ -227,6 +227,15 @@ struct Issued {
 }
 
 impl State {
+    /// The revocation entry for `node`'s issuer certificate as an auth service, if it is one.
+    fn auth_revocation(&self, node: EndpointId) -> Option<(Revoked, u64)> {
+        self.policy
+            .iter()
+            .flat_map(|p| &p.body().auth)
+            .find(|s| s.node == node)
+            .map(|s| (Revoked::Cert(s.cert.id()), s.cert.body.not_after))
+    }
+
     fn prune(&mut self, now: u64) {
         self.invites.retain(|_, pending| pending.expires >= now);
     }
@@ -470,7 +479,8 @@ impl Issuer {
     }
 
     /// Makes `node` an auth service for proofs of `kinds`, signing it an issuer certificate
-    /// with `limits` for `ttl` seconds. Replaces what `node` had. Needs the network key.
+    /// with `limits` for `ttl` seconds. Replaces what `node` had and revokes its previous
+    /// issuer certificate, so the old limits stop counting. Needs the network key.
     pub fn add_auth(
         &self,
         node: EndpointId,
@@ -493,6 +503,9 @@ impl Issuer {
         );
         let cert = Cert::sign(body, &self.key)?;
         let mut state = self.lock();
+        if let Some(previous) = state.auth_revocation(node) {
+            self.revise(&mut state, now, |entries| entries.push(previous))?;
+        }
         let policy = self.revise_policy(&mut state, now, |body| {
             body.auth.retain(|service| service.node != node);
             body.auth.push(AuthService { node, kinds, cert });
@@ -516,11 +529,7 @@ impl Issuer {
             );
         }
         let revoked = state
-            .policy
-            .iter()
-            .flat_map(|p| &p.body().auth)
-            .find(|s| s.node == node)
-            .map(|s| (Revoked::Cert(s.cert.id()), s.cert.body.not_after))
+            .auth_revocation(node)
             .with_context(|| format!("{} isn't an auth service", node.fmt_short()))?;
         self.revise(&mut state, now, |entries| entries.push(revoked))?;
         let policy = self.revise_policy(&mut state, now, |body| {
@@ -1336,11 +1345,19 @@ mod tests {
             Ok(&limits)
         );
 
-        // Adding it again replaces the entry.
+        // Adding it again replaces the entry and revokes the old issuer cert.
+        let first = entry.cert.id();
         let policy = issuer
             .add_auth(auth, vec!["oidc".into()], limits, DAY, 0)
             .unwrap();
         assert_eq!((policy.body().version, policy.body().auth.len()), (2, 1));
+        let list = issuer.revocations().unwrap();
+        assert!(
+            list.body
+                .entries
+                .iter()
+                .any(|(r, _)| *r == Revoked::Cert(first))
+        );
         let cert = policy.body().auth[0].cert.clone();
 
         let policy = issuer.remove_auth(auth, 0).unwrap();

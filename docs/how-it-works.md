@@ -124,6 +124,11 @@ everyone. Whenever a machine learns about a new member it syncs again right away
 new machine reaches everyone in seconds. If nobody answers, as when a laptop starts before
 its network is up, it tries again after a second, then two, and so on up to a minute.
 
+When a sync brings a newer certificate for a machine, it replaces the one held only if the
+same issuer or the network key signed it. Otherwise a delegated issuer could sign a fresh
+certificate for any machine's key and push out the real one. A certificate a machine
+presents for itself always counts.
+
 Network addresses aren't synced. Where a node id can be reached always comes from the
 address lookup, or from `addrs` in config.
 

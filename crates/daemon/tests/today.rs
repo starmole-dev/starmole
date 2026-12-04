@@ -157,14 +157,8 @@ async fn vega_forwards_anywhere_for_my_machines() {
     let m = Mesh::start().await;
     let target = echo_server().await;
     eventually_exec(&m.mac, "vega").await;
-    assert_eq!(
-        forward(&m.mac, "vega", target).await.unwrap(),
-        b"ping"
-    );
-    assert_eq!(
-        forward(&m.home, "vega", target).await.unwrap(),
-        b"ping"
-    );
+    assert_eq!(forward(&m.mac, "vega", target).await.unwrap(), b"ping");
+    assert_eq!(forward(&m.home, "vega", target).await.unwrap(), b"ping");
     // The Mac exposes nothing.
     let refused = denied(forward(&m.vega, "mac", target).await);
     assert!(refused.contains("doesn't allow"), "{refused}");

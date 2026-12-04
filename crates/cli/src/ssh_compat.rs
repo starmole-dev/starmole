@@ -192,10 +192,7 @@ mod tests {
 
     #[test]
     fn options_after_the_host_belong_to_the_command() {
-        assert_eq!(
-            run(&["vega", "ls", "-la"]),
-            command("vega", &["ls", "-la"])
-        );
+        assert_eq!(run(&["vega", "ls", "-la"]), command("vega", &["ls", "-la"]));
         assert_eq!(run(&["--", "-odd"]), command("-odd", &[]));
     }
 

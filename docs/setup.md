@@ -626,6 +626,10 @@ The laptop keeps its name, and its tags if the auth service may hand them out (`
 or the sign-in is refused; `'*'` lets every machine sign in under the name it already has.
 A certificate from a sign-in isn't renewed. When it runs out, `starmole login` again.
 
+Running `net auth add` again for the same machine, to change its limits or extend it, revokes
+its old issuer certificate. Certificates signed under that one stop working, and people sign
+in again.
+
 ### Servers that sign in by themselves
 
 A server can prove itself with a key of its own, like a fleet machine whose identity key signs

@@ -133,13 +133,45 @@ impl Credential {
         }
     }
 
-    /// Whether this should replace `other`, held for the same peer: it was issued later,
-    /// or in the same second and sorts after it. Every node then keeps the same one of
-    /// two, so members never keep swapping them back and forth.
-    pub fn supersedes(&self, other: &Self) -> bool {
+    /// Whether this should replace `held`, a valid credential kept for the same node.
+    ///
+    /// The node's own choice wins, unless both come from the same signer and `held` is
+    /// newer. One passed on by others replaces `held` only if it's newer and from the
+    /// signer of `held` or the network key: otherwise any issuer, however limited, could
+    /// sign a fresh certificate for someone else's key and push out theirs.
+    pub fn replaces(&self, held: &Self, source: Source, network: &NetworkId) -> bool {
+        let same_signer = match (self, held) {
+            (Self::Chain(new), Self::Chain(old)) => {
+                new.member.body.issuer == old.member.body.issuer
+            }
+            (Self::Ssh(new), Self::Ssh(old)) => new.ca_fingerprint() == old.ca_fingerprint(),
+            (Self::Chain(_), Self::Ssh(_)) | (Self::Ssh(_), Self::Chain(_)) => false,
+        };
+        let from_network_key = matches!(
+            self,
+            Self::Chain(chain) if chain.member.body.issuer == *network.public_key()
+        );
+        match source {
+            Source::Subject => !same_signer || self.supersedes(held),
+            Source::Relayed => (same_signer || from_network_key) && self.supersedes(held),
+        }
+    }
+
+    /// Issued later, or in the same second and sorts after it. Every node then keeps the
+    /// same one of two, so members never keep swapping them back and forth.
+    fn supersedes(&self, other: &Self) -> bool {
         match self.issued().cmp(&other.issued()) {
             Ordering::Equal => postcard::to_stdvec(self).ok() > postcard::to_stdvec(other).ok(),
             order => order == Ordering::Greater,
         }
     }
+}
+
+/// Where a credential came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// From the node it's for, or signed here for it.
+    Subject,
+    /// Passed on by another node.
+    Relayed,
 }
