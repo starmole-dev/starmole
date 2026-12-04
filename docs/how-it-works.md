@@ -197,10 +197,10 @@ service only has to be up while someone signs in.
 **Requiring it.** `starmole net auth require --from 2027-01-01` changes what rules see. From
 that date, `user:`, `group:` and `principal:` only match on a certificate an auth service
 signed; names, tags, `node:` rules and `[[peer]]` entries keep working, so servers don't
-notice. Until then, machines log `policy.would_refuse` for each connection that would be
-refused, and `starmole status` reminds people who haven't signed in. Leave out `--from` to
-require it right away. A machine with `[policy] follow = false` ignores all of this and
-keeps to its own rules.
+notice. Until then, machines log `policy.would_refuse`, once a minute per machine, for
+connections that would be refused, and `starmole status` reminds people who haven't signed
+in. Leave out `--from` to require it right away. A machine with `[policy] follow = false`
+ignores all of this and keeps to its own rules.
 
 **Rules for many machines.** Writing the same `[[allow]]` rule on every server gets old.
 `starmole net rules add --on tag:server --from tag:admin --caps shell` signs the rule into

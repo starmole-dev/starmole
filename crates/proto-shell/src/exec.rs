@@ -129,11 +129,11 @@ where
     let (channels, mut channel_out) = Channels::new();
     let prepared = runner(policy, &peer, &Capability::Exec, request.user.as_deref())
         .map_err(|e| anyhow!(e))
-        .and_then(|runner| {
+        .and_then(|(runner, user)| {
             let forwards = ServerForwards::start(&request.forwards, &channels, runner.owner())?;
-            Ok((runner.shell_command(false)?, forwards))
+            Ok((runner.shell_command(false)?, forwards, user))
         });
-    let (cmd, forwards) = match prepared {
+    let (cmd, forwards, user) = match prepared {
         Ok(prepared) => prepared,
         Err(e) => {
             write_frame(&mut send, &ShellReply::Error(format!("{e:#}"))).await?;
@@ -173,7 +173,7 @@ where
         target: audit::TARGET,
         event = "exec.start",
         %peer,
-        user = request.user.as_deref(),
+        user,
         command = command.as_str(),
         "exec started"
     );

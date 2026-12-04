@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use ipnet::IpNet;
 use tokio::sync::watch;
@@ -371,6 +371,8 @@ impl Selector {
     }
 }
 
+static WOULD_REFUSE: LazyLock<audit::Throttle> = LazyLock::new(audit::Throttle::default);
+
 /// Grants caps by `[[allow]]` rules, this machine's own and then any signed ones it takes,
 /// matched against peers' verified certificates. Any peer with a valid certificate is a
 /// member; caps need a matching rule.
@@ -418,7 +420,7 @@ impl Policy for CertPolicy {
                     People::Ignored => allowed(false),
                     People::CountUntil(from) => {
                         let allowed_now = allowed(true);
-                        if allowed_now && !allowed(false) {
+                        if allowed_now && !allowed(false) && WOULD_REFUSE.allow(peer) {
                             tracing::warn!(
                                 target: audit::TARGET,
                                 event = "policy.would_refuse",

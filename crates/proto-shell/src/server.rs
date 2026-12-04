@@ -79,11 +79,15 @@ where
     let (channels, channel_out) = Channels::new();
     let started = runner(policy, &peer, &Capability::Shell, request.user.as_deref())
         .map_err(|e| anyhow!(e))
-        .and_then(|runner| {
+        .and_then(|(runner, user)| {
             let forwards = ServerForwards::start(&request.forwards, &channels, runner.owner())?;
-            Ok((Session::spawn(&request, &runner, &forwards.env)?, forwards))
+            Ok((
+                Session::spawn(&request, &runner, &forwards.env)?,
+                forwards,
+                user,
+            ))
         });
-    let (session, _forwards) = match started {
+    let (session, _forwards, user) = match started {
         Ok(started) => started,
         Err(e) => {
             write_frame(&mut send, &ShellReply::Error(format!("{e:#}"))).await?;
@@ -96,7 +100,7 @@ where
         target: audit::TARGET,
         event = "shell.start",
         %peer,
-        user = request.user.as_deref(),
+        user,
         command = command.as_deref(),
         "shell session started"
     );

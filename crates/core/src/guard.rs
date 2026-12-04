@@ -3,7 +3,7 @@
 use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use iroh::EndpointId;
 use iroh::endpoint::{Accepting, Connection};
@@ -14,6 +14,8 @@ use crate::policy::Policy;
 
 /// QUIC application close code sent to rejected peers.
 pub const CLOSE_NOT_ALLOWED: u32 = 0x403;
+
+static REJECTED: LazyLock<audit::Throttle> = LazyLock::new(audit::Throttle::default);
 
 /// Finds out about a peer the policy doesn't know yet, for example by fetching its
 /// certificate, so the guard can ask the policy again.
@@ -68,12 +70,14 @@ impl<P: ProtocolHandler> ProtocolHandler for Guarded<P> {
         let conn = accepting.await?;
         let peer = conn.remote_id();
         if !self.is_member(peer).await {
-            tracing::warn!(
-                target: audit::TARGET,
-                event = "rejected",
-                %peer,
-                "rejected connection from unknown peer"
-            );
+            if REJECTED.allow(&peer) {
+                tracing::warn!(
+                    target: audit::TARGET,
+                    event = "rejected",
+                    %peer,
+                    "rejected connection from unknown peer"
+                );
+            }
             conn.close(CLOSE_NOT_ALLOWED.into(), b"not allowed");
             return Err(AcceptError::from_err(NotAllowed(
                 peer.fmt_short().to_string(),

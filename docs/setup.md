@@ -718,9 +718,10 @@ Once people can sign in, you can make it the only way their user and groups coun
 starmole net auth require --from 2026-12-01
 ```
 
-Until then nothing changes, except that machines log `policy.would_refuse` whenever
-something allowed now would be refused after the date, so `starmole log` shows who still
-hasn't signed in. `starmole status` on those machines tells their users:
+Until then nothing changes, except that machines log `policy.would_refuse` (at most once a
+minute per machine) whenever something allowed now would be refused after the date, so
+`starmole log` shows who still hasn't signed in. `starmole status` on those machines tells
+their users:
 
 ```text
 sign-in required from 2026-12-01 00:00: run `starmole login` before then

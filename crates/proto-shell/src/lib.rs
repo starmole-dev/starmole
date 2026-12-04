@@ -14,6 +14,7 @@ pub mod server;
 
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
+use starmole_core::audit;
 use starmole_core::policy::{Capability, Policy};
 
 use crate::account::{Account, Runner};
@@ -33,17 +34,37 @@ fn forwarded_env() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whom `peer`'s session runs as, given the user it asked for, or why it can't run.
+/// Whom `peer`'s session runs as, given the user it asked for, and that user's name, or why
+/// it can't run. A refused user goes in the connection log.
 fn runner(
     policy: &dyn Policy,
     peer: &EndpointId,
     cap: &Capability,
     requested: Option<&str>,
-) -> Result<Runner, String> {
+) -> Result<(Runner, String), String> {
     let uid = starmole_core::euid();
     let me = Account::current().map_or_else(|_| uid.to_string(), |a| a.name);
-    let user = account::choose(requested, &policy.users(peer, cap), &me, uid == 0)?;
-    Runner::for_user(user).map_err(|e| format!("{e:#}"))
+    let user = match account::choose(requested, &policy.users(peer, cap), &me, uid == 0) {
+        Ok(user) => user,
+        Err(reason) => {
+            let event = match cap {
+                Capability::Shell => "shell.denied",
+                _ => "exec.denied",
+            };
+            tracing::warn!(
+                target: audit::TARGET,
+                event,
+                %peer,
+                user = requested,
+                reason,
+                "user refused"
+            );
+            return Err(reason);
+        }
+    };
+    let name = user.clone().unwrap_or(me);
+    let runner = Runner::for_user(user).map_err(|e| format!("{e:#}"))?;
+    Ok((runner, name))
 }
 
 /// Decodes frames on a separate task, since `read_frame` isn't cancel-safe and can't sit
