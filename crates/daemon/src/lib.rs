@@ -815,6 +815,9 @@ impl Inner {
                 Ok(Response::Done)
             }
             Request::Access => Ok(Response::Access(self.access())),
+            Request::IssuedBy { node } => Ok(Response::IssuedBy {
+                machines: self.issued_by(node),
+            }),
             Request::Resolve { peer } => Ok(Response::Resolved {
                 node: self.resolve(&peer)?,
             }),
@@ -1329,6 +1332,7 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
         | Request::Ping { .. }
         | Request::Policy
         | Request::Signed
+        | Request::IssuedBy { .. }
         | Request::Resolve { .. } => true,
         Request::OpenStream { .. }
         | Request::Reload

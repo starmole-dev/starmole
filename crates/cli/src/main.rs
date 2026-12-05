@@ -81,7 +81,12 @@ enum Command {
     Invite(certs::InviteArgs),
     /// Revoke a node's key, by name or node id, for good (on the node holding the network
     /// key)
-    Revoke { node: String },
+    Revoke {
+        node: String,
+        /// Don't ask, also when the node issued other machines' certificates
+        #[arg(long)]
+        yes: bool,
+    },
     /// Take a node's key off the revocation list (on the node holding the network key)
     Unrevoke { node: EndpointId },
     /// Give a node new tags, replacing the ones it has (on the issuer that invited it)
@@ -472,7 +477,7 @@ async fn cli() -> Result<()> {
         Command::Login { with } => certs::login(&dir, &socket, with).await,
         Command::Invite(args) => certs::invite(&dir, &socket, args).await,
         Command::Join { token } => certs::join(&socket, &token).await,
-        Command::Revoke { node } => certs::revoke(&dir, &socket, &node).await,
+        Command::Revoke { node, yes } => certs::revoke(&dir, &socket, &node, yes).await,
         Command::Unrevoke { node } => certs::unrevoke(&dir, &socket, node).await,
         Command::Retag { node, tags } => certs::retag(&socket, &node, tags).await,
         Command::Peer {

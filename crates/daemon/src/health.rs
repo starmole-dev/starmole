@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use starmole_core::EndpointId;
 use starmole_core::cert::{self, Cert, Chain, human};
 use starmole_core::config::Config;
 use starmole_core::identity::Credential;
@@ -104,6 +105,28 @@ impl Inner {
                 human(left)
             )
         })
+    }
+
+    /// How many machines, this one included, hold a certificate `node` issued: what stops
+    /// working when `node` is revoked.
+    pub(crate) fn issued_by(&self, node: EndpointId) -> usize {
+        let issued = |credential: &Credential| match credential {
+            Credential::Chain(chain) => chain
+                .issuer
+                .as_ref()
+                .is_some_and(|issuer| issuer.body.subject == node),
+            Credential::Ssh(_) => false,
+        };
+        let own = self.membership.own().is_some_and(|(_, own)| issued(&own));
+        let others = self.policy.cache.credentials();
+        let seen = others.iter().filter(|held| issued(held)).count() + usize::from(own);
+        // This node's own issuer knows what it signed before any of it has come back here.
+        let on_record = self
+            .issuer
+            .get()
+            .filter(|_| node == self.endpoint.id())
+            .map_or(0, |issuer| issuer.peers().len());
+        seen.max(on_record)
     }
 
     /// What each machine this node knows may do here, by its own rules, the signed ones it

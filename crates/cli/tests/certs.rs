@@ -496,3 +496,44 @@ fn a_network_key_with_a_passphrase_signs_only_with_it() {
             .success()
     );
 }
+
+#[tokio::test]
+async fn revoking_an_issuer_needs_a_yes() {
+    let (admin, node) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let net = ok(admin.path(), &["net", "init"]).trim().to_string();
+    let admin_id = ok(admin.path(), &["init"]).trim().to_string();
+    ok(node.path(), &["init"]);
+    std::fs::write(
+        admin.path().join("config.toml"),
+        format!("[network]\nid = \"{net}\"\n"),
+    )
+    .unwrap();
+    let cert = ok(admin.path(), &["net", "sign", "--name", "home"]);
+    ok(admin.path(), &["cert", "install", cert.trim()]);
+    let issuer = ok(admin.path(), &["net", "sign-issuer", "--any"]);
+    ok(admin.path(), &["cert", "install", issuer.trim()]);
+    let _admin_daemon = daemon(admin.path()).await;
+    let _node_daemon = daemon(node.path()).await;
+    let out = x_daemon(admin.path(), &["invite", "--name", "work"]).await;
+    let token = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        x_daemon(node.path(), &["join", token.trim()])
+            .await
+            .status
+            .success()
+    );
+
+    // Nobody is at the terminal to say yes.
+    let out = x_daemon(admin.path(), &["revoke", &admin_id]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("issued the certificates of 1"), "{stderr}");
+    assert!(stderr.contains("--yes"), "{stderr}");
+    // A machine that issued nothing needs no asking.
+    let out = x_daemon(admin.path(), &["revoke", "work"]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

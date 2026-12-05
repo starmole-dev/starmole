@@ -336,8 +336,31 @@ async fn revoke_replaced(dir: &ConfigDir, socket: &Path, name: &str, old: Endpoi
 }
 
 /// Revokes a node with the network key, and has the daemon spread the new list.
-pub async fn revoke(dir: &ConfigDir, socket: &Path, node: &str) -> Result<()> {
-    let node = admin(dir, socket).await?.revoke(node).await?;
+pub async fn revoke(dir: &ConfigDir, socket: &Path, node: &str, yes: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    let target = admin::resolve(socket, node).await?;
+    let issued = ipc::request(socket, &Request::IssuedBy { node: target }).await?;
+    let Response::IssuedBy { machines } = issued else {
+        bail!("unexpected response: {issued:?}");
+    };
+    // Revoking an issuer is the one revocation that takes other machines with it.
+    if machines > 0 && !yes {
+        eprintln!(
+            "{node} issued the certificates of {machines} of the machines this one knows. \
+             Revoking it turns them all away, everywhere, until another issuer invites them \
+             again."
+        );
+        if !std::io::stdin().is_terminal() {
+            bail!("pass --yes to revoke it anyway");
+        }
+        if prompt("Type yes to revoke it", false)? != "yes" {
+            bail!("nothing was revoked");
+        }
+    }
+    let node = admin(dir, socket)
+        .await?
+        .revoke(&target.to_string())
+        .await?;
     println!("revoked {node}");
     eprintln!("members drop it as the revocation list spreads, within minutes");
     eprintln!("its key stays revoked; `starmole unrevoke {node}` takes that back");

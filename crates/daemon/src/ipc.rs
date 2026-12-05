@@ -74,6 +74,10 @@ pub enum Request {
     },
     /// What each known machine may do on this node.
     Access,
+    /// How many machines this node knows hold a certificate `node` issued.
+    IssuedBy {
+        node: EndpointId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +118,9 @@ pub enum Response {
         node: EndpointId,
     },
     Access(Vec<Access>),
+    IssuedBy {
+        machines: usize,
+    },
     Error(String),
 }
 
