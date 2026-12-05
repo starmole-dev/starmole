@@ -23,16 +23,30 @@ pub const SYSTEM_CONFIG_DIR: &str = "/etc/starmole";
 
 /// Directory holding `config.toml`, `identity.key` and optionally `network.key`.
 #[derive(Debug, Clone)]
-pub struct ConfigDir(PathBuf);
+pub struct ConfigDir {
+    path: PathBuf,
+    /// Where the network key is, when it isn't kept in the directory.
+    network_key: Option<PathBuf>,
+}
 
 impl ConfigDir {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self(path.into())
+        Self {
+            path: path.into(),
+            network_key: None,
+        }
+    }
+
+    /// The same directory with the network key at `path`, as for a key kept on a stick
+    /// that's only plugged in to sign.
+    pub fn with_network_key(mut self, path: impl Into<PathBuf>) -> Self {
+        self.network_key = Some(path.into());
+        self
     }
 
     /// A system daemon's directory, `/etc/starmole`.
     pub fn system() -> Self {
-        Self(PathBuf::from(SYSTEM_CONFIG_DIR))
+        Self::new(SYSTEM_CONFIG_DIR)
     }
 
     /// `/etc/starmole` for root, which is where a system daemon keeps its identity. For anyone
@@ -49,7 +63,7 @@ impl ConfigDir {
                 PathBuf::from(home).join(".config")
             }
         };
-        Ok(Self(base.join("starmole")))
+        Ok(Self::new(base.join("starmole")))
     }
 
     /// [`ConfigDir::default_location`], or the system daemon's directory when you have no
@@ -59,7 +73,7 @@ impl ConfigDir {
     }
 
     fn own_or(own: Self, system: Self) -> Self {
-        if !own.0.exists() && system.0.exists() {
+        if !own.path.exists() && system.path.exists() {
             system
         } else {
             own
@@ -67,49 +81,51 @@ impl ConfigDir {
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
     pub fn config_file(&self) -> PathBuf {
-        self.0.join("config.toml")
+        self.path.join("config.toml")
     }
 
     pub fn identity_key(&self) -> PathBuf {
-        self.0.join("identity.key")
+        self.path.join("identity.key")
     }
 
     /// This node's certificate chain, as installed by `starmole cert install`.
     pub fn cert_file(&self) -> PathBuf {
-        self.0.join("cert")
+        self.path.join("cert")
     }
 
     /// An OpenSSH certificate for this node's key, used when there's no `cert`.
     pub fn ssh_cert_file(&self) -> PathBuf {
-        self.0.join("ssh.cert")
+        self.path.join("ssh.cert")
     }
 
     pub fn network_key(&self) -> PathBuf {
-        self.0.join("network.key")
+        self.network_key
+            .clone()
+            .unwrap_or_else(|| self.path.join("network.key"))
     }
 
     /// The newest revocation list and policy signed with the network key here, by the CLI.
     pub fn network_state(&self) -> PathBuf {
-        self.0.join("network.state")
+        self.path.join("network.state")
     }
 
     /// Certificates and the revocation list learned from other members.
     pub fn known_peers(&self) -> PathBuf {
-        self.0.join("peers")
+        self.path.join("peers")
     }
 
     /// The network key's cert making this node an issuer, from `starmole cert install`.
     pub fn issuer_cert(&self) -> PathBuf {
-        self.0.join("issuer.cert")
+        self.path.join("issuer.cert")
     }
 
     /// Invites and issued names, when this node issues certificates.
     pub fn issuer_state(&self) -> PathBuf {
-        self.0.join("issuer")
+        self.path.join("issuer")
     }
 
     /// Writes `chain` as this node's certificate.
@@ -139,7 +155,7 @@ impl ConfigDir {
         if text == current {
             return Ok(());
         }
-        std::fs::create_dir_all(&self.0)?;
+        std::fs::create_dir_all(&self.path)?;
         std::fs::write(&path, text).map_err(|e| file_error(e, "writing", &path))
     }
 

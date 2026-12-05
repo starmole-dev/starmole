@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use iroh::protocol::Router;
-use starmole::admin::Admin;
 use starmole::audit::Entry;
 use starmole::ipc::{self, Request, Response};
 use starmole::services;
@@ -43,6 +42,11 @@ struct Cli {
     /// else the system daemon's in /var/run/starmole]
     #[arg(long, global = true, env = "STARMOLE_SOCKET")]
     socket: Option<PathBuf>,
+
+    /// The network key, when it isn't network.key in the config directory: on a stick or
+    /// another disk that's only there when you sign
+    #[arg(long, global = true, env = "STARMOLE_NETWORK_KEY")]
+    network_key: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -217,8 +221,12 @@ enum Command {
 
 #[derive(Subcommand)]
 enum NetCommand {
-    /// Generate a network keypair (once per network)
-    Init,
+    /// Generate a network keypair (once per network). Asks for a passphrase to seal it with
+    Init {
+        /// Don't ask for a passphrase
+        #[arg(long)]
+        no_passphrase: bool,
+    },
     /// Sign a member certificate for a node with the network key
     Sign(certs::SignArgs),
     /// Sign an issuer certificate, letting a node invite members within limits
@@ -366,6 +374,10 @@ async fn cli() -> Result<()> {
         }
         None => ConfigDir::your_daemons()?,
     };
+    let dir = match cli.network_key {
+        Some(path) => dir.with_network_key(path),
+        None => dir,
+    };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| default_level.into());
     let stderr = tracing_subscriber::fmt::layer()
@@ -396,8 +408,8 @@ async fn cli() -> Result<()> {
             Ok(())
         }
         Command::Net {
-            command: NetCommand::Init,
-        } => net_init(&dir),
+            command: NetCommand::Init { no_passphrase },
+        } => certs::net_init(&dir, no_passphrase),
         Command::Net {
             command: NetCommand::Sign(args),
         } => certs::sign(&dir, args),
@@ -409,7 +421,7 @@ async fn cli() -> Result<()> {
         } => match command {
             AuthCommand::Add(args) => certs::auth_add(&dir, &socket, args).await,
             AuthCommand::Remove { node } => {
-                let admin = Admin::open(&dir, &socket).await?;
+                let admin = certs::admin(&dir, &socket).await?;
                 certs::print_policy(Some(admin.remove_auth(&node).await?));
                 Ok(())
             }
@@ -419,7 +431,7 @@ async fn cli() -> Result<()> {
                     (false, Some(when)) => Some(certs::parse_time(&when)?),
                     (false, None) => Some(starmole_core::cert::now()),
                 };
-                let admin = Admin::open(&dir, &socket).await?;
+                let admin = certs::admin(&dir, &socket).await?;
                 certs::print_policy(Some(admin.require_sign_in(from).await?));
                 Ok(())
             }
@@ -444,12 +456,12 @@ async fn cli() -> Result<()> {
                         caps,
                         users,
                     };
-                    let admin = Admin::open(&dir, &socket).await?;
+                    let admin = certs::admin(&dir, &socket).await?;
                     Some(admin.add_rule(rule).await?)
                 }
                 RulesCommand::List => certs::policy(&socket).await?,
                 RulesCommand::Remove { number } => {
-                    let admin = Admin::open(&dir, &socket).await?;
+                    let admin = certs::admin(&dir, &socket).await?;
                     Some(admin.remove_rule(number).await?)
                 }
             };
@@ -623,23 +635,6 @@ async fn id(dir: &ConfigDir, socket: &Path) -> Result<()> {
         }
         None => println!("network (none, see `starmole net init`)"),
     }
-    Ok(())
-}
-
-fn net_init(dir: &ConfigDir) -> Result<()> {
-    let path = dir.network_key();
-    let key = iroh::SecretKey::generate();
-    keyfile::write_new(&path, &key)
-        .with_context(|| format!("{} may already exist", path.display()))?;
-    let net = NetworkId::new(key.public());
-    eprintln!("created {}", path.display());
-    eprintln!("back this key up offline; only `revoke`, `unrevoke` and the `net` commands read it");
-    eprintln!();
-    eprintln!("add to config.toml on every node:");
-    eprintln!();
-    eprintln!("[network]");
-    eprintln!("id = \"{net}\"");
-    println!("{net}");
     Ok(())
 }
 

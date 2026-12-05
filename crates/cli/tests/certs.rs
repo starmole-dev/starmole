@@ -457,3 +457,42 @@ fn allow_rules_from_the_command_line() {
     let stderr = err(dir, &["allow", "remove", "5"]);
     assert!(stderr.contains("no rule 5"), "{stderr}");
 }
+
+#[test]
+fn a_network_key_with_a_passphrase_signs_only_with_it() {
+    let (keys, node) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let key = keys.path().join("stick").join("network.key");
+    let run = |passphrase: Option<&str>, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_starmole"));
+        cmd.arg("--config-dir").arg(node.path()).args(args);
+        cmd.env("STARMOLE_NETWORK_KEY", &key);
+        match passphrase {
+            Some(passphrase) => cmd.env("STARMOLE_NETWORK_KEY_PASSPHRASE", passphrase),
+            None => cmd.env_remove("STARMOLE_NETWORK_KEY_PASSPHRASE"),
+        };
+        cmd.output().unwrap()
+    };
+    assert!(
+        run(Some("correct horse"), &["net", "init"])
+            .status
+            .success()
+    );
+    assert!(
+        std::fs::read_to_string(&key)
+            .unwrap()
+            .starts_with("starmole-sealed-key-v1 ")
+    );
+    assert!(!node.path().join("network.key").exists());
+    ok(node.path(), &["init"]);
+
+    let signed = run(Some("correct horse"), &["net", "sign", "--name", "home"]);
+    assert!(signed.status.success());
+    let wrong = run(Some("battery staple"), &["net", "sign", "--name", "home"]);
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("wrong passphrase"));
+    // Nobody to ask.
+    assert!(
+        !run(None, &["net", "sign", "--name", "home"])
+            .status
+            .success()
+    );
+}

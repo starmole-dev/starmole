@@ -192,7 +192,63 @@ fn network_key(dir: &ConfigDir) -> Result<SecretKey> {
             path.display()
         );
     }
-    keyfile::read(&path)
+    keyfile::read_with(&path, key_passphrase)
+}
+
+/// The passphrase for a sealed network key: from `STARMOLE_NETWORK_KEY_PASSPHRASE`, for
+/// scripts, or asked for on the terminal.
+fn key_passphrase() -> Result<String> {
+    std::env::var(PASSPHRASE_ENV).or_else(|_| prompt("Passphrase for the network key", true))
+}
+
+const PASSPHRASE_ENV: &str = "STARMOLE_NETWORK_KEY_PASSPHRASE";
+
+/// What signs with the network key in `dir`, asking for its passphrase if it has one.
+pub async fn admin(dir: &ConfigDir, socket: &Path) -> Result<Admin> {
+    Admin::open_with(dir, socket, key_passphrase).await
+}
+
+/// `starmole net init`: makes the network key. On a terminal it asks for a passphrase to
+/// seal it with, as ssh-keygen does; Enter twice leaves it as it is.
+pub fn net_init(dir: &ConfigDir, no_passphrase: bool) -> Result<()> {
+    use std::io::IsTerminal;
+    let path = dir.network_key();
+    if path.exists() {
+        bail!("{} already exists", path.display());
+    }
+    let passphrase = match std::env::var(PASSPHRASE_ENV) {
+        _ if no_passphrase => String::new(),
+        Ok(passphrase) => passphrase,
+        Err(_) if !std::io::stdin().is_terminal() => String::new(),
+        Err(_) => {
+            eprintln!(
+                "Whoever has the network key can let anything into the network, for good. A \
+                 passphrase keeps a copy of the file from being enough. It's asked for by \
+                 `revoke` and the `net` commands, not day to day."
+            );
+            let first = prompt("Passphrase for the network key (empty for none)", true)?;
+            if !first.is_empty() && first != prompt("Same passphrase again", true)? {
+                bail!("the passphrases didn't match; nothing was written");
+            }
+            first
+        }
+    };
+    let key = SecretKey::generate();
+    if passphrase.is_empty() {
+        keyfile::write_new(&path, &key)?;
+    } else {
+        keyfile::write_new_sealed(&path, &key, &passphrase)?;
+    }
+    let net = NetworkId::new(key.public());
+    eprintln!("created {}", path.display());
+    eprintln!("back this key up offline; only `revoke`, `unrevoke` and the `net` commands read it");
+    eprintln!();
+    eprintln!("add to config.toml on every node:");
+    eprintln!();
+    eprintln!("[network]");
+    eprintln!("id = \"{net}\"");
+    println!("{net}");
+    Ok(())
 }
 
 pub fn sign(dir: &ConfigDir, args: SignArgs) -> Result<()> {
@@ -269,12 +325,7 @@ async fn revoke_replaced(dir: &ConfigDir, socket: &Path, name: &str, old: Endpoi
         );
         return by_hand();
     }
-    let revoked = async {
-        Admin::open(dir, socket)
-            .await?
-            .revoke(&old.to_string())
-            .await
-    };
+    let revoked = async { admin(dir, socket).await?.revoke(&old.to_string()).await };
     match revoked.await {
         Ok(_) => eprintln!("revoked {old}, which had {name}; members drop it within minutes"),
         Err(e) => {
@@ -286,7 +337,7 @@ async fn revoke_replaced(dir: &ConfigDir, socket: &Path, name: &str, old: Endpoi
 
 /// Revokes a node with the network key, and has the daemon spread the new list.
 pub async fn revoke(dir: &ConfigDir, socket: &Path, node: &str) -> Result<()> {
-    let node = Admin::open(dir, socket).await?.revoke(node).await?;
+    let node = admin(dir, socket).await?.revoke(node).await?;
     println!("revoked {node}");
     eprintln!("members drop it as the revocation list spreads, within minutes");
     eprintln!("its key stays revoked; `starmole unrevoke {node}` takes that back");
@@ -295,7 +346,7 @@ pub async fn revoke(dir: &ConfigDir, socket: &Path, node: &str) -> Result<()> {
 
 /// Takes a key off the revocation list with the network key.
 pub async fn unrevoke(dir: &ConfigDir, socket: &Path, node: EndpointId) -> Result<()> {
-    Admin::open(dir, socket).await?.unrevoke(node).await?;
+    admin(dir, socket).await?.unrevoke(node).await?;
     println!("{node} is no longer revoked");
     eprintln!("certificates it still holds count again; invite it to give it a new one");
     Ok(())
@@ -340,7 +391,7 @@ pub async fn join(socket: &Path, token: &str) -> Result<()> {
 /// Makes a node an auth service with the network key.
 pub async fn auth_add(dir: &ConfigDir, socket: &Path, args: AuthAddArgs) -> Result<()> {
     let (limits, ttl) = args.limits.into_limits();
-    let admin = Admin::open(dir, socket).await?;
+    let admin = admin(dir, socket).await?;
     let policy = admin.add_auth(&args.node, args.kinds, limits, ttl).await?;
     print_policy(Some(policy));
     Ok(())

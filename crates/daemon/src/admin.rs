@@ -21,8 +21,21 @@ pub struct Admin {
 }
 
 impl Admin {
-    /// Reads the network key from `dir` and catches up with the daemon at `socket`.
+    /// Reads the network key from `dir` and catches up with the daemon at `socket`. For a
+    /// key with a passphrase, use [`Admin::open_with`].
     pub async fn open(dir: &ConfigDir, socket: &Path) -> Result<Self> {
+        Self::open_with(dir, socket, || {
+            bail!("the network key needs its passphrase")
+        })
+        .await
+    }
+
+    /// As [`Admin::open`], asking `passphrase` for one if the key is sealed with it.
+    pub async fn open_with(
+        dir: &ConfigDir,
+        socket: &Path,
+        passphrase: impl FnOnce() -> Result<String>,
+    ) -> Result<Self> {
         let path = dir.network_key();
         if !path.exists() {
             bail!(
@@ -30,7 +43,8 @@ impl Admin {
                 path.display()
             );
         }
-        let issuer = Issuer::open(keyfile::read(&path)?, dir.network_state())?;
+        let key = keyfile::read_with(&path, passphrase)?;
+        let issuer = Issuer::open(key, dir.network_state())?;
         let Response::Signed {
             revocations,
             policy,
