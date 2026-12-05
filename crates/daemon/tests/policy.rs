@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{Net, Node, Setup, admin, eventually_exec, exec_on, introduce, spawn};
+use common::{
+    Net, Node, Setup, admin, eventually_exec, exec_on, introduce, reload, run_on, spawn, start,
+};
 use starmole::admin::Admin;
 use starmole::ipc::{Request, Response};
 use starmole_core::cert::IssuerLimits;
@@ -211,4 +213,38 @@ async fn a_daemon_with_only_the_network_key_doesnt_issue() {
 
     // What needs the key still works, signed on the CLI's side.
     admin(&home).await.require_sign_in(None).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_ends_when_the_rule_that_allowed_it_goes() {
+    let net = Net::new();
+    let rule = "[[allow]]\nfrom = [\"tag:admin\"]\ncaps = [\"exec\"]\n";
+    let server = start(
+        &net,
+        Some(&|k| net.sign_named(k, "server", &[], 3_600)),
+        rule,
+    )
+    .await;
+    let laptop = start(
+        &net,
+        Some(&|k| net.sign_named(k, "laptop", &["admin"], 3_600)),
+        "",
+    )
+    .await;
+    introduce(&laptop, &server);
+    introduce(&server, &laptop);
+    eventually_exec(&laptop, &server.id()).await;
+
+    let session = tokio::spawn(run_on(
+        laptop.socket.clone(),
+        server.id(),
+        "sleep 60".into(),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!session.is_finished());
+
+    reload(&server, &format!("[network]\nid = \"{}\"\n", net.id)).await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), session).await;
+    assert!(ended.is_ok(), "the session outlived its rule");
+    assert!(exec_on(&laptop, &server.id()).await.is_err());
 }

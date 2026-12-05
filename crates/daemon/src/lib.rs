@@ -15,7 +15,7 @@ pub mod ipc;
 pub mod services;
 mod tun;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -214,6 +214,9 @@ struct Inner {
     conns: Mutex<HashMap<(EndpointId, Vec<u8>), Connection>>,
     /// Inbound connections, for status. Weak, so they close when their handler is done.
     accepted: Mutex<Vec<WeakConnectionHandle>>,
+    /// The accepted connections, by stable id, whose peer was allowed what they're for when
+    /// last checked.
+    entitled: Mutex<HashSet<usize>>,
     /// Unix time each peer's last connection was open, since the daemon started.
     last_seen: Arc<Mutex<HashMap<EndpointId, u64>>>,
     forwards: Forwards,
@@ -230,6 +233,24 @@ struct Inner {
     ipc_clients: Mutex<HashMap<u32, usize>>,
     /// For handing to tasks that must not keep the daemon alive.
     this: Weak<Inner>,
+}
+
+/// What a peer has to be allowed for a connection on `alpn` to stay open, for the protocols
+/// that are allowed once, when a session starts.
+fn needed_for(alpn: &[u8]) -> Option<Capability> {
+    if alpn == starmole_proto_shell::ALPN {
+        Some(Capability::Shell)
+    } else if alpn == starmole_proto_shell::exec::ALPN {
+        Some(Capability::Exec)
+    } else if alpn == starmole_proto_fwd::ALPN {
+        Some(Capability::AnyForward)
+    } else if alpn == services::ALPN {
+        Some(Capability::AnyService)
+    } else if alpn == starmole_proto_tun::ALPN {
+        Some(Capability::Tun)
+    } else {
+        None
+    }
 }
 
 /// One local user's open connection on the socket.
@@ -447,6 +468,7 @@ impl Builder {
             cert_changed: Arc::default(),
             conns: Mutex::default(),
             accepted: Mutex::default(),
+            entitled: Mutex::default(),
             last_seen: Arc::default(),
             forwards: Forwards::default(),
             tun,
@@ -573,12 +595,31 @@ impl Drop for Task {
     }
 }
 
-/// Calls [`Inner::certs_changed`] whenever the certificate cache changes.
+/// How often connections are checked against what their peer may do now. Rights also end
+/// with time alone, when a certificate or a sign-in runs out or sign-in starts being
+/// required, and nothing else says so.
+const ENTITLED_CHECK: Duration = Duration::from_secs(30);
+
+/// Calls [`Inner::certs_changed`] whenever the certificate cache changes, and checks
+/// connections every [`ENTITLED_CHECK`] besides.
 fn watch_certs(inner: Weak<Inner>, mut changes: tokio::sync::watch::Receiver<u64>) -> Task {
     Task(tokio::spawn(async move {
-        while changes.changed().await.is_ok() {
+        loop {
+            let changed = tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    true
+                }
+                () = tokio::time::sleep(ENTITLED_CHECK) => false,
+            };
             let Some(inner) = inner.upgrade() else { return };
-            inner.certs_changed();
+            if changed {
+                inner.certs_changed();
+            } else {
+                inner.close_unentitled();
+            }
         }
     }))
 }
@@ -631,6 +672,9 @@ impl Hooks for InnerHooks {
             let mut accepted = inner.accepted.lock().expect("accepted lock poisoned");
             accepted.retain(|weak| weak.upgrade().is_some());
             accepted.push(conn.weak_handle());
+            drop(accepted);
+            // Noted now, so a right that goes before the next check still ends the session.
+            inner.close_unentitled();
         }
     }
 }
@@ -805,8 +849,17 @@ impl Inner {
             .write()
             .expect("exchange config lock poisoned") = config.exchange.clone();
         let want_tun = self.tun.is_up() || config.tun.enable;
-        *self.config.write().expect("config lock poisoned") = config;
-        // Machines whose `[[peer]]` entry is gone lose their open connections now.
+        let offered = |config: &Config| format!("{:?}{:?}", config.expose, config.services);
+        let offers_changed = {
+            let mut current = self.config.write().expect("config lock poisoned");
+            let changed = offered(&current) != offered(&config);
+            *current = config;
+            changed
+        };
+        if offers_changed {
+            self.close_forwards();
+        }
+        // Machines whose `[[peer]]` entry or rule is gone lose their open connections now.
         self.certs_changed();
         if want_tun {
             self.tun_up().await?;
@@ -860,7 +913,7 @@ impl Inner {
     }
 
     /// After certificates changed: routes to the members now known, and closes
-    /// connections of peers that are no longer members.
+    /// connections of peers that are no longer members or lost what a connection was for.
     fn certs_changed(&self) {
         if self.tun.is_up() {
             let peers = self.tun_peers(&self.config.read().expect("config lock poisoned"));
@@ -871,6 +924,46 @@ impl Inner {
             if !self.open.contains(&conn.alpn()) && !self.policy.is_member(&peer) {
                 tracing::info!(peer = %peer.fmt_short(), "closing connection: no longer a member");
                 conn.close(CLOSE_NOT_ALLOWED.into(), b"not a member");
+            }
+        }
+        self.close_unentitled();
+    }
+
+    /// Closes the connections peers opened here for something they may no longer do: a
+    /// shell after the rule allowing it went, or the peer's tags changed, or its sign-in
+    /// ran out. Sessions are allowed once, when they start, so this is what ends them.
+    ///
+    /// A connection from a peer that was never allowed is left alone: each request on it is
+    /// refused with the reason, which closing it would cut short.
+    fn close_unentitled(&self) {
+        let live = self.live_accepted();
+        let mut entitled = self.entitled.lock().expect("entitled lock poisoned");
+        entitled.retain(|id| live.iter().any(|conn| conn.stable_id() == *id));
+        for conn in live {
+            let Some(needs) = needed_for(conn.alpn()) else {
+                continue;
+            };
+            let peer = conn.remote_id();
+            if self.policy.authorize(&peer, &needs) {
+                entitled.insert(conn.stable_id());
+            } else if entitled.remove(&conn.stable_id()) {
+                tracing::info!(
+                    peer = %peer.fmt_short(),
+                    "closing connection: no longer allowed {needs:?}"
+                );
+                conn.close(CLOSE_NOT_ALLOWED.into(), b"no longer allowed");
+            }
+        }
+    }
+
+    /// Closes forward and service connections peers opened here, after what this machine
+    /// exposes or offers changed: a stream may be going somewhere that's no longer allowed.
+    /// Peers open them again for what still is.
+    fn close_forwards(&self) {
+        for conn in self.live_accepted() {
+            let alpn = conn.alpn();
+            if alpn == starmole_proto_fwd::ALPN || alpn == services::ALPN {
+                conn.close(CLOSE_NOT_ALLOWED.into(), b"what's exposed changed");
             }
         }
     }
@@ -1061,14 +1154,21 @@ impl Inner {
     fn live_connections(&self) -> Vec<Connection> {
         let mut conns = self.conns.lock().expect("conns lock poisoned");
         conns.retain(|_, conn| conn.close_reason().is_none());
+        let dialed: Vec<Connection> = conns.values().cloned().collect();
+        drop(conns);
+        dialed.into_iter().chain(self.live_accepted()).collect()
+    }
+
+    /// Open connections peers made to this node. Prunes closed ones.
+    fn live_accepted(&self) -> Vec<Connection> {
         let mut accepted = self.accepted.lock().expect("accepted lock poisoned");
-        let live_accepted: Vec<Connection> = accepted
+        let live: Vec<Connection> = accepted
             .iter()
             .filter_map(WeakConnectionHandle::upgrade)
             .filter(|conn| conn.close_reason().is_none())
             .collect();
-        *accepted = live_accepted.iter().map(Connection::weak_handle).collect();
-        conns.values().cloned().chain(live_accepted).collect()
+        *accepted = live.iter().map(Connection::weak_handle).collect();
+        live
     }
 
     fn status(&self) -> Status {

@@ -223,17 +223,26 @@ pub fn introduce(a: &Node, b: &Node) {
 /// Runs `echo hi` on `peer` (name or id) through `from`'s daemon. Returns stdout or the
 /// error.
 pub async fn exec_on(from: &Node, peer: &str) -> anyhow::Result<Vec<u8>> {
+    run_on(from.socket.clone(), peer.into(), "echo hi".into()).await
+}
+
+/// Runs `command` on `peer` through the daemon at `socket`. Returns stdout or the error.
+pub async fn run_on(
+    socket: std::path::PathBuf,
+    peer: String,
+    command: String,
+) -> anyhow::Result<Vec<u8>> {
     let request = Request::OpenStream {
-        peer: peer.into(),
+        peer,
         alpn: exec::ALPN.to_vec(),
     };
-    let (response, stream) = ipc::call(&from.socket, &request).await?;
+    let (response, stream) = ipc::call(&socket, &request).await?;
     if response != Response::StreamOpened {
         anyhow::bail!("{response:?}");
     }
     let (recv, send) = stream.into_split();
     let request = ExecRequest {
-        command: vec!["echo hi".into()],
+        command: vec![command],
         env: vec![],
         forwards: vec![],
         user: None,

@@ -21,10 +21,14 @@ pub enum Capability {
     /// Running commands without a terminal. Granted by `exec` or `shell`.
     Exec,
     Forward(SocketAddr),
+    /// Forwarding at all, wherever to: what a forward connection needs to stay open.
+    AnyForward,
     Tun,
     Route(IpNet),
     /// Opening the service with this name.
     Service(String),
+    /// Opening any service: what a service connection needs to stay open.
+    AnyService,
 }
 
 pub trait Policy: Send + Sync + Debug + 'static {
@@ -71,6 +75,8 @@ fn grants(
         Capability::Forward(addr) => {
             has(&|c| *c == CapName::Forward) && expose.iter().any(|rule| rule.allows(addr))
         }
+        Capability::AnyForward => has(&|c| *c == CapName::Forward),
+        Capability::AnyService => has(&|c| matches!(c, CapName::Service(_))),
         Capability::Tun => has(&|c| *c == CapName::Tun),
         Capability::Route(net) => {
             has(&|c| *c == CapName::Tun) && routes.iter().any(|r| r.contains(net))
