@@ -59,7 +59,8 @@ pub struct SignedRule {
     pub on: Vec<String>,
     pub from: Vec<String>,
     pub caps: Vec<String>,
-    /// Local users sessions may run as, when the daemon runs as root. Never root itself.
+    /// Local users sessions may run as, when the daemon runs as root. Never root itself, or
+    /// another account with uid 0.
     pub users: Vec<String>,
 }
 
@@ -82,8 +83,11 @@ impl SignedRule {
             .map(|cap| CapName::try_from(cap.clone()).map_err(anyhow::Error::msg))
             .collect::<anyhow::Result<_>>()?;
         for user in &self.users {
-            anyhow::ensure!(user != "root", "a signed rule can't run sessions as root");
             check_user_name(user)?;
+            anyhow::ensure!(
+                user != "root" && !is_superuser(user),
+                "a signed rule can't run sessions as root or another uid 0 account ({user})"
+            );
         }
         let rule = AllowRule {
             from,
@@ -91,6 +95,33 @@ impl SignedRule {
             users: self.users.clone(),
         };
         Ok((on, rule))
+    }
+}
+
+/// Whether `user` is a local account with uid 0, whatever it's called. A lookup that fails for
+/// any reason but the user not existing counts as yes.
+fn is_superuser(user: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(user) else {
+        return true;
+    };
+    let mut buf = vec![0; 16 * 1024];
+    // SAFETY: an all-zero passwd is valid; getpwnam_r only writes into it and `buf`.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result = std::ptr::null_mut();
+    // SAFETY: the pointers are valid for the call, `buf` for its length.
+    let err = unsafe {
+        libc::getpwnam_r(
+            name.as_ptr(),
+            &mut pwd,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    match (err, result.is_null()) {
+        (0, true) => false,
+        (0, false) => pwd.pw_uid == 0,
+        _ => true,
     }
 }
 
@@ -390,5 +421,12 @@ mod tests {
         assert!(why(rule(&["member"], &["teleport"], &[])).contains("unknown cap"));
         assert!(why(rule(&["member"], &["shell"], &["root"])).contains("root"));
         assert!(why(rule(&["member"], &["shell"], &["-x"])).contains("user name"));
+    }
+
+    #[test]
+    fn only_uid_0_accounts_count_as_root() {
+        assert!(is_superuser("root"));
+        assert!(!is_superuser("nobody"));
+        assert!(!is_superuser("no-such-user-here"));
     }
 }

@@ -767,7 +767,9 @@ signed_rules = true
 
 It then adds the signed rules that are on it after its own. With that line, whoever holds
 the network key can grant access on that machine without touching it, so leave it out where
-only the machine's own config should decide. A signed rule can't run sessions as root.
+only the machine's own config should decide. A signed rule can't run sessions as root or any
+other account with uid 0 on the machine. Users who can become root some other way, through
+`sudo` or the `docker` group, are as good as root, so keep them out of signed rules.
 
 ## Using your own relay and lookup servers
 

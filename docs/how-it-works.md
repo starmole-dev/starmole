@@ -212,8 +212,8 @@ ignores all of this and keeps to its own rules.
 `starmole net rules add --on tag:server --from tag:admin --caps shell` signs the rule into
 the network policy, and it spreads with it. A machine takes signed rules only with
 `[policy] signed_rules = true`, and then only those whose `--on` matches its own
-certificate, after its own rules. A signed rule can't run sessions as root, and a machine
-that doesn't know a cap in one skips that rule.
+certificate, after its own rules. A signed rule can't run sessions as an account with uid 0,
+and a machine that doesn't know a cap in one skips that rule.
 
 Until a machine turns on signed rules, what a peer may do there is that machine's own
 `[[allow]]` rules, and the policy and the auth service only decide who a peer is. Turning
