@@ -188,6 +188,8 @@ pub enum CertError {
     UnsupportedSshOption(String),
     #[error("malformed: {0}")]
     Malformed(String),
+    #[error("this node holds as many certificates as it can")]
+    TooMany,
 }
 
 fn to_text(prefix: &str, bytes: &[u8]) -> String {

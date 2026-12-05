@@ -66,6 +66,9 @@ use crate::tun::Tun;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a network key command waits for this node to hear from other members first,
+/// when it has no revocation list or policy to build on.
+const CATCH_UP: Duration = Duration::from_secs(5);
 /// Wait before accepting on the socket again after it failed.
 const ACCEPT_RETRY: Duration = Duration::from_millis(200);
 /// Connections one local user may have open on the socket, root and the daemon's own user
@@ -793,10 +796,13 @@ impl Inner {
                 })
             }
             Request::Policy => Ok(Response::Policy(self.membership.policy())),
-            Request::Signed => Ok(Response::Signed {
-                revocations: self.membership.revocations(),
-                policy: self.membership.newest_policy(),
-            }),
+            Request::Signed => {
+                self.membership.catch_up(CATCH_UP).await;
+                Ok(Response::Signed {
+                    revocations: self.membership.revocations(),
+                    policy: self.membership.newest_policy(),
+                })
+            }
             Request::Publish {
                 revocations,
                 policy,

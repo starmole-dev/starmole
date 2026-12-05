@@ -148,6 +148,14 @@ impl Held {
     }
 }
 
+/// Credentials held at most, so a sync, which carries up to 16,384, can always carry them
+/// all. An issuer can sign for as many keys as it likes, so without a limit one that went
+/// bad could fill every member's memory and stop their syncs.
+const MAX_HELD: usize = 16_000;
+/// How many of those may come from other members passing them on. The rest is kept for
+/// machines that connect and show theirs, which a flood passed on can't then keep out.
+const MAX_RELAYED: usize = 12_000;
+
 /// Peers' verified credentials, by node.
 pub struct CertCache {
     held: RwLock<HashMap<EndpointId, Held>>,
@@ -216,6 +224,16 @@ impl CertCache {
             old.valid_at(now) && !credential.replaces(&old.credential, source, trust.network)
         });
         if !keep_held {
+            let limit = match source {
+                Source::Relayed => MAX_RELAYED,
+                Source::Subject => MAX_HELD,
+            };
+            if held.len() >= limit && !held.contains_key(peer) {
+                held.retain(|_, old| old.valid_at(now));
+                if held.len() >= limit {
+                    return Err(CertError::TooMany);
+                }
+            }
             held.insert(
                 *peer,
                 Held {

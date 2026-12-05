@@ -648,6 +648,15 @@ impl Membership {
         });
     }
 
+    /// Syncs with a few members now, for at most `limit`, when this node holds neither a
+    /// revocation list nor a policy: before the network key signs new ones, which would
+    /// replace what the others hold. A machine the key was restored to starts out like that.
+    pub async fn catch_up(&self, limit: Duration) {
+        if self.revocations().is_none() && self.newest_policy().is_none() {
+            let _ = tokio::time::timeout(limit, self.sync_round()).await;
+        }
+    }
+
     /// Returns whether to try again soon: there was someone to sync with, but nobody
     /// could be reached.
     async fn sync_round(&self) -> bool {
