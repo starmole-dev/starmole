@@ -368,3 +368,14 @@ async fn denials_are_logged() {
         "{entries:?}"
     );
 }
+
+#[tokio::test]
+async fn reload_closes_connections_of_removed_peers() {
+    let (a, b) = pair("[]").await;
+    ipc::request(&a.socket, &ping("b", 1)).await.unwrap();
+
+    std::fs::write(b.dir.path().join("config.toml"), "").unwrap();
+    let response = ipc::request(&b.socket, &Request::Reload).await.unwrap();
+    assert_eq!(response, Response::Reloaded);
+    assert!(ipc::request(&a.socket, &ping("b", 2)).await.is_err());
+}

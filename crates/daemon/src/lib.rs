@@ -769,6 +769,8 @@ impl Inner {
             .expect("exchange config lock poisoned") = config.exchange.clone();
         let want_tun = self.tun.is_up() || config.tun.enable;
         *self.config.write().expect("config lock poisoned") = config;
+        // Machines whose `[[peer]]` entry is gone lose their open connections now.
+        self.certs_changed();
         if want_tun {
             self.tun_up().await?;
         }
