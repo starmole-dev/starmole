@@ -216,6 +216,27 @@ async fn invite_and_join() {
     );
     assert!(stdout.starts_with("reached "), "{stdout}");
 
+    // Nothing is wrong on either, and the node has no rules, so nobody may do anything.
+    for dir in [admin.path(), node.path()] {
+        let out = x_daemon(dir, &["doctor"]).await;
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "nothing wrong\n");
+    }
+    std::fs::write(
+        admin.path().join("config.toml"),
+        format!(
+            "[network]\nid = \"{net}\"\n[[allow]]\nfrom = [\"tag:server\"]\ncaps = [\"exec\"]\n"
+        ),
+    )
+    .unwrap();
+    assert!(x_daemon(admin.path(), &["reload"]).await.status.success());
+    let out = x_daemon(admin.path(), &["access"]).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with("work  "), "{stdout}");
+    assert!(
+        stdout.trim_end().ends_with("exec  (tags server)"),
+        "{stdout}"
+    );
+
     let out = x_daemon(node.path(), &["invite", "--name", "other"]).await;
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("isn't an issuer"));

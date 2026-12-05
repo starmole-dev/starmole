@@ -212,10 +212,12 @@ impl Inner {
         match self.sign_in(&helper).await {
             Ok(()) => {
                 tracing::info!("signed in with the credential helper");
+                self.renewal_failed(None);
                 Duration::ZERO
             }
             Err(e) => {
                 tracing::warn!("signing in with the credential helper failed: {e:#}");
+                self.renewal_failed(Some(format!("{e:#}")));
                 RETRY
             }
         }
@@ -229,10 +231,12 @@ impl Inner {
         match self.renew(network, chain).await {
             Ok(()) => {
                 tracing::info!("renewed certificate");
+                self.renewal_failed(None);
                 Duration::ZERO
             }
             Err(e) => {
                 tracing::warn!("certificate renewal failed: {e:#}");
+                self.renewal_failed(Some(format!("{e:#}")));
                 RETRY
             }
         }

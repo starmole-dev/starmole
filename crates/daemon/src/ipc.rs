@@ -72,6 +72,8 @@ pub enum Request {
     Resolve {
         peer: String,
     },
+    /// What each known machine may do on this node.
+    Access,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +113,7 @@ pub enum Response {
     Resolved {
         node: EndpointId,
     },
+    Access(Vec<Access>),
     Error(String),
 }
 
@@ -123,6 +126,22 @@ pub struct Status {
     pub tun: Option<TunStatus>,
     /// When the network requires sign-in and this node hasn't: the unix time it applies from.
     pub sign_in_due: Option<u64>,
+    /// What will stop this node working if left alone, one sentence each.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// What one machine may do on this node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Access {
+    /// From its certificate or `[[peer]]` entry.
+    pub name: String,
+    pub node: EndpointId,
+    pub tags: Vec<String>,
+    /// The person signed in on it, if any.
+    pub user: Option<String>,
+    /// `shell as alice`, `forward`, `service:backup` and so on.
+    pub caps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

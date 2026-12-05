@@ -11,6 +11,7 @@ mod enrollment;
 mod exchange;
 mod firewall;
 mod forwards;
+mod health;
 pub mod ipc;
 pub mod services;
 mod tun;
@@ -232,6 +233,8 @@ struct Inner {
     static_addrs: Option<MemoryLookup>,
     /// ALPNs anyone may use, member or not.
     open: Vec<&'static [u8]>,
+    /// Why renewing this node's certificate last failed, if it did.
+    renewal_error: Mutex<Option<String>>,
     /// Open connections on the socket, by the uid at the other end.
     ipc_clients: Mutex<HashMap<u32, usize>>,
     /// For handing to tasks that must not keep the daemon alive.
@@ -479,6 +482,7 @@ impl Builder {
             exchange_config,
             static_addrs,
             open,
+            renewal_error: Mutex::default(),
             ipc_clients: Mutex::default(),
             this: this.clone(),
         });
@@ -810,6 +814,7 @@ impl Inner {
                 self.issuer.take_signed(revocations, policy)?;
                 Ok(Response::Done)
             }
+            Request::Access => Ok(Response::Access(self.access())),
             Request::Resolve { peer } => Ok(Response::Resolved {
                 node: self.resolve(&peer)?,
             }),
@@ -1250,6 +1255,7 @@ impl Inner {
                     .unwrap_or_else(|| node.fmt_short().to_string())
             }),
             sign_in_due: self.sign_in_due(config.policy.follow),
+            warnings: self.warnings(&config),
         }
     }
 
@@ -1334,6 +1340,7 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
         | Request::Log { .. }
         | Request::Install { .. }
         | Request::WhyRefused { .. }
+        | Request::Access
         | Request::Publish { .. } => false,
     };
     looks_only

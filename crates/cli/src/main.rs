@@ -174,6 +174,11 @@ enum Command {
     Reload,
     /// Show peers and connection paths
     Status,
+    /// Check this machine for what will stop it working if left alone, like a certificate
+    /// that can't be renewed. Fails if it finds any, for scripts and monitoring
+    Doctor,
+    /// Show what each known machine may do on this one, by every rule that applies
+    Access,
     /// Show who connected and what they did, newest last
     Log {
         /// Only this peer, by name or node id
@@ -525,6 +530,8 @@ async fn cli() -> Result<()> {
             Ok(())
         }
         Command::Status => status(&socket).await,
+        Command::Doctor => doctor(&socket).await,
+        Command::Access => access(&socket).await,
         Command::Log { peer, since, limit } => {
             show_log(&socket, peer.as_deref(), since, limit).await
         }
@@ -1094,6 +1101,71 @@ fn sign_in_notice(from: u64, now: u64) -> String {
     format!("sign-in required from {when}: run `starmole login` before then")
 }
 
+/// Prints what will stop this machine working if left alone, and fails if there is any.
+async fn doctor(socket: &Path) -> Result<()> {
+    let Response::Status(status) = ipc::request(socket, &Request::Status).await? else {
+        bail!("unexpected response from daemon");
+    };
+    let mut problems = status.warnings;
+    if let Some(from) = status.sign_in_due {
+        problems.push(sign_in_notice(from, starmole_core::cert::now()));
+    }
+    problems.extend(status.forwards.iter().filter_map(|fwd| {
+        Some(format!(
+            "{} isn't listening: {}",
+            fwd.listen,
+            fwd.error.as_ref()?
+        ))
+    }));
+    if problems.is_empty() {
+        println!("nothing wrong");
+        return Ok(());
+    }
+    for problem in &problems {
+        println!("{}", printable(problem));
+    }
+    bail!("found {} to look at", problems.len())
+}
+
+/// Prints what each known machine may do on this one.
+async fn access(socket: &Path) -> Result<()> {
+    let Response::Access(access) = ipc::request(socket, &Request::Access).await? else {
+        bail!("unexpected response from daemon");
+    };
+    if access.is_empty() {
+        println!("no machine may do anything here");
+        return Ok(());
+    }
+    let width = access
+        .iter()
+        .map(|a| a.name.len())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    for entry in &access {
+        let who = [
+            (!entry.tags.is_empty()).then(|| format!("tags {}", entry.tags.join(", "))),
+            entry.user.as_ref().map(|user| format!("user {user}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; ");
+        println!(
+            "{:<width$}  {}  {}{}",
+            printable(&entry.name),
+            entry.node.fmt_short(),
+            printable(&entry.caps.join(", ")),
+            if who.is_empty() {
+                String::new()
+            } else {
+                format!("  ({})", printable(&who))
+            }
+        );
+    }
+    Ok(())
+}
+
 async fn status(socket: &Path) -> Result<()> {
     let Response::Status(status) = ipc::request(socket, &Request::Status).await? else {
         bail!("unexpected response from daemon");
@@ -1105,6 +1177,9 @@ async fn status(socket: &Path) -> Result<()> {
     }
     if let Some(from) = status.sign_in_due {
         println!("{}", sign_in_notice(from, starmole_core::cert::now()));
+    }
+    for warning in &status.warnings {
+        println!("warning: {}", printable(warning));
     }
     if status.peers.is_empty() {
         println!("no peers");

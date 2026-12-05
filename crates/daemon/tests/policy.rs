@@ -210,6 +210,14 @@ async fn a_daemon_with_only_the_network_key_doesnt_issue() {
     };
     let err = home.request(&Request::Invite(spec)).await.unwrap_err();
     assert!(err.to_string().contains("isn't an issuer"), "{err}");
+    let Response::Status(status) = home.request(&Request::Status).await.unwrap() else {
+        panic!("no status");
+    };
+    assert!(
+        status.warnings[0].contains("no issuer certificate"),
+        "{:?}",
+        status.warnings
+    );
 
     // What needs the key still works, signed on the CLI's side.
     admin(&home).await.require_sign_in(None).await.unwrap();

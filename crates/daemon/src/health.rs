@@ -1,0 +1,164 @@
+//! What `starmole status` and `starmole doctor` warn about, and who may do what here for
+//! `starmole access`: the states that end in machines dropping off the network days later
+//! when nobody looks.
+
+use std::collections::BTreeMap;
+
+use starmole_core::cert::{self, Cert, Chain, human};
+use starmole_core::config::Config;
+use starmole_core::identity::Credential;
+use starmole_core::policy::{Capability, Policy};
+
+use crate::Inner;
+use crate::ipc::Access;
+
+/// An issuer certificate with less than this left is warned about: only the network key can
+/// sign the next one, and that takes a person.
+const ISSUER_NOTICE: u64 = 30 * 24 * 60 * 60;
+
+impl Inner {
+    /// Remembers why renewing this node's certificate last failed, or that it worked.
+    pub(crate) fn renewal_failed(&self, error: Option<String>) {
+        *self.renewal_error.lock().expect("renewal lock poisoned") = error;
+    }
+
+    /// Everything about this node that will stop it working if left alone.
+    pub(crate) fn warnings(&self, config: &Config) -> Vec<String> {
+        let now = cert::now();
+        let mut warnings = Vec::new();
+        if config.network.id.is_some() {
+            warnings.extend(self.own_certificate_warning(now));
+        }
+        warnings.extend(self.issuer_warning(now));
+
+        let mut holders: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (node, identity) in self.policy.cache.members(now) {
+            if !identity.name.is_empty() {
+                holders
+                    .entry(identity.name)
+                    .or_default()
+                    .push(node.fmt_short().to_string());
+            }
+        }
+        for (name, mut nodes) in holders.into_iter().filter(|(_, nodes)| nodes.len() > 1) {
+            nodes.sort();
+            warnings.push(format!(
+                "{} machines hold the name {name} ({}), so rules for name:{name} match none of \
+                 them; revoke the one that shouldn't",
+                nodes.len(),
+                nodes.join(", ")
+            ));
+        }
+        warnings
+    }
+
+    fn own_certificate_warning(&self, now: u64) -> Option<String> {
+        let Some((_, credential)) = self.membership.own() else {
+            let saved = std::fs::read_to_string(self.dir.cert_file())
+                .ok()
+                .and_then(|text| Chain::from_text(&text).ok());
+            let behind =
+                saved.and_then(|chain| cert::clock_behind(chain.member.body.not_before, now));
+            return Some(match behind {
+                Some(behind) => format!("this machine's certificate doesn't count yet: {behind}"),
+                None => "this machine has no certificate that counts, so members turn it away; \
+                         `starmole cert show` says why"
+                    .into(),
+            });
+        };
+        let failed = self.renewal_error.lock().expect("renewal lock poisoned");
+        let error = failed.as_ref()?;
+        let not_after = match &credential {
+            Credential::Chain(chain) => chain.member.body.not_after,
+            Credential::Ssh(ssh) => ssh.valid_before(),
+        };
+        Some(format!(
+            "this machine's certificate runs out in {} and getting a new one failed: {error}",
+            human(not_after.saturating_sub(now))
+        ))
+    }
+
+    fn issuer_warning(&self, now: u64) -> Option<String> {
+        let path = self.dir.issuer_cert();
+        if !path.exists() {
+            return self.dir.network_key().exists().then(|| {
+                "this machine has the network key but no issuer certificate, so it can't invite \
+                 or renew; run: starmole net sign-issuer --any | starmole cert install -"
+                    .into()
+            });
+        }
+        if self.issuer.get().is_none() {
+            return Some(format!(
+                "{} is there but can't be used, so this machine isn't inviting or renewing; \
+                 the daemon's log says why",
+                path.display()
+            ));
+        }
+        let cert = Cert::from_issuer_text(&std::fs::read_to_string(&path).ok()?).ok()?;
+        let left = cert.body.not_after.saturating_sub(now);
+        (left < ISSUER_NOTICE).then(|| {
+            format!(
+                "this machine's issuer certificate runs out in {}; after that it can't invite \
+                 or renew. Sign a new one with `starmole net sign-issuer` where the network \
+                 key is",
+                human(left)
+            )
+        })
+    }
+
+    /// What each machine this node knows may do here, by its own rules, the signed ones it
+    /// takes and its `[[peer]]` entries. Machines that may do nothing are left out.
+    pub(crate) fn access(&self) -> Vec<Access> {
+        let config = self.config.read().expect("config lock poisoned");
+        let me = self.endpoint.id();
+        let members = self.policy.cache.members(cert::now());
+        let peers = config
+            .peers
+            .iter()
+            .filter(|peer| !members.iter().any(|(node, _)| *node == peer.node))
+            .map(|peer| (peer.node, peer.name.clone(), Vec::new(), None));
+        let mut access: Vec<Access> = members
+            .iter()
+            .map(|(node, identity)| {
+                let (name, tags) = (identity.name.clone(), identity.tags.clone());
+                (*node, name, tags, identity.user.clone())
+            })
+            .chain(peers)
+            .filter(|(node, ..)| *node != me)
+            .filter_map(|(node, name, tags, user)| {
+                let may = |cap: &Capability| self.policy.authorize(&node, cap);
+                let session = |label: &str, cap: Capability| {
+                    may(&cap).then(|| match self.policy.users(&node, &cap) {
+                        users if users.is_empty() => label.to_string(),
+                        users => format!("{label} as {}", users.join(", ")),
+                    })
+                };
+                let caps: Vec<String> = [
+                    session("shell", Capability::Shell),
+                    session("exec", Capability::Exec),
+                    may(&Capability::AnyForward).then(|| "forward".to_string()),
+                    may(&Capability::Tun).then(|| "tun".to_string()),
+                ]
+                .into_iter()
+                .flatten()
+                .chain(
+                    config
+                        .services
+                        .keys()
+                        .filter(|service| may(&Capability::Service((*service).clone())))
+                        .map(|service| format!("service:{service}")),
+                )
+                .collect();
+                (!caps.is_empty()).then_some(Access {
+                    name,
+                    node,
+                    tags,
+                    user,
+                    caps,
+                })
+            })
+            .collect();
+        access.sort_by(|a, b| (&a.name, a.node).cmp(&(&b.name, b.node)));
+        access
+    }
+}
