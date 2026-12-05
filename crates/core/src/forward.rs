@@ -84,12 +84,40 @@ pub enum ExposeRule {
 }
 
 impl ExposeRule {
+    /// Whether peers may reach `addr`. IPv4-mapped IPv6 addresses count as the IPv4 address.
+    /// Loopback, link-local (cloud metadata services live there), unspecified and multicast
+    /// addresses are only reached by a rule inside their range, so `0.0.0.0/0` doesn't open
+    /// this machine's own services.
     pub fn allows(&self, addr: &SocketAddr) -> bool {
+        let ip = addr.ip().to_canonical();
         match self {
-            ExposeRule::Socket(socket) => socket == addr,
-            ExposeRule::Net(net) => net.contains(&addr.ip()),
+            ExposeRule::Socket(socket) => {
+                socket.ip().to_canonical() == ip && socket.port() == addr.port()
+            }
+            ExposeRule::Net(net) => {
+                net.contains(&ip) && special_range(ip).is_none_or(|range| range.contains(net))
+            }
         }
     }
+}
+
+/// The range of addresses that aren't somewhere else on the network, if `ip` is in one.
+fn special_range(ip: IpAddr) -> Option<IpNet> {
+    const RANGES: [&str; 9] = [
+        "0.0.0.0/8",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "224.0.0.0/4",
+        "255.255.255.255/32",
+        "::/128",
+        "::1/128",
+        "fe80::/10",
+        "ff00::/8",
+    ];
+    RANGES
+        .iter()
+        .map(|range| range.parse::<IpNet>().expect("valid range"))
+        .find(|range| range.contains(&ip))
 }
 
 impl FromStr for ExposeRule {
@@ -246,6 +274,47 @@ mod tests {
         let v6: ExposeRule = "fd00::/8".parse().unwrap();
         assert!(v6.allows(&addr("[fd12::1]:443")));
         assert!(!v6.allows(&addr("127.0.0.1:443")));
+    }
+
+    #[test]
+    fn wide_rules_leave_out_this_machine_and_link_local() {
+        let v4: ExposeRule = "0.0.0.0/0".parse().unwrap();
+        let v6: ExposeRule = "::/0".parse().unwrap();
+        assert!(v4.allows(&addr("93.184.215.14:443")));
+        assert!(v4.allows(&addr("192.168.1.10:22")));
+        for local in [
+            "127.0.0.1:22",
+            "169.254.169.254:80",
+            "0.0.0.0:22",
+            "224.0.0.1:80",
+        ] {
+            assert!(!v4.allows(&addr(local)), "{local}");
+        }
+        assert!(v6.allows(&addr("[2001:db8::1]:443")));
+        for local in ["[::1]:22", "[fe80::1]:22", "[::]:22"] {
+            assert!(!v6.allows(&addr(local)), "{local}");
+        }
+    }
+
+    #[test]
+    fn mapped_addresses_count_as_ipv4() {
+        let wide: ExposeRule = "::/0".parse().unwrap();
+        assert!(!wide.allows(&addr("[::ffff:127.0.0.1]:22")));
+        assert!(!wide.allows(&addr("[::ffff:192.168.1.10]:22")));
+        let lan: ExposeRule = "192.168.1.0/24".parse().unwrap();
+        assert!(lan.allows(&addr("[::ffff:192.168.1.10]:22")));
+        let socket: ExposeRule = "127.0.0.1:8250".parse().unwrap();
+        assert!(socket.allows(&addr("[::ffff:127.0.0.1]:8250")));
+    }
+
+    #[test]
+    fn rules_inside_a_local_range_reach_it() {
+        let loopback: ExposeRule = "127.0.0.0/8".parse().unwrap();
+        assert!(loopback.allows(&addr("127.0.0.1:22")));
+        let metadata: ExposeRule = "169.254.169.254".parse().unwrap();
+        assert!(metadata.allows(&addr("169.254.169.254:80")));
+        let v6: ExposeRule = "::1".parse().unwrap();
+        assert!(v6.allows(&addr("[::1]:22")));
     }
 
     #[test]

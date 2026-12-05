@@ -287,7 +287,9 @@ socks = "1080"             # like ssh -D 1080
 
 `starmole id` on the target prints its node id. The target has to allow `forward` for this
 machine and expose the destinations; for a SOCKS proxy that reaches anything the target
-can, that's `forward = ["0.0.0.0/0", "::/0"]` in its `[expose]`.
+can, that's `forward = ["0.0.0.0/0", "::/0"]` in its `[expose]`. Those leave out the target
+itself (`127.0.0.1`, `::1`) and link-local addresses, where cloud metadata services answer;
+list them on their own, like `"127.0.0.1:8250"`, to reach them.
 
 If an ssh session already holds those ports (`LocalForward` lines), `starmole status` lists the
 forwards as not listening. Close the session, or drop the lines from your ssh config, and

@@ -43,9 +43,9 @@ from = ["tag:admin"]
 caps = ["shell", "exec", "forward", "tun"]
 as = ["alice"]
 
-# What forwards and SOCKS may reach from here: anything, like ssh -D.
+# What forwards and SOCKS may reach from here: anything, like ssh -D, and its own services.
 [expose]
-forward = ["0.0.0.0/0", "::/0"]
+forward = ["0.0.0.0/0", "::/0", "127.0.0.0/8"]
 "#;
 
 const MAC: &str = r#"

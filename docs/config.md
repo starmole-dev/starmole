@@ -69,7 +69,7 @@ What peers may reach through this machine.
 
 | Key | What |
 |---|---|
-| `forward` | Destinations for forwards and SOCKS from peers with the `forward` cap: `ADDR:PORT` for one port, or an address or CIDR for any port. Names aren't allowed here; the rules match the addresses names resolve to. Empty means nothing. |
+| `forward` | Destinations for forwards and SOCKS from peers with the `forward` cap: `ADDR:PORT` for one port, or an address or CIDR for any port. Names aren't allowed here; the rules match the addresses names resolve to. Loopback and link-local addresses only match a rule inside their range, so `0.0.0.0/0` doesn't reach `127.0.0.1` or `169.254.169.254`. Empty means nothing. |
 | `routes` | Subnets behind this machine that peers with the `tun` cap may reach over the tun device. Others only route them here if this machine's certificate has them (`--route`). This machine has to forward, and usually masquerade, for them. |
 
 ## `[tun]`
