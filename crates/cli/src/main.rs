@@ -1040,13 +1040,7 @@ async fn show_log(
 }
 
 fn local_time(unix: u64) -> String {
-    chrono::DateTime::from_timestamp(unix as i64, 0)
-        .map(|t| {
-            t.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_else(|| unix.to_string())
+    certs::format_local(unix, "%Y-%m-%d %H:%M:%S")
 }
 
 /// `text` with control characters replaced, for names that come from certificates.

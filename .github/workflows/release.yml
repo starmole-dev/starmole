@@ -136,17 +136,26 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # Attestations: signed statements, tied to this workflow run, of what was built.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum starmole-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/starmole-*.tar.gz
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          sha256sum starmole-*.tar.gz > SHA256SUMS
-          cat SHA256SUMS
           gh release create "$GITHUB_REF_NAME" starmole-*.tar.gz SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --title "starmole ${GITHUB_REF_NAME#v}" --generate-notes

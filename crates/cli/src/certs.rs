@@ -323,10 +323,17 @@ pub async fn show_rules(socket: &Path, request: Request) -> Result<()> {
 
 /// Unix time as local date and time, to the minute.
 pub(crate) fn local_time(unix: u64) -> String {
-    chrono::DateTime::from_timestamp(unix as i64, 0)
+    format_local(unix, "%Y-%m-%d %H:%M")
+}
+
+/// Unix time in this machine's time zone, formatted with `format` (strftime).
+pub(crate) fn format_local(unix: u64, format: &str) -> String {
+    i64::try_from(unix)
+        .ok()
+        .and_then(|unix| jiff::Timestamp::from_second(unix).ok())
         .map(|t| {
-            t.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
+            t.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime(format)
                 .to_string()
         })
         .unwrap_or_else(|| unix.to_string())
@@ -334,20 +341,22 @@ pub(crate) fn local_time(unix: u64) -> String {
 
 /// `2026-12-01` (local midnight) or an RFC 3339 time, as unix time.
 pub(crate) fn parse_time(text: &str) -> Result<u64> {
-    use chrono::TimeZone;
-    let time = match chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d") {
-        Ok(date) => chrono::Local
-            .from_local_datetime(&date.and_time(chrono::NaiveTime::MIN))
-            .earliest()
-            .context("that date has no midnight here")?
-            .timestamp(),
-        Err(_) => chrono::DateTime::parse_from_rfc3339(text)
+    // A time first: a date parses from one too, dropping the time. A bare date is 10 long.
+    let time = match text.parse::<jiff::Timestamp>() {
+        Ok(time) => time.as_second(),
+        Err(_) => Some(text)
+            .filter(|text| text.len() == 10)
+            .context("not a date")
+            .and_then(|text| Ok(text.parse::<jiff::civil::Date>()?))
             .with_context(|| {
                 format!(
                     "{text:?} isn't a date like 2026-12-01 or a time like 2026-12-01T09:00:00+01:00"
                 )
             })?
-            .timestamp(),
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .context("that date has no start here")?
+            .timestamp()
+            .as_second(),
     };
     u64::try_from(time).context("that's before 1970")
 }
@@ -692,7 +701,13 @@ mod tests {
             midnight.abs_diff(1_796_083_200) <= 14 * 3_600,
             "local midnight: {midnight}"
         );
-        for bad in ["", "tomorrow", "2026-13-01", "1969-01-01T00:00:00Z"] {
+        for bad in [
+            "",
+            "tomorrow",
+            "2026-13-01",
+            "1969-01-01T00:00:00Z",
+            "2026-12-01T09:00:00",
+        ] {
             assert!(parse_time(bad).is_err(), "{bad:?}");
         }
     }

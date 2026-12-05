@@ -22,6 +22,13 @@ Swap in `aarch64-linux` or `macos` for other machines (on a Mac, check with
 `shasum -a 256 --ignore-missing -c SHA256SUMS`). Each tarball also holds `starmole-ssh` and
 the systemd and launchd files used further down.
 
+The checksums only catch a broken download. To check a tarball was built by starmole's release
+workflow from its source, with the GitHub CLI:
+
+```bash
+gh attestation verify starmole-x86_64-linux.tar.gz --repo starmole-dev/starmole
+```
+
 To build it yourself instead, with Rust 1.91 or later:
 
 ```bash
