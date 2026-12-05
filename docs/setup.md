@@ -827,6 +827,8 @@ runs as its own unit.
 A machine shows its certificate before others let it in. Releases from before December 2026
 only did that for machines they didn't know yet, so until every machine is upgraded, an older
 one can be turned away by a newer one for a few minutes, until the newer one syncs with it.
+Older and newer machines also don't sync with each other (`certsync/6` replaced `certsync/5`),
+so upgrade every machine before relying on new members or revocations reaching them.
 
 Upgrade one machine first and check it still reaches the others before doing the rest.
 

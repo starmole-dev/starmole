@@ -1,16 +1,18 @@
 //! Membership by credential: peers swap credentials (certificate chains, or SSH
 //! certificates from a trusted CA) on first contact (`starmole/cert/2`), and members keep
 //! each other up to date on every credential and the revocation list
-//! (`starmole/certsync/5`). What a node knows is saved, so names and access survive
+//! (`starmole/certsync/6`). What a node knows is saved, so names and access survive
 //! restarts.
 //!
 //! In `starmole/cert/2` the asker sends its network id and credential. The responder
 //! verifies it against the connection's peer, remembers it, and answers with its own. A
 //! node without a valid credential learns nothing about the responder.
 //!
-//! In `starmole/certsync/5` the asker sends a digest of what it knows. If the responder's
-//! digest matches, it says so and they're done; otherwise the asker sends everything it
-//! knows and the responder answers with the same.
+//! In `starmole/certsync/6` the asker sends a digest of what it knows. If the responder's
+//! digest matches, it says so and they're done. Otherwise each side sends its revocation
+//! list and network policy, which the other takes right away, then a fingerprint of every
+//! credential it holds, and then only the credentials the other lacks, in frames of a
+//! bounded size. The responder takes what it gets before it answers.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -19,9 +21,10 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use iroh::endpoint::Connection;
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -38,7 +41,7 @@ use crate::sshcert::SshCa;
 
 pub const ALPN: &[u8] = b"starmole/cert/2";
 /// Members swapping every credential they hold and their revocation list.
-pub const SYNC_ALPN: &[u8] = b"starmole/certsync/5";
+pub const SYNC_ALPN: &[u8] = b"starmole/certsync/6";
 
 /// A peer's reason for not taking this node's credential.
 #[derive(Debug, thiserror::Error)]
@@ -56,8 +59,12 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(300);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 /// Members synced with per round.
 const SYNC_FANOUT: usize = 3;
-/// Credentials taken from one sync message; more are ignored.
-const MAX_CREDENTIALS: usize = 1024;
+/// Credentials taken from one sync, or loaded from disk; a peer sending more is cut off.
+const MAX_CREDENTIALS: usize = 16_384;
+/// Limit for a whole sync once both sides know they differ.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+/// Rough size of each frame of fingerprints or credentials in a sync.
+const CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Hello {
@@ -69,6 +76,10 @@ struct Hello {
 enum Reply {
     Credential(Box<Credential>),
     Refused(String),
+}
+
+fn encode<T: Serialize>(value: &T) -> Vec<u8> {
+    postcard::to_stdvec(value).expect("known credentials always serialize")
 }
 
 /// What a node knows about its network: sent in a sync, and saved to disk.
@@ -83,9 +94,6 @@ struct Known {
 impl Known {
     /// The same for two nodes that know the same, whatever order they hold it in.
     fn digest(&self) -> [u8; 32] {
-        fn encode<T: Serialize>(value: &T) -> Vec<u8> {
-            postcard::to_stdvec(value).expect("known credentials always serialize")
-        }
         let mut credentials: Vec<Vec<u8>> = self.credentials.iter().map(encode).collect();
         credentials.sort_unstable();
         let mut hasher = blake3::Hasher::new();
@@ -97,6 +105,90 @@ impl Known {
             hasher.update(credential);
         }
         *hasher.finalize().as_bytes()
+    }
+
+    fn head(&self) -> Head {
+        Head {
+            revocations: self.revocations.clone(),
+            policy: self.policy.clone(),
+        }
+    }
+
+    fn fingerprints(&self) -> impl Iterator<Item = Fingerprint> + '_ {
+        self.credentials.iter().map(fingerprint)
+    }
+
+    /// The credentials whose fingerprints aren't in `theirs`.
+    fn missing_from<'a>(
+        &'a self,
+        theirs: &'a HashSet<Fingerprint>,
+    ) -> impl Iterator<Item = &'a Credential> + 'a {
+        self.credentials
+            .iter()
+            .filter(|credential| !theirs.contains(&fingerprint(credential)))
+    }
+}
+
+/// What a sync sends before any credentials, so it takes effect even when they don't arrive.
+#[derive(Debug, Serialize, Deserialize)]
+struct Head {
+    revocations: Option<RevocationList>,
+    policy: Option<NetworkPolicy>,
+}
+
+/// Names a credential in a sync, to tell which ones the other side lacks.
+type Fingerprint = [u8; 16];
+
+fn fingerprint(credential: &Credential) -> Fingerprint {
+    let hash = blake3::hash(&encode(credential));
+    let mut fingerprint = [0; 16];
+    fingerprint.copy_from_slice(&hash.as_bytes()[..16]);
+    fingerprint
+}
+
+/// Sends `items` in frames of about [`CHUNK_BYTES`], then an empty one.
+async fn send_chunks<T: Serialize>(
+    send: &mut SendStream,
+    items: impl IntoIterator<Item = T>,
+) -> Result<()> {
+    let mut chunk = Vec::new();
+    let mut size = 0;
+    for item in items {
+        let len = postcard::to_stdvec(&item)?.len();
+        if size + len > CHUNK_BYTES && !chunk.is_empty() {
+            write_frame(send, &chunk).await?;
+            chunk.clear();
+            size = 0;
+        }
+        chunk.push(item);
+        size += len;
+    }
+    if !chunk.is_empty() {
+        write_frame(send, &chunk).await?;
+    }
+    write_frame(send, &Vec::<T>::new()).await?;
+    Ok(())
+}
+
+/// Reads what [`send_chunks`] sent, passing each frame to `take`. Fails once the peer sent
+/// more than [`MAX_CREDENTIALS`] items.
+async fn recv_chunks<T: DeserializeOwned>(
+    recv: &mut RecvStream,
+    mut take: impl FnMut(Vec<T>),
+) -> Result<()> {
+    let mut total = 0;
+    loop {
+        let chunk: Vec<T> = read_frame(recv)
+            .await?
+            .context("peer closed in the middle of a sync")?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        total += chunk.len();
+        if total > MAX_CREDENTIALS {
+            bail!("peer sent more than {MAX_CREDENTIALS} credentials");
+        }
+        take(chunk);
     }
 }
 
@@ -511,38 +603,49 @@ impl Membership {
         if !self.introduced(&peer) {
             self.check(peer).await?;
         }
-        let swap = async {
-            let conn = self.0.endpoint.connect(peer, SYNC_ALPN).await?;
-            let (mut send, mut recv) = conn.open_bi().await?;
-            write_frame(&mut send, &offer).await?;
-            let answer: Answer = read_frame(&mut recv)
-                .await?
-                .context("peer closed without answering")?;
-            let theirs = match answer {
-                Answer::Same => None,
-                Answer::Differs => {
-                    write_frame(&mut send, &ours).await?;
-                    send.finish()?;
-                    let theirs: Known = read_frame(&mut recv)
-                        .await?
-                        .context("peer closed without replying")?;
-                    Some(theirs)
-                }
-            };
-            conn.close(0u32.into(), b"done");
-            anyhow::Ok(theirs)
-        };
-        let theirs = tokio::time::timeout(TIMEOUT, swap)
+        let conn = tokio::time::timeout(TIMEOUT, self.0.endpoint.connect(peer, SYNC_ALPN))
             .await
             .map_err(|_| anyhow::anyhow!("timed out"))??;
-        let Some(theirs) = theirs else {
-            return Ok(Synced::Same);
+        let swap = async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            write_frame(&mut send, &offer).await?;
+            let answer: Answer = tokio::time::timeout(TIMEOUT, read_frame(&mut recv))
+                .await
+                .map_err(|_| anyhow::anyhow!("timed out"))??
+                .context("peer closed without answering")?;
+            if let Answer::Same = answer {
+                return Ok(Synced::Same);
+            }
+            write_frame(&mut send, &ours.head()).await?;
+            send_chunks(&mut send, ours.fingerprints()).await?;
+            let head: Head = read_frame(&mut recv)
+                .await?
+                .context("peer closed without replying")?;
+            self.take(ours.network, Some(head), Vec::new());
+            let mut theirs = HashSet::new();
+            recv_chunks(&mut recv, |chunk: Vec<Fingerprint>| theirs.extend(chunk)).await?;
+            recv_chunks(&mut recv, |chunk| self.take(ours.network, None, chunk)).await?;
+            send_chunks(&mut send, ours.missing_from(&theirs)).await?;
+            send.finish()?;
+            send.stopped().await?;
+            anyhow::Ok(Synced::Swapped)
         };
-        if theirs.network != ours.network {
-            bail!("peer is in another network");
-        }
-        self.merge(theirs);
-        Ok(Synced::Swapped)
+        let synced = tokio::time::timeout(SYNC_TIMEOUT, swap)
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out"))?;
+        conn.close(0u32.into(), b"done");
+        synced
+    }
+
+    /// Takes what a peer sent in a sync: its revocation list and policy, or credentials.
+    fn take(&self, network: NetworkId, head: Option<Head>, credentials: Vec<Credential>) {
+        let (revocations, policy) = head.map_or((None, None), |h| (h.revocations, h.policy));
+        self.merge(Known {
+            network,
+            credentials,
+            revocations,
+            policy,
+        });
     }
 
     /// Returns whether to try again soon: there was someone to sync with, but nobody
@@ -820,18 +923,23 @@ impl Membership {
             return Ok(());
         }
         write_frame(&mut send, &Answer::Differs).await?;
-        let theirs: Known = tokio::time::timeout(TIMEOUT, read_frame(&mut recv))
+        let swap = async {
+            let head: Head = read_frame(&mut recv)
+                .await?
+                .context("peer closed without syncing")?;
+            self.take(ours.network, Some(head), Vec::new());
+            let mut theirs = HashSet::new();
+            recv_chunks(&mut recv, |chunk: Vec<Fingerprint>| theirs.extend(chunk)).await?;
+            write_frame(&mut send, &ours.head()).await?;
+            send_chunks(&mut send, ours.fingerprints()).await?;
+            send_chunks(&mut send, ours.missing_from(&theirs)).await?;
+            recv_chunks(&mut recv, |chunk| self.take(ours.network, None, chunk)).await?;
+            send.finish()?;
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(SYNC_TIMEOUT, swap)
             .await
-            .context("timed out waiting for sync")??
-            .context("peer closed without syncing")?;
-        if theirs.network != ours.network {
-            bail!("peer is in another network");
-        }
-        write_frame(&mut send, &ours).await?;
-        send.finish()?;
-        self.merge(theirs);
-        send.stopped().await?;
-        Ok(())
+            .context("timed out waiting for sync")?
     }
 }
 
@@ -912,7 +1020,7 @@ impl ProtocolHandler for Membership {
     }
 }
 
-/// Serves `starmole/certsync/5`. Guard it: only members should sync.
+/// Serves `starmole/certsync/6`. Guard it: only members should sync.
 #[derive(Debug, Clone)]
 pub struct SyncHandler(pub Membership);
 
@@ -1136,6 +1244,39 @@ mod tests {
             ..known(vec![ca, cb], None)
         };
         assert_ne!(digest, other.digest());
+    }
+
+    #[tokio::test]
+    async fn sync_carries_more_credentials_than_fit_in_one_frame() {
+        let (net, dir) = (Net::new(), tempfile::tempdir().unwrap());
+        let home = Node::start(&net, &dir, "home").await;
+        let work = Node::start(&net, &dir, "work").await;
+        work.reach(&home);
+        let many: Vec<Credential> = (0..6_000)
+            .map(|i| Credential::Chain(net.chain(&SecretKey::generate(), &format!("node-{i}"))))
+            .collect();
+        let size: usize = many
+            .iter()
+            .map(|c| postcard::to_stdvec(c).unwrap().len())
+            .sum();
+        assert!(
+            size > crate::framing::MAX_FRAME,
+            "{size} bytes fit in one frame"
+        );
+        for chunk in many.chunks(1_000) {
+            home.membership.take(net.id, None, chunk.to_vec());
+        }
+
+        assert_eq!(
+            work.membership.sync_with(home.id()).await.unwrap(),
+            Synced::Swapped
+        );
+        assert_eq!(work.membership.0.certs.credentials().len(), 6_001);
+        // Home learned work's from the same sync, so they know the same now.
+        assert_eq!(
+            work.membership.sync_with(home.id()).await.unwrap(),
+            Synced::Same
+        );
     }
 
     #[tokio::test]

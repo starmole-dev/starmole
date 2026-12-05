@@ -73,7 +73,7 @@ and when each was last connected.
 Each feature is a separate QUIC protocol (ALPN) on the same connection machinery:
 `starmole/shell/1`, `starmole/exec/1`, `starmole/fwd/1`, `starmole/tun/1` and
 `starmole/svc/1` for services, plus `starmole/echo/0` for `starmole ping`. Members also
-speak `starmole/cert/2` and `starmole/certsync/5` to learn each other's certificates.
+speak `starmole/cert/2` and `starmole/certsync/6` to learn each other's certificates.
 Two protocols are open to machines that aren't members yet: `starmole/enroll/1` for
 redeeming an invite, and `starmole/exchange/1` for signing in at an auth service.
 
@@ -115,17 +115,20 @@ checks out. Machines only show their certificate unasked to a machine they chose
 to, and turn away connections from machines whose certificate they haven't seen, so a
 stranger learns nothing.
 
-Members also keep each other up to date over `starmole/certsync/5`: every few minutes each
+Members also keep each other up to date over `starmole/certsync/6`: every few minutes each
 daemon syncs with a few other members. It first sends a hash of everything it knows (all
 certificates and the revocation list). If the other side has the same hash, that's it,
-which is what happens most rounds. Otherwise they swap everything. So a machine knows the
-node ids, names and tun addresses of members it has never talked to, and keeps knowing them
-across restarts, since it saves what it learned to `~/.config/starmole/peers`. A machine
-that knows no other members yet, such as a fresh one or one that lost that file, syncs with
-its issuer (`[network] issuer`) first. Every member does the same, so the issuer soon knows
-everyone. Whenever a machine learns about a new member it syncs again right away, so a
-new machine reaches everyone in seconds. If nobody answers, as when a laptop starts before
-its network is up, it tries again after a second, then two, and so on up to a minute.
+which is what happens most rounds. Otherwise each side sends its revocation list first, so
+a revocation spreads even when the rest doesn't get through, then a short fingerprint of
+every certificate it holds, and then only the certificates the other side lacks, up to
+16,384. So a machine knows the node ids, names and tun addresses of members it has never
+talked to, and keeps knowing them across restarts, since it saves what it learned to
+`~/.config/starmole/peers`. A machine that knows no other members yet, such as a fresh one
+or one that lost that file, syncs with its issuer (`[network] issuer`) first. Every member
+does the same, so the issuer soon knows everyone. Whenever a machine learns about a new
+member it syncs again right away, so a new machine reaches everyone in seconds. If nobody
+answers, as when a laptop starts before its network is up, it tries again after a second,
+then two, and so on up to a minute.
 
 When a sync brings a newer certificate for a machine, it replaces the one held only if the
 same issuer or the network key signed it. Otherwise a delegated issuer could sign a fresh
