@@ -613,3 +613,35 @@ async fn peers_can_change_while_running() {
     a.engine.set_peers(vec![b_peer.clone()]);
     assert_eq!(a.routes.lock().unwrap().len(), events);
 }
+
+#[tokio::test]
+async fn a_peer_claiming_this_machines_ipv4_isnt_routed_to() {
+    let (a, b) = pair(Setup::default()).await;
+    let b_id = b.router.endpoint().id();
+    let a_v4 = IpNet::from(IpAddr::V4(a.ipv4));
+    a.engine
+        .set_peers(vec![peer(b_id, b.overlay, Some(a.ipv4), &[])]);
+    let routes = a.engine.routes();
+    assert!(!routes.contains(&(a_v4, b_id)), "{routes:?}");
+    assert!(routes.contains(&(IpNet::from(IpAddr::V6(b.overlay)), b_id)));
+}
+
+#[tokio::test]
+async fn an_ipv4_two_peers_claim_goes_to_neither() {
+    let (a, b) = pair(Setup::default()).await;
+    let b_id = b.router.endpoint().id();
+    let other = SecretKey::generate().public();
+    let shared: Ipv4Addr = "100.64.0.9".parse().unwrap();
+    let other_overlay: Ipv6Addr = "fd00::9".parse().unwrap();
+    a.engine.set_peers(vec![
+        peer(b_id, b.overlay, Some(shared), &[]),
+        peer(other, other_overlay, Some(shared), &[]),
+    ]);
+    let shared_net = IpNet::from(IpAddr::V4(shared));
+    assert!(a.engine.routes().iter().all(|(net, _)| *net != shared_net));
+
+    // Once one of them lets go of it, the other gets it.
+    a.engine
+        .set_peers(vec![peer(b_id, b.overlay, Some(shared), &[])]);
+    assert!(a.engine.routes().contains(&(shared_net, b_id)));
+}

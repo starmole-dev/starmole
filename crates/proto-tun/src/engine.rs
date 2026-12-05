@@ -323,12 +323,43 @@ impl Engine {
     /// connections of peers that may no longer use it.
     pub fn set_peers(&self, peers: Vec<Peer>) {
         let policy = &self.config.policy;
-        let hosts: Vec<(IpNet, EndpointId)> = peers
+        let allowed: Vec<&Peer> = peers
             .iter()
             .filter(|p| policy.authorize(&p.id, &Capability::Tun))
+            .collect();
+        // An IPv4 address two peers claim, or one this machine has, goes to nobody, whatever
+        // the policy allows: routing it to either would let one take the other's traffic and
+        // send as it. `None` marks an address with more than one claimant.
+        let mut owners: HashMap<Ipv4Addr, Option<EndpointId>> = self
+            .config
+            .ipv4
+            .map(|own| (own, None))
+            .into_iter()
+            .collect();
+        for p in &peers {
+            if let Some(ipv4) = p.ipv4 {
+                owners
+                    .entry(ipv4)
+                    .and_modify(|owner| {
+                        if *owner != Some(p.id) {
+                            *owner = None;
+                        }
+                    })
+                    .or_insert(Some(p.id));
+            }
+        }
+        let hosts: Vec<(IpNet, EndpointId)> = allowed
+            .iter()
             .flat_map(|p| {
+                let ipv4 = p.ipv4.filter(|ipv4| {
+                    let unique = owners[ipv4] == Some(p.id);
+                    if !unique {
+                        tracing::warn!(peer = %p.id.fmt_short(), %ipv4, "ipv4 claimed twice, not routed");
+                    }
+                    unique
+                });
                 std::iter::once(IpAddr::V6(p.overlay))
-                    .chain(p.ipv4.map(IpAddr::V4))
+                    .chain(ipv4.map(IpAddr::V4))
                     .map(move |ip| (IpNet::from(ip), p.id))
             })
             .collect();
