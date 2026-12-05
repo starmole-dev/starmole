@@ -31,9 +31,9 @@ pub const ALPN: &[u8] = b"starmole/enroll/1";
 const TOKEN_PREFIX: &str = "starmole1:";
 /// Limit for a whole request, dial included.
 const TIMEOUT: Duration = Duration::from_secs(15);
-/// How long a revocation of a node with no record here lasts: longer than any cert
-/// for it should.
-const UNRECORDED_REVOCATION: u64 = 366 * 24 * 60 * 60;
+/// When a revoked key comes off the list: never. Certificates for it can come from any
+/// issuer and last any length, so nothing here knows when the last one has run out.
+const NEVER: u64 = u64::MAX;
 
 /// The token `starmole invite` prints and `starmole join` takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,7 +378,7 @@ impl Issuer {
             bail!("{name} was taken meanwhile");
         }
         if let Some(holder) = state.issued.get(name).filter(|holder| holder.node != node) {
-            let (old, until) = (holder.node, holder.not_after);
+            let old = holder.node;
             if self.issuer_cert.is_some() {
                 tracing::warn!(
                     "{name} moved to {}; the old node's certificate stays valid until it \
@@ -387,7 +387,7 @@ impl Issuer {
                 );
             } else {
                 self.revise(&mut state, now, |entries| {
-                    entries.push((Revoked::Key(old), until));
+                    entries.push((Revoked::Key(old), NEVER));
                 })?;
             }
         }
@@ -472,25 +472,41 @@ impl Issuer {
         }
         let mut state = self.lock();
         let name = state.find(name_or_node).map(|(name, _)| name.clone());
-        // A node another issuer certified isn't on record here; revoke its key for as
-        // long as any cert for it could last.
-        let (node, until) = match name {
-            Some(name) => {
-                let issued = state.issued.remove(&name).expect("found above");
-                (issued.node, issued.not_after)
-            }
-            None => {
-                let node: EndpointId = name_or_node.parse().map_err(|_| {
-                    anyhow!("{name_or_node:?} is neither a name on record nor a node id")
-                })?;
-                (node, now.saturating_add(UNRECORDED_REVOCATION))
-            }
+        // A node another issuer certified isn't on record here.
+        let node = match name {
+            Some(name) => state.issued.remove(&name).expect("found above").node,
+            None => name_or_node.parse().map_err(|_| {
+                anyhow!("{name_or_node:?} is neither a name on record nor a node id")
+            })?,
         };
         self.revise(&mut state, now, |entries| {
-            entries.push((Revoked::Key(node), until));
+            entries.retain(|(revoked, _)| *revoked != Revoked::Key(node));
+            entries.push((Revoked::Key(node), NEVER));
         })?;
         self.save(&state)?;
         Ok(node)
+    }
+
+    /// Takes `node`'s key off the revocation list, so it can be certified again. What it
+    /// held before counts again too, if it hasn't expired. Needs the network key.
+    pub fn unrevoke(&self, node: EndpointId, now: u64) -> Result<()> {
+        if self.issuer_cert.is_some() {
+            bail!("this needs the network key: run it on the node that holds it");
+        }
+        let mut state = self.lock();
+        let revoked = state.revocations.as_ref().is_some_and(|list| {
+            list.body
+                .entries
+                .iter()
+                .any(|(revoked, _)| *revoked == Revoked::Key(node))
+        });
+        if !revoked {
+            bail!("{node} isn't revoked");
+        }
+        self.revise(&mut state, now, |entries| {
+            entries.retain(|(revoked, _)| *revoked != Revoked::Key(node));
+        })?;
+        self.save(&state)
     }
 
     /// Makes `node` an auth service for proofs of `kinds`, signing it an issuer certificate
@@ -1157,7 +1173,7 @@ mod tests {
         let replaced = issuer.renew(n, &first, None, 2 * DAY).unwrap_err();
         assert!(replaced.to_string().contains("revoked"), "{replaced}");
         let list = issuer.revocations().unwrap();
-        assert_eq!(list.body.entries, [(Revoked::Key(n), 30 * DAY)]);
+        assert_eq!(list.body.entries, [(Revoked::Key(n), NEVER)]);
     }
 
     #[test]
@@ -1232,7 +1248,7 @@ mod tests {
     }
 
     #[test]
-    fn rejoining_lifts_a_revocation_and_old_entries_expire() {
+    fn rejoining_lifts_a_revocation_and_revoked_keys_stay_listed() {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
         let (n, m) = (node(), node());
@@ -1245,16 +1261,25 @@ mod tests {
         assert_eq!(list.body.serial, 2);
         assert!(list.body.entries.is_empty());
 
-        // Once its certs have expired, a revoked key drops off the next list.
+        // A revoked key stays on the list however long ago it was: another issuer's
+        // certificate for it, like a ten year issuer certificate, may still be around.
         let invite = issuer.invite(spec("b"), addr(), 0).unwrap();
         issuer.redeem(m, &invite.secret, 0).unwrap();
         issuer.revoke("b", 0).unwrap();
-        let invite = issuer.invite(spec("c"), addr(), 31 * DAY).unwrap();
         let c = node();
-        issuer.redeem(c, &invite.secret, 31 * DAY).unwrap();
-        issuer.revoke("c", 31 * DAY).unwrap();
+        issuer.revoke(&c.to_string(), 5 * 365 * DAY).unwrap();
         let entries = issuer.revocations().unwrap().body.entries;
-        assert_eq!(entries, [(Revoked::Key(c), 61 * DAY)]);
+        assert_eq!(
+            entries,
+            [(Revoked::Key(m), NEVER), (Revoked::Key(c), NEVER)]
+        );
+
+        // Until the network key takes it off.
+        issuer.unrevoke(m, 5 * 365 * DAY).unwrap();
+        let entries = issuer.revocations().unwrap().body.entries;
+        assert_eq!(entries, [(Revoked::Key(c), NEVER)]);
+        let again = issuer.unrevoke(m, 5 * 365 * DAY).unwrap_err();
+        assert!(again.to_string().contains("isn't revoked"), "{again}");
     }
 
     #[test]
@@ -1563,10 +1588,7 @@ mod tests {
         let stranger = node();
         assert_eq!(issuer.revoke(&stranger.to_string(), DAY).unwrap(), stranger);
         let entries = issuer.revocations().unwrap().body.entries;
-        assert_eq!(
-            entries,
-            [(Revoked::Key(stranger), DAY + UNRECORDED_REVOCATION)]
-        );
+        assert_eq!(entries, [(Revoked::Key(stranger), NEVER)]);
         assert!(issuer.revoke("nobody", DAY).is_err());
     }
 

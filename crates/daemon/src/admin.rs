@@ -54,6 +54,13 @@ impl Admin {
         Ok(node)
     }
 
+    /// Takes a key off the revocation list, by node id: a name means nothing for a machine
+    /// that's out. See [`Issuer::unrevoke`].
+    pub async fn unrevoke(&self, node: EndpointId) -> Result<()> {
+        self.issuer.unrevoke(node, cert::now())?;
+        self.publish().await
+    }
+
     /// Makes `peer` an auth service. See [`Issuer::add_auth`].
     pub async fn add_auth(
         &self,
@@ -100,13 +107,7 @@ impl Admin {
     }
 
     async fn resolve(&self, peer: &str) -> Result<EndpointId> {
-        if let Ok(node) = peer.parse() {
-            return Ok(node);
-        }
-        match ipc::request(&self.socket, &Request::Resolve { peer: peer.into() }).await? {
-            Response::Resolved { node } => Ok(node),
-            other => bail!("unexpected response: {other:?}"),
-        }
+        resolve(&self.socket, peer).await
     }
 
     async fn publish(&self) -> Result<()> {
@@ -118,5 +119,16 @@ impl Admin {
             .await
             .context("the daemon didn't take what was signed")?;
         Ok(())
+    }
+}
+
+/// The node `peer` names, asking the daemon at `socket` unless it's a node id already.
+pub async fn resolve(socket: &Path, peer: &str) -> Result<EndpointId> {
+    if let Ok(node) = peer.parse() {
+        return Ok(node);
+    }
+    match ipc::request(socket, &Request::Resolve { peer: peer.into() }).await? {
+        Response::Resolved { node } => Ok(node),
+        other => bail!("unexpected response: {other:?}"),
     }
 }

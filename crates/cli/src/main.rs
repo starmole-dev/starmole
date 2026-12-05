@@ -73,11 +73,13 @@ enum Command {
         #[command(subcommand)]
         command: AllowCommand,
     },
-    /// Create an invite for a new node (on an issuer: holds network.key or issuer.cert)
+    /// Create an invite for a new node (on an issuer: a node with issuer.cert)
     Invite(certs::InviteArgs),
-    /// Revoke a node's certificates, by name or node id (on the node holding the network
+    /// Revoke a node's key, by name or node id, for good (on the node holding the network
     /// key)
     Revoke { node: String },
+    /// Take a node's key off the revocation list (on the node holding the network key)
+    Unrevoke { node: EndpointId },
     /// Give a node new tags, replacing the ones it has (on the issuer that invited it)
     Retag {
         /// The node, by name or node id
@@ -451,9 +453,10 @@ async fn cli() -> Result<()> {
         }
         Command::Cert { command } => certs::run(&dir, &socket, command).await,
         Command::Login { with } => certs::login(&dir, &socket, with).await,
-        Command::Invite(args) => certs::invite(&socket, args).await,
+        Command::Invite(args) => certs::invite(&dir, &socket, args).await,
         Command::Join { token } => certs::join(&socket, &token).await,
         Command::Revoke { node } => certs::revoke(&dir, &socket, &node).await,
+        Command::Unrevoke { node } => certs::unrevoke(&dir, &socket, node).await,
         Command::Retag { node, tags } => certs::retag(&socket, &node, tags).await,
         Command::Peer {
             command: PeerCommand::Add { name, node, caps },
@@ -623,7 +626,7 @@ fn net_init(dir: &ConfigDir) -> Result<()> {
         .with_context(|| format!("{} may already exist", path.display()))?;
     let net = NetworkId::new(key.public());
     eprintln!("created {}", path.display());
-    eprintln!("keep this key offline; it is only needed on the machine you enroll from");
+    eprintln!("back this key up offline; only `revoke`, `unrevoke` and the `net` commands read it");
     eprintln!();
     eprintln!("add to config.toml on every node:");
     eprintln!();

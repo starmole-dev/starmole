@@ -163,7 +163,7 @@ async fn invite_and_join() {
     let (admin, node) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let net = ok(admin.path(), &["net", "init"]).trim().to_string();
     ok(admin.path(), &["init"]);
-    ok(node.path(), &["init"]);
+    let node_id = ok(node.path(), &["init"]).trim().to_string();
     std::fs::write(
         admin.path().join("config.toml"),
         format!("[network]\nid = \"{net}\"\n"),
@@ -243,6 +243,27 @@ async fn invite_and_join() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("isn't on record"));
     let out = x_daemon(node.path(), &["retag", "work", "--tags", "x"]).await;
     assert!(String::from_utf8_lossy(&out.stderr).contains("isn't an issuer"));
+
+    // Giving the name away where the network key is revokes the machine that had it.
+    let out = x_daemon(admin.path(), &["invite", "--name", "work", "--replace"]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("revoked {node_id}, which had work")),
+        "{stderr}"
+    );
+    let out = x_daemon(admin.path(), &["invite", "--name", "home", "--replace"]).await;
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is this machine"));
+
+    // A key stays revoked until the network key takes it back.
+    let out = x_daemon(admin.path(), &["unrevoke", &node_id]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = x_daemon(admin.path(), &["unrevoke", &node_id]).await;
+    assert!(String::from_utf8_lossy(&out.stderr).contains("isn't revoked"));
 }
 
 #[test]
@@ -272,7 +293,7 @@ async fn delegated_issuer_invites_within_its_limits() {
     );
     let net = ok(admin.path(), &["net", "init"]).trim().to_string();
     let office_id = ok(office.path(), &["init"]).trim().to_string();
-    ok(node.path(), &["init"]);
+    let node_id = ok(node.path(), &["init"]).trim().to_string();
     std::fs::write(
         office.path().join("config.toml"),
         format!("[network]\nid = \"{net}\"\n"),
@@ -336,6 +357,15 @@ async fn delegated_issuer_invites_within_its_limits() {
     assert!(
         shown.contains("expires   in 7d 0h") || shown.contains("expires   in 6d 23h"),
         "{shown}"
+    );
+
+    // Without the network key the old machine can't be revoked here, so it says how.
+    let out = x_daemon(office.path(), &["invite", "--name", "w", "--replace"]).await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("starmole revoke {node_id}")),
+        "{stderr}"
     );
 }
 

@@ -487,8 +487,12 @@ which sends it to a few members right away. Each one passes it on as soon as it 
 a member that was offline catches up when it next syncs. Each member drops vega and closes
 its connections as soon as it has the list. Vega can't renew either.
 
-To move a name to a new machine, invite it with `--replace`. The old machine is revoked as
-the new one joins.
+Vega's key stays revoked for good, so a certificate somebody kept for it never works again.
+If you revoked the wrong machine, `starmole unrevoke <node id>` takes it back.
+
+To move a name to a new machine, invite it with `--replace`. On home that revokes the
+machine that had the name right away, before the new one joins. On an issuer without the
+network key it can't, so it prints the `starmole revoke` to run on home.
 
 ## Sharing the work of inviting
 

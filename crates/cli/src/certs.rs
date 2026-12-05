@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use ipnet::IpNet;
-use starmole::admin::Admin;
+use starmole::admin::{self, Admin};
 use starmole::ipc::{self, Request, Response};
 use starmole_core::cert::{
     self, Cert, CertBody, Chain, Claims, IssuerLimits, Member, Revocations, human,
@@ -220,8 +220,9 @@ pub fn sign(dir: &ConfigDir, args: SignArgs) -> Result<()> {
     Ok(())
 }
 
-/// Asks the daemon, which must hold the network key, for an invite.
-pub async fn invite(socket: &Path, args: InviteArgs) -> Result<()> {
+/// Asks the daemon, which must be an issuer, for an invite. With `--replace`, the node that
+/// has the name is revoked first where the network key is; elsewhere this says how.
+pub async fn invite(dir: &ConfigDir, socket: &Path, args: InviteArgs) -> Result<()> {
     let spec = InviteSpec {
         member: args.claims.into_member(),
         cert_ttl: args.ttl,
@@ -229,8 +230,22 @@ pub async fn invite(socket: &Path, args: InviteArgs) -> Result<()> {
         replace: args.replace,
     };
     let name = spec.member.name.clone();
+    // Before the invite, while the daemon still knows who has the name.
+    let old = if args.replace {
+        admin::resolve(socket, &name).await.ok()
+    } else {
+        None
+    };
+    if let Some(old) = old
+        && old == super::load_identity(dir)?.public()
+    {
+        bail!("{name} is this machine, and replacing it would revoke its key");
+    }
     match ipc::request(socket, &Request::Invite(spec)).await? {
         Response::Invite(token) => {
+            if let Some(old) = old {
+                revoke_replaced(dir, socket, &name, old).await;
+            }
             eprintln!(
                 "invite for {name}, valid {}; on the new node run:",
                 human(args.expires)
@@ -243,11 +258,46 @@ pub async fn invite(socket: &Path, args: InviteArgs) -> Result<()> {
     }
 }
 
+/// Cuts off `old`, the node whose name an invite just gave away. Only the network key can,
+/// so without it, or if it fails, this prints what to run.
+async fn revoke_replaced(dir: &ConfigDir, socket: &Path, name: &str, old: EndpointId) {
+    let by_hand = || eprintln!("  starmole revoke {old}");
+    if !dir.network_key().exists() {
+        eprintln!(
+            "the node that has {name} now keeps its certificate until it expires. To cut it \
+             off, run where the network key is:"
+        );
+        return by_hand();
+    }
+    let revoked = async {
+        Admin::open(dir, socket)
+            .await?
+            .revoke(&old.to_string())
+            .await
+    };
+    match revoked.await {
+        Ok(_) => eprintln!("revoked {old}, which had {name}; members drop it within minutes"),
+        Err(e) => {
+            eprintln!("couldn't revoke the node that has {name} now: {e:#}. Run:");
+            by_hand();
+        }
+    }
+}
+
 /// Revokes a node with the network key, and has the daemon spread the new list.
 pub async fn revoke(dir: &ConfigDir, socket: &Path, node: &str) -> Result<()> {
     let node = Admin::open(dir, socket).await?.revoke(node).await?;
     println!("revoked {node}");
     eprintln!("members drop it as the revocation list spreads, within minutes");
+    eprintln!("its key stays revoked; `starmole unrevoke {node}` takes that back");
+    Ok(())
+}
+
+/// Takes a key off the revocation list with the network key.
+pub async fn unrevoke(dir: &ConfigDir, socket: &Path, node: EndpointId) -> Result<()> {
+    Admin::open(dir, socket).await?.unrevoke(node).await?;
+    println!("{node} is no longer revoked");
+    eprintln!("certificates it still holds count again; invite it to give it a new one");
     Ok(())
 }
 
