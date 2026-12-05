@@ -92,7 +92,7 @@ xb() { in_b "$starmole" --config-dir "$tmp/b" --socket "$tmp/b.sock" "$@"; }
 
 a_id=$(xa init 2>/dev/null)
 b_id=$(xb init 2>/dev/null)
-net=$(xa net init 2>/dev/null)
+net=$(xa net init --no-passphrase 2>/dev/null)
 
 common="[network]
 id = \"$net\"

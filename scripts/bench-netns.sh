@@ -141,7 +141,7 @@ if wants starmole; then
   xb() { in_b "$starmole" --config-dir "$tmp/b" --socket "$tmp/b.sock" "$@"; }
   a_id=$(xa init 2>/dev/null)
   b_id=$(xb init 2>/dev/null)
-  net=$(xa net init 2>/dev/null)
+  net=$(xa net init --no-passphrase 2>/dev/null)
   for side in a b; do
     if [[ $side == a ]]; then me=1 peer=b peer_id=$b_id peer_ip=10.200.0.2
     else me=2 peer=a peer_id=$a_id peer_ip=10.200.0.1; fi
