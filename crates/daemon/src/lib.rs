@@ -66,6 +66,11 @@ use crate::tun::Tun;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Wait before accepting on the socket again after it failed.
+const ACCEPT_RETRY: Duration = Duration::from_millis(200);
+/// Connections one local user may have open on the socket, root and the daemon's own user
+/// aside.
+const IPC_PER_USER: usize = 32;
 
 /// The `[[peer]]` allowlist and the `[[allow]]` certificate policy, swapped on reload.
 /// A peer gets whatever either grants.
@@ -221,8 +226,28 @@ struct Inner {
     static_addrs: Option<MemoryLookup>,
     /// ALPNs anyone may use, member or not.
     open: Vec<&'static [u8]>,
+    /// Open connections on the socket, by the uid at the other end.
+    ipc_clients: Mutex<HashMap<u32, usize>>,
     /// For handing to tasks that must not keep the daemon alive.
     this: Weak<Inner>,
+}
+
+/// One local user's open connection on the socket.
+struct IpcSlot<'a> {
+    clients: &'a Mutex<HashMap<u32, usize>>,
+    uid: u32,
+}
+
+impl Drop for IpcSlot<'_> {
+    fn drop(&mut self) {
+        let mut clients = self.clients.lock().expect("ipc lock poisoned");
+        if let Some(open) = clients.get_mut(&self.uid) {
+            *open -= 1;
+            if *open == 0 {
+                clients.remove(&self.uid);
+            }
+        }
+    }
 }
 
 /// Who may connect to a protocol added with [`Builder::serve`].
@@ -429,6 +454,7 @@ impl Builder {
             exchange_config,
             static_addrs,
             open,
+            ipc_clients: Mutex::default(),
             this: this.clone(),
         });
         inner.forwards.apply(wanted, &inner.this);
@@ -487,7 +513,7 @@ impl Daemon {
         self.inner.connection(peer, alpn).await
     }
 
-    /// Accepts CLI connections until the listener fails.
+    /// Accepts CLI connections for as long as it's polled.
     pub fn serve(
         &self,
         listener: UnixListener,
@@ -495,7 +521,16 @@ impl Daemon {
         let inner = self.inner.clone();
         async move {
             loop {
-                let (stream, _) = listener.accept().await?;
+                let stream = match listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    // Out of file descriptors, most likely. Stopping here would stop the
+                    // daemon, so wait for some to come back.
+                    Err(e) => {
+                        tracing::warn!("accepting on the socket failed: {e}");
+                        tokio::time::sleep(ACCEPT_RETRY).await;
+                        continue;
+                    }
+                };
                 let inner = inner.clone();
                 tokio::spawn(async move {
                     if let Err(e) = inner.handle(stream).await {
@@ -603,6 +638,7 @@ impl Hooks for InnerHooks {
 impl Inner {
     async fn handle(&self, mut stream: UnixStream) -> Result<()> {
         let uid = stream.peer_cred()?.uid();
+        let _slot = self.ipc_slot(uid)?;
         let request: Request = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut stream))
             .await
             .context("timed out waiting for request")??
@@ -641,6 +677,22 @@ impl Inner {
         };
         write_frame(&mut stream, &response).await?;
         Ok(())
+    }
+
+    /// Counts a connection from `uid` on the socket until the slot is dropped. Other local
+    /// users get [`IPC_PER_USER`] at a time, so one of them can't use up the daemon's file
+    /// descriptors.
+    fn ipc_slot(&self, uid: u32) -> Result<IpcSlot<'_>> {
+        let mut clients = self.ipc_clients.lock().expect("ipc lock poisoned");
+        let open = clients.entry(uid).or_default();
+        if *open >= IPC_PER_USER && uid != 0 && uid != starmole_core::euid() {
+            bail!("uid {uid} has too many connections open");
+        }
+        *open += 1;
+        Ok(IpcSlot {
+            clients: &self.ipc_clients,
+            uid,
+        })
     }
 
     async fn respond(&self, request: Request) -> Result<Response> {

@@ -3,7 +3,7 @@
 //! `connections.log.1`, replacing the one before, so the log keeps between one and two
 //! files' worth.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -22,7 +22,16 @@ use tracing_subscriber::layer::Context as LayerContext;
 /// The log's file name in the config directory.
 pub const FILE: &str = "connections.log";
 /// Size at which the log moves aside and starts over.
-pub const MAX_SIZE: u64 = 1 << 20;
+pub const MAX_SIZE: u64 = 8 << 20;
+/// Longest value kept for one field, in bytes. Peers choose much of what's logged, like the
+/// name of a service they ask for, and long values would push the real history out.
+const MAX_FIELD: usize = 512;
+/// Refusals logged per minute for one peer and for all of them. More than that is counted
+/// and summed up in one `log.suppressed` line, so being turned away a lot, which costs a
+/// stranger nothing, can't push the history out either.
+const REFUSALS_PER_PEER: u32 = 10;
+const REFUSALS: u32 = 60;
+const WINDOW: u64 = 60;
 
 /// One line of the log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +70,7 @@ impl Recorder {
             log: Mutex::new(Writer {
                 path: dir.join(FILE),
                 file: None,
+                refusals: Refusals::default(),
             }),
         }
     }
@@ -86,7 +96,7 @@ impl<S: Subscriber> Layer<S> for Recorder {
             fields: visitor.fields,
         };
         let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = log.append(&entry) {
+        if let Err(e) = log.record(entry) {
             // Not an audit event, so this doesn't come back here.
             tracing::warn!("writing the connection log: {e:#}");
         }
@@ -96,9 +106,57 @@ impl<S: Subscriber> Layer<S> for Recorder {
 struct Writer {
     path: PathBuf,
     file: Option<File>,
+    refusals: Refusals,
+}
+
+/// Refusals seen in the current window.
+#[derive(Default)]
+struct Refusals {
+    /// Unix time the window started.
+    since: u64,
+    by_peer: HashMap<String, u32>,
+    total: u32,
+    suppressed: u32,
+}
+
+/// Whether `event` is this node turning someone away, which anyone can cause at will.
+fn is_refusal(event: &str) -> bool {
+    event.ends_with(".denied")
+        || event.ends_with(".refused")
+        || matches!(event, "rejected" | "session.limit" | "tun.route_refused")
 }
 
 impl Writer {
+    /// Appends `entry`, unless it's a refusal over the limits.
+    fn record(&mut self, entry: Entry) -> Result<()> {
+        if entry.time >= self.refusals.since.saturating_add(WINDOW) {
+            let suppressed = std::mem::take(&mut self.refusals).suppressed;
+            self.refusals.since = entry.time;
+            if suppressed > 0 {
+                self.append(&Entry {
+                    time: entry.time,
+                    event: "log.suppressed".into(),
+                    peer: None,
+                    fields: [("refusals".to_string(), suppressed.to_string())].into(),
+                })?;
+            }
+        }
+        if is_refusal(&entry.event) {
+            let refusals = &mut self.refusals;
+            let from_peer = refusals
+                .by_peer
+                .entry(entry.peer.clone().unwrap_or_default())
+                .or_default();
+            if *from_peer >= REFUSALS_PER_PEER || refusals.total >= REFUSALS {
+                refusals.suppressed += 1;
+                return Ok(());
+            }
+            *from_peer += 1;
+            refusals.total += 1;
+        }
+        self.append(&entry)
+    }
+
     fn append(&mut self, entry: &Entry) -> Result<()> {
         let mut line = entry.to_json();
         line.push('\n');
@@ -136,7 +194,11 @@ struct Fields {
 }
 
 impl Fields {
-    fn put(&mut self, field: &Field, value: String) {
+    fn put(&mut self, field: &Field, mut value: String) {
+        if value.len() > MAX_FIELD {
+            value.truncate(value.floor_char_boundary(MAX_FIELD));
+            value.push('…');
+        }
         match field.name() {
             "message" => {}
             "event" => self.event = Some(value),
@@ -260,6 +322,49 @@ mod tests {
         assert_eq!(entries.len(), lines + 1);
         assert_eq!(entries.last().unwrap().event, "new");
         assert_eq!(read(dir.path(), 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn long_values_are_cut_and_a_flood_of_refusals_is_summed_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = Writer {
+            path: dir.path().join(FILE),
+            file: None,
+            refusals: Refusals::default(),
+        };
+        let entry = |time, event: &str, peer: &str| Entry {
+            time,
+            event: event.into(),
+            peer: Some(peer.into()),
+            fields: BTreeMap::new(),
+        };
+        for _ in 0..REFUSALS_PER_PEER + 5 {
+            writer.record(entry(100, "exchange.refused", "a")).unwrap();
+        }
+        // Another peer still gets through, and so does anything that isn't a refusal.
+        writer.record(entry(100, "shell.denied", "b")).unwrap();
+        writer.record(entry(100, "shell.start", "a")).unwrap();
+        writer
+            .record(entry(100 + WINDOW, "shell.end", "a"))
+            .unwrap();
+        let events: Vec<_> = read(dir.path(), usize::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.event)
+            .collect();
+        let refused = events.iter().filter(|e| *e == "exchange.refused").count();
+        assert_eq!(refused, REFUSALS_PER_PEER as usize);
+        assert_eq!(
+            events[refused..],
+            ["shell.denied", "shell.start", "log.suppressed", "shell.end"]
+        );
+
+        with_recorder(dir.path(), || {
+            let long = "é".repeat(MAX_FIELD);
+            tracing::info!(target: TARGET, event = "service.open", service = long);
+        });
+        let last = read(dir.path(), 1).unwrap().remove(0);
+        assert_eq!(last.fields["service"].len(), MAX_FIELD + '…'.len_utf8());
     }
 
     #[test]
