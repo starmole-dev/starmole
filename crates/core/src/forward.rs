@@ -4,6 +4,7 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
@@ -85,9 +86,10 @@ pub enum ExposeRule {
 
 impl ExposeRule {
     /// Whether peers may reach `addr`. IPv4-mapped IPv6 addresses count as the IPv4 address.
-    /// Loopback, link-local (cloud metadata services live there), unspecified and multicast
-    /// addresses are only reached by a rule inside their range, so `0.0.0.0/0` doesn't open
-    /// this machine's own services.
+    /// Loopback, link-local, cloud metadata, unspecified and multicast addresses are only
+    /// reached by a rule inside their range, and an address of this machine only by a rule
+    /// for that address alone, so `0.0.0.0/0` or a rule for the LAN doesn't open this
+    /// machine's own services.
     pub fn allows(&self, addr: &SocketAddr) -> bool {
         let ip = addr.ip().to_canonical();
         match self {
@@ -95,29 +97,53 @@ impl ExposeRule {
                 socket.ip().to_canonical() == ip && socket.port() == addr.port()
             }
             ExposeRule::Net(net) => {
-                net.contains(&ip) && special_range(ip).is_none_or(|range| range.contains(net))
+                net.contains(&ip)
+                    && match special_range(ip) {
+                        Some(range) => range.contains(net),
+                        None => net.prefix_len() == net.max_prefix_len() || !is_this_machine(ip),
+                    }
             }
         }
     }
 }
 
-/// The range of addresses that aren't somewhere else on the network, if `ip` is in one.
+/// Whether a wide rule containing `net` may reach `ip`: not when `ip` is in a range of
+/// addresses that aren't somewhere else on the network, unless `net` is inside that range
+/// too.
+pub fn wide_rule_reaches(net: &IpNet, ip: IpAddr) -> bool {
+    special_range(ip.to_canonical()).is_none_or(|range| range.contains(net))
+}
+
+/// The range of addresses that aren't somewhere else on the network, if `ip` is in one:
+/// this machine, the link, and where cloud providers serve instance metadata.
 fn special_range(ip: IpAddr) -> Option<IpNet> {
-    const RANGES: [&str; 9] = [
-        "0.0.0.0/8",
-        "127.0.0.0/8",
-        "169.254.0.0/16",
-        "224.0.0.0/4",
-        "255.255.255.255/32",
-        "::/128",
-        "::1/128",
-        "fe80::/10",
-        "ff00::/8",
-    ];
-    RANGES
+    static RANGES: LazyLock<Vec<IpNet>> = LazyLock::new(|| {
+        [
+            "0.0.0.0/8",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "224.0.0.0/4",
+            "255.255.255.255/32",
+            "100.100.100.200/32",
+            "168.63.129.16/32",
+            "192.0.0.192/32",
+            "::/128",
+            "::1/128",
+            "fe80::/10",
+            "ff00::/8",
+            "fd00:ec2::254/128",
+            "fd20:ce::254/128",
+        ]
         .iter()
-        .map(|range| range.parse::<IpNet>().expect("valid range"))
-        .find(|range| range.contains(&ip))
+        .map(|range| range.parse().expect("valid range"))
+        .collect()
+    });
+    RANGES.iter().copied().find(|range| range.contains(&ip))
+}
+
+/// Whether `ip` is one of this machine's own addresses: only those can be bound.
+fn is_this_machine(ip: IpAddr) -> bool {
+    std::net::UdpSocket::bind((ip, 0)).is_ok()
 }
 
 impl FromStr for ExposeRule {
@@ -287,13 +313,37 @@ mod tests {
             "169.254.169.254:80",
             "0.0.0.0:22",
             "224.0.0.1:80",
+            "100.100.100.200:80",
+            "168.63.129.16:80",
         ] {
             assert!(!v4.allows(&addr(local)), "{local}");
         }
         assert!(v6.allows(&addr("[2001:db8::1]:443")));
-        for local in ["[::1]:22", "[fe80::1]:22", "[::]:22"] {
+        for local in ["[::1]:22", "[fe80::1]:22", "[::]:22", "[fd00:ec2::254]:80"] {
             assert!(!v6.allows(&addr(local)), "{local}");
         }
+    }
+
+    #[test]
+    fn a_network_rule_leaves_out_this_machines_own_addresses() {
+        // The address this machine would send from, if it has a network at all.
+        let Some(own) = std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|socket| {
+                socket.connect("192.0.2.1:9")?;
+                socket.local_addr()
+            })
+            .ok()
+            .filter(|own| !own.ip().is_loopback())
+        else {
+            return;
+        };
+        let own = SocketAddr::new(own.ip(), 22);
+        let wide: ExposeRule = "0.0.0.0/0".parse().unwrap();
+        assert!(!wide.allows(&own), "{own}");
+        let only: ExposeRule = own.ip().to_string().parse().unwrap();
+        assert!(only.allows(&own));
+        let socket: ExposeRule = own.to_string().parse().unwrap();
+        assert!(socket.allows(&own));
     }
 
     #[test]

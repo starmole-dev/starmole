@@ -12,7 +12,7 @@ use crate::EndpointId;
 use crate::audit;
 use crate::cert::{self, CertError, CertId, MAX_SKEW};
 use crate::config::{AllowRule, CapName, Config, Selector};
-use crate::forward::ExposeRule;
+use crate::forward::{ExposeRule, wide_rule_reaches};
 use crate::identity::{Credential, Identity, Source, Trust, Verified};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +79,10 @@ fn grants(
         Capability::AnyService => has(&|c| matches!(c, CapName::Service(_))),
         Capability::Tun => has(&|c| *c == CapName::Tun),
         Capability::Route(net) => {
-            has(&|c| *c == CapName::Tun) && routes.iter().any(|r| r.contains(net))
+            has(&|c| *c == CapName::Tun)
+                && routes
+                    .iter()
+                    .any(|r| r.contains(net) && wide_rule_reaches(r, net.addr()))
         }
         Capability::Service(name) => {
             has(&|c| matches!(c, CapName::Service(s) if s == "*" || s == name))
@@ -656,6 +659,18 @@ mod tests {
         assert!(!p.authorize(&tun, &route("10.0.0.1/32")));
         assert!(!p.authorize(&shell, &Capability::Tun));
         assert!(!p.authorize(&shell, &route("192.168.1.10/32")));
+
+        // Exposing everything still leaves out metadata and link-local addresses.
+        let everything = Config::parse(&format!(
+            "[[peer]]\nname = \"t\"\nnode = \"{tun}\"\ncaps = [\"tun\"]\n\
+             [expose]\nroutes = [\"0.0.0.0/0\", \"169.254.10.0/24\"]"
+        ))
+        .unwrap();
+        let p = AllowlistPolicy::from_config(&everything);
+        assert!(p.authorize(&tun, &route("93.184.215.14/32")));
+        assert!(!p.authorize(&tun, &route("169.254.169.254/32")));
+        assert!(!p.authorize(&tun, &route("100.100.100.200/32")));
+        assert!(p.authorize(&tun, &route("169.254.10.7/32")));
     }
 
     mod certs {
