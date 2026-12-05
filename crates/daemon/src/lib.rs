@@ -137,13 +137,11 @@ impl Policy for SharedPolicy {
     }
 }
 
-/// Guards `handler` with `policy`, learning unknown peers' certificates first.
 fn guarded<P: ProtocolHandler>(
     handler: P,
     policy: &Arc<dyn Policy>,
-    membership: &Membership,
 ) -> Box<dyn DynProtocolHandler> {
-    Box::new(Guarded::new(handler, policy.clone()).with_admission(Arc::new(membership.clone())))
+    Box::new(Guarded::new(handler, policy.clone()))
 }
 
 /// This node's credential: its certificate chain, or else an SSH certificate for its key.
@@ -253,9 +251,8 @@ impl Peers {
     }
 }
 
-/// A protocol added with [`Builder::serve`], made into a handler once the node's membership exists.
-type Protocol =
-    Box<dyn FnOnce(&Arc<dyn Policy>, &Membership) -> Box<dyn DynProtocolHandler> + Send>;
+/// A protocol added with [`Builder::serve`], made into a handler once the node's policy exists.
+type Protocol = Box<dyn FnOnce(&Arc<dyn Policy>) -> Box<dyn DynProtocolHandler> + Send>;
 
 /// Sets up a node: everything `starmole daemon` does, plus protocols of your own.
 pub struct Builder {
@@ -297,8 +294,8 @@ impl Builder {
         handler: P,
     ) -> Self {
         let protocol: Protocol = match access {
-            Access::Open => Box::new(|_, _| Box::new(handler)),
-            Access::Members => Box::new(|policy, membership| guarded(handler, policy, membership)),
+            Access::Open => Box::new(|_| Box::new(handler)),
+            Access::Members => Box::new(|policy| guarded(handler, policy)),
         };
         if access == Access::Open {
             self.open.push(alpn);
@@ -357,22 +354,22 @@ impl Builder {
         let services: Services = Arc::new(RwLock::new(config.services.clone()));
         let exchange_config = Arc::new(RwLock::new(config.exchange.clone()));
         let mut handlers: accept::Handlers = vec![
-            (echo::ALPN, guarded(Echo, &shared, &membership)),
+            (echo::ALPN, guarded(Echo, &shared)),
             (
                 starmole_proto_shell::ALPN,
-                guarded(ShellServer::new(shared.clone()), &shared, &membership),
+                guarded(ShellServer::new(shared.clone()), &shared),
             ),
             (
                 starmole_proto_shell::exec::ALPN,
-                guarded(ExecServer::new(shared.clone()), &shared, &membership),
+                guarded(ExecServer::new(shared.clone()), &shared),
             ),
             (
                 starmole_proto_fwd::ALPN,
-                guarded(ForwardServer::new(shared.clone()), &shared, &membership),
+                guarded(ForwardServer::new(shared.clone()), &shared),
             ),
             (
                 starmole_proto_tun::ALPN,
-                guarded(tun.server.clone(), &shared, &membership),
+                guarded(tun.server.clone(), &shared),
             ),
             (
                 services::ALPN,
@@ -382,12 +379,11 @@ impl Builder {
                         policy: policy.clone(),
                     },
                     &shared,
-                    &membership,
                 ),
             ),
             (
                 membership::SYNC_ALPN,
-                guarded(SyncHandler(membership.clone()), &shared, &membership),
+                guarded(SyncHandler(membership.clone()), &shared),
             ),
             // Unguarded: this is how unknown peers become members.
             (membership::ALPN, Box::new(membership.clone())),
@@ -410,7 +406,7 @@ impl Builder {
                 "{} is served already",
                 String::from_utf8_lossy(alpn)
             );
-            handlers.push((alpn, protocol(&shared, &membership)));
+            handlers.push((alpn, protocol(&shared)));
         }
 
         let wanted = Forwards::wanted(&config);
@@ -482,6 +478,12 @@ impl Daemon {
 
     pub fn endpoint(&self) -> &Endpoint {
         &self.inner.endpoint
+    }
+
+    /// Connects to `peer` on `alpn`, showing it this node's certificate first so a protocol
+    /// it serves to members lets this node in. Connections are shared per peer and ALPN.
+    pub async fn connect(&self, peer: EndpointId, alpn: &[u8]) -> Result<Connection> {
+        self.inner.connection(peer, alpn).await
     }
 
     /// Accepts CLI connections until the listener fails.
@@ -962,9 +964,10 @@ impl Inner {
         {
             return Ok(conn.clone());
         }
-        // Swapping certificates first lets this node admit the peer, and saves the peer
-        // dialing back to learn this node's.
-        if !self.policy.is_member(&peer) {
+        // The dialing side presents its certificate first. Peers never send theirs to a
+        // machine they don't know, and only let this one in once they have its certificate.
+        // Again after being turned away, in case the peer lost it.
+        if !self.membership.introduced(&peer) || self.turned_away(peer) {
             self.membership.learn_peer(peer).await;
         }
         let mut options = ConnectOptions::new();

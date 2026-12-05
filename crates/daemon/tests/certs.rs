@@ -107,7 +107,7 @@ async fn a_machine_that_was_let_in_is_not_told_it_was_turned_away() {
 }
 
 #[tokio::test]
-async fn guard_fetches_the_cert_of_a_peer_that_dialed_directly() {
+async fn a_peer_that_dials_without_presenting_learns_nothing() {
     let net = Net::new();
     let server = start(
         &net,
@@ -116,7 +116,7 @@ async fn guard_fetches_the_cert_of_a_peer_that_dialed_directly() {
     )
     .await;
     let laptop = start(&net, Some(&|k| net.sign(k, &["laptop"])), "").await;
-    // The server must reach the laptop to ask for its cert.
+    // The server could reach the laptop, if it were to ask for its cert.
     introduce(&server, &laptop);
 
     // Straight from the laptop's endpoint, skipping the exchange its daemon does first.
@@ -134,19 +134,24 @@ async fn guard_fetches_the_cert_of_a_peer_that_dialed_directly() {
         forwards: vec![],
         user: None,
     };
-    let mut out = Vec::new();
-    exec::run(
+    let refused = exec::run(
         recv,
         send,
         &request,
         &ClientForwards::none(),
         &b""[..],
-        &mut out,
+        &mut Vec::new(),
         &mut Vec::new(),
     )
-    .await
-    .unwrap();
-    assert_eq!(out, b"hi\n");
+    .await;
+    assert!(refused.is_err());
+    let server_id = server.daemon.endpoint().id();
+    assert!(peers(&laptop).await.iter().all(|p| p.node != server_id));
+
+    // Through its daemon, the laptop presents its certificate first and gets in.
+    introduce(&laptop, &server);
+    assert_eq!(exec_on(&laptop, &server.id()).await.unwrap(), b"hi\n");
+    assert!(peers(&laptop).await.iter().any(|p| p.node == server_id));
 }
 
 #[tokio::test]

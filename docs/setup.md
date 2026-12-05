@@ -824,6 +824,10 @@ When you upgrade a machine you're reaching over starmole, run that script with
 session, and systemd stops whatever the session started, the script included, unless it
 runs as its own unit.
 
+A machine shows its certificate before others let it in. Releases from before December 2026
+only did that for machines they didn't know yet, so until every machine is upgraded, an older
+one can be turned away by a newer one for a few minutes, until the newer one syncs with it.
+
 Upgrade one machine first and check it still reaches the others before doing the rest.
 
 ## When something doesn't work

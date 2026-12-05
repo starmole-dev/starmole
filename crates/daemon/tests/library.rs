@@ -6,7 +6,6 @@ use common::{Net, Node, Setup, introduce, spawn, start};
 use starmole::iroh::endpoint::Connection;
 use starmole::iroh::protocol::{AcceptError, ProtocolHandler};
 use starmole::{Access, Builder, Peers};
-use starmole_core::testing::loopback_addr;
 
 const HELLO: &[u8] = b"example/hello/1";
 
@@ -44,8 +43,11 @@ async fn service(net: &Net, access: Access) -> Node {
 }
 
 async fn hello(from: &Node, to: &Node) -> anyhow::Result<String> {
-    let addr = loopback_addr(to.daemon.endpoint());
-    let conn = from.daemon.endpoint().connect(addr, HELLO).await?;
+    introduce(from, to);
+    let conn = from
+        .daemon
+        .connect(to.daemon.endpoint().id(), HELLO)
+        .await?;
     let mut recv = conn.accept_uni().await?;
     Ok(String::from_utf8(recv.read_to_end(64).await?)?)
 }

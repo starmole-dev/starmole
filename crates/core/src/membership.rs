@@ -12,10 +12,8 @@
 //! digest matches, it says so and they're done; otherwise the asker sends everything it
 //! knows and the responder answers with the same.
 
-use std::collections::HashMap;
-use std::future::Future;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -31,7 +29,6 @@ use tokio::task::JoinHandle;
 use crate::cert::{self, CertError, RevocationList, Revocations};
 use crate::config::AllowRule;
 use crate::framing::{read_frame, write_frame};
-use crate::guard::Admission;
 use crate::identity::{Credential, Source, Trust};
 use crate::keyfile;
 use crate::network::NetworkId;
@@ -140,6 +137,8 @@ struct Inner {
     path: Option<PathBuf>,
     state: RwLock<Option<State>>,
     failed: Mutex<HashMap<EndpointId, Instant>>,
+    /// Peers that took this node's certificate since it started.
+    introduced: Mutex<HashSet<EndpointId>>,
     /// Cert cache version last saved.
     saved: AtomicU64,
     /// Where the next sync round starts in the sorted member list.
@@ -222,6 +221,7 @@ impl Membership {
             path,
             state: RwLock::default(),
             failed: Mutex::default(),
+            introduced: Mutex::default(),
             saved: AtomicU64::new(0),
             next: AtomicUsize::new(0),
             issuer: Mutex::default(),
@@ -425,12 +425,29 @@ impl Membership {
         }
     }
 
+    /// Whether `peer` took this node's certificate since it started, so it can let this
+    /// node in.
+    pub fn introduced(&self, peer: &EndpointId) -> bool {
+        self.0
+            .introduced
+            .lock()
+            .expect("membership lock poisoned")
+            .contains(peer)
+    }
+
     /// Swaps credentials with `peer` now. Fails with [`Refused`] when the peer won't take this
     /// node's credential.
     pub async fn check(&self, peer: EndpointId) -> Result<()> {
         let result = tokio::time::timeout(TIMEOUT, self.exchange(peer))
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
+        if result.is_ok() {
+            self.0
+                .introduced
+                .lock()
+                .expect("membership lock poisoned")
+                .insert(peer);
+        }
         self.save_if_changed();
         result
     }
@@ -490,6 +507,10 @@ impl Membership {
             network: ours.network,
             digest: ours.digest(),
         };
+        // Sync is for members only, and peers only know this node once it has presented itself.
+        if !self.introduced(&peer) {
+            self.check(peer).await?;
+        }
         let swap = async {
             let conn = self.0.endpoint.connect(peer, SYNC_ALPN).await?;
             let (mut send, mut recv) = conn.open_bi().await?;
@@ -882,12 +903,6 @@ impl Drop for SyncTask {
     }
 }
 
-impl Admission for Membership {
-    fn learn(&self, peer: EndpointId) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(self.learn_peer(peer))
-    }
-}
-
 impl ProtocolHandler for Membership {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         if let Err(e) = self.serve(&conn).await {
@@ -1000,6 +1015,7 @@ mod tests {
                 vec![],
             );
             let router = Router::builder(endpoint)
+                .accept(ALPN, membership.clone())
                 .accept(SYNC_ALPN, SyncHandler(membership.clone()))
                 .spawn();
             Self {

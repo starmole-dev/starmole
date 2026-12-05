@@ -109,8 +109,11 @@ presented; both end up as the same set of claims.
 
 ### Learning each other's certificates
 
-When two machines meet, they swap certificates over `starmole/cert/2`. The side that's asked only
-answers after the asker's certificate checks out, so a stranger learns nothing.
+When two machines meet, they swap certificates over `starmole/cert/2`. The machine that wants to
+connect presents its certificate first, and the other only answers with its own once that
+checks out. Machines only show their certificate unasked to a machine they chose to connect
+to, and turn away connections from machines whose certificate they haven't seen, so a
+stranger learns nothing.
 
 Members also keep each other up to date over `starmole/certsync/5`: every few minutes each
 daemon syncs with a few other members. It first sends a hash of everything it knows (all
