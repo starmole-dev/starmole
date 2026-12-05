@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use ipnet::IpNet;
 use iroh::EndpointId;
 use starmole_core::addr::overlay_addr;
+use starmole_core::config::AcceptRoutes;
 use starmole_proto_tun::device::{self, Device, DeviceConfig};
 use starmole_proto_tun::engine::{Engine, EngineConfig, Peer};
 use starmole_proto_tun::{ALPN, TunServer};
@@ -34,7 +35,7 @@ struct Settings {
     overlay: Ipv6Addr,
     ipv4: Option<Ipv4Addr>,
     exposed: Vec<IpNet>,
-    accept_routes: bool,
+    accept_routes: AcceptRoutes,
 }
 
 #[derive(Default)]
@@ -61,7 +62,7 @@ impl Tun {
                 overlay: overlay_addr(&net, &daemon.endpoint.id()),
                 ipv4: config.tun.ipv4.or_else(|| daemon.own_member()?.ipv4),
                 exposed: config.expose.routes.clone(),
-                accept_routes: config.tun.accept_routes,
+                accept_routes: config.tun.accept_routes.clone(),
             }
         };
         let unchanged = self
@@ -90,6 +91,7 @@ impl Tun {
             overlay,
             ipv4,
         })?;
+        let device_name = device.name.clone();
         let engine = Engine::start(
             EngineConfig {
                 me,
@@ -97,7 +99,8 @@ impl Tun {
                 ipv4,
                 peers: Vec::new(),
                 exposed: settings.exposed.clone(),
-                accept_routes: settings.accept_routes,
+                accept_routes: settings.accept_routes.clone(),
+                connected: Arc::new(move || device::connected_networks(&device_name)),
                 policy: daemon.policy.clone(),
                 dialer: Arc::new(move |peer| {
                     let inner = inner.clone();

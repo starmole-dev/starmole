@@ -8,7 +8,7 @@ use ipnet::IpNet;
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use starmole_core::addr::overlay_addr;
-use starmole_core::config::Config;
+use starmole_core::config::{AcceptRoutes, Config};
 use starmole_core::network::NetworkId;
 use starmole_core::policy::AllowlistPolicy;
 use starmole_core::testing::{bind_with, loopback_addr};
@@ -87,7 +87,9 @@ impl Node {
 struct Setup {
     a_caps: &'static str,
     b_caps: &'static str,
-    a_accepts_routes: bool,
+    a_accepts_routes: AcceptRoutes,
+    /// Networks A is directly on.
+    a_connected: Vec<IpNet>,
     a_max_datagram: Option<usize>,
     /// Extra IPv4 address A routes to B, which B doesn't own.
     a_extra_route_to_b: Option<Ipv4Addr>,
@@ -102,7 +104,8 @@ impl Default for Setup {
         Self {
             a_caps: r#"["tun"]"#,
             b_caps: r#"["tun"]"#,
-            a_accepts_routes: true,
+            a_accepts_routes: AcceptRoutes::Safe,
+            a_connected: vec![],
             a_max_datagram: None,
             a_extra_route_to_b: None,
             b_exposed: &[SUBNET],
@@ -194,7 +197,8 @@ async fn pair(setup: Setup) -> (Node, Node) {
             ipv4: Some(b_v4),
             peers: vec![peer(a_id, overlay_addr(&net, &a_id), Some(a_v4), &[])],
             exposed: setup.b_exposed.iter().map(|r| r.parse().unwrap()).collect(),
-            accept_routes: false,
+            accept_routes: AcceptRoutes::None,
+            connected: Arc::new(Vec::new),
             policy: Arc::new(b_policy),
             dialer: dialer(&b_ep, None),
             on_route: b_hook,
@@ -222,7 +226,11 @@ async fn pair(setup: Setup) -> (Node, Node) {
             ipv4: Some(a_v4),
             peers: a_peers,
             exposed: vec![],
-            accept_routes: setup.a_accepts_routes,
+            accept_routes: setup.a_accepts_routes.clone(),
+            connected: Arc::new({
+                let connected = setup.a_connected.clone();
+                move || connected.clone()
+            }),
             policy: Arc::new(a_policy),
             dialer: dialer(&a_ep, Some(loopback_addr(&b_ep))),
             on_route: a_hook,
@@ -385,7 +393,7 @@ async fn exposed_subnet_is_routed_and_removed_with_the_connection() {
 #[tokio::test]
 async fn routes_are_ignored_without_accept_routes() {
     let (a, mut b) = pair(Setup {
-        a_accepts_routes: false,
+        a_accepts_routes: AcceptRoutes::None,
         ..Setup::default()
     })
     .await;
@@ -644,4 +652,59 @@ async fn an_ipv4_two_peers_claim_goes_to_neither() {
     a.engine
         .set_peers(vec![peer(b_id, b.overlay, Some(shared), &[])]);
     assert!(a.engine.routes().contains(&(shared_net, b_id)));
+}
+
+/// The routes A installed for B after B advertised `exposed`, with a certificate that lets it
+/// advertise anything.
+async fn routes_taken(
+    accepts: AcceptRoutes,
+    connected: &[&str],
+    exposed: &'static [&'static str],
+) -> Vec<IpNet> {
+    let (a, mut b) = pair(Setup {
+        a_accepts_routes: accepts,
+        a_connected: connected.iter().map(|net| net.parse().unwrap()).collect(),
+        b_exposed: exposed,
+        b_may_route: &["0.0.0.0/0", "::/0"],
+        ..Setup::default()
+    })
+    .await;
+    connect_and_settle(&a, &mut b).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let b_id = b.router.endpoint().id();
+    a.engine
+        .routes()
+        .into_iter()
+        .filter(|(net, peer)| *peer == b_id && net.prefix_len() < net.max_prefix_len())
+        .map(|(net, _)| net)
+        .collect()
+}
+
+#[tokio::test]
+async fn accept_routes_leaves_out_what_would_take_over_other_traffic() {
+    let exposed: &[&str] = &[
+        "0.0.0.0/0",
+        "192.168.1.0/24",
+        "192.168.0.0/16",
+        "10.9.0.0/16",
+        "fd00::/8",
+    ];
+    let net = |s: &str| s.parse::<IpNet>().unwrap();
+    // A is on 192.168.1.0/24: the default route, its own network, a wider one around it and
+    // the overlay range stay where they are.
+    let taken = routes_taken(AcceptRoutes::Safe, &["192.168.1.0/24"], exposed).await;
+    assert_eq!(taken, [net("10.9.0.0/16")]);
+
+    // Listed, the default route is taken, and nothing that isn't inside the list.
+    let only = AcceptRoutes::Only(vec![net("0.0.0.0/0")]);
+    let mut taken = routes_taken(only, &["192.168.1.0/24"], exposed).await;
+    taken.sort();
+    let mut all_v4 = vec![
+        net("0.0.0.0/0"),
+        net("192.168.1.0/24"),
+        net("192.168.0.0/16"),
+        net("10.9.0.0/16"),
+    ];
+    all_v4.sort();
+    assert_eq!(taken, all_v4);
 }

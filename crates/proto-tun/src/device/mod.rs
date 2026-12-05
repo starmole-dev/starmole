@@ -274,3 +274,60 @@ pub fn kernel_routes(device: &Device, ipv4: Option<Ipv4Addr>) -> Result<RouteHoo
         Ok(route_cmd::kernel_routes(device.name.clone()))
     }
 }
+
+/// The networks this machine's interfaces are directly on, `skip` (the tun device) and
+/// loopback aside. Empty if they can't be listed.
+pub fn connected_networks(skip: &str) -> Vec<ipnet::IpNet> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills in a list that's freed below.
+    if unsafe { libc::getifaddrs(&raw mut list) } != 0 {
+        return Vec::new();
+    }
+    let mut networks = Vec::new();
+    let mut next = list;
+    // SAFETY: each entry is valid until freeifaddrs, and its pointers are null or point
+    // at a sockaddr of the family they say.
+    while let Some(entry) = unsafe { next.as_ref() } {
+        next = entry.ifa_next;
+        let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
+        if name == skip || entry.ifa_flags & libc::IFF_LOOPBACK as libc::c_uint != 0 {
+            continue;
+        }
+        let (addr, mask) = unsafe { (sockaddr_ip(entry.ifa_addr), sockaddr_ip(entry.ifa_netmask)) };
+        let (Some(addr), Some(mask)) = (addr, mask) else {
+            continue;
+        };
+        let prefix = match mask {
+            std::net::IpAddr::V4(mask) => u32::from(mask).leading_ones(),
+            std::net::IpAddr::V6(mask) => u128::from(mask).leading_ones(),
+        };
+        if let Ok(net) = ipnet::IpNet::new(addr, prefix as u8) {
+            networks.push(net.trunc());
+        }
+    }
+    // SAFETY: the list getifaddrs returned, freed once.
+    unsafe { libc::freeifaddrs(list) };
+    networks
+}
+
+/// The address in a sockaddr, if it's an IPv4 or IPv6 one.
+///
+/// # Safety
+/// `addr` must be null or point at a sockaddr as large as its family says.
+unsafe fn sockaddr_ip(addr: *const libc::sockaddr) -> Option<std::net::IpAddr> {
+    // SAFETY: the caller's promise.
+    let family = libc::c_int::from(unsafe { addr.as_ref() }?.sa_family);
+    match family {
+        libc::AF_INET => {
+            // SAFETY: an AF_INET sockaddr is a sockaddr_in.
+            let v4 = unsafe { &*addr.cast::<libc::sockaddr_in>() };
+            Some(Ipv4Addr::from(u32::from_be(v4.sin_addr.s_addr)).into())
+        }
+        libc::AF_INET6 => {
+            // SAFETY: an AF_INET6 sockaddr is a sockaddr_in6.
+            let v6 = unsafe { &*addr.cast::<libc::sockaddr_in6>() };
+            Some(Ipv6Addr::from(v6.sin6_addr.s6_addr).into())
+        }
+        _ => None,
+    }
+}

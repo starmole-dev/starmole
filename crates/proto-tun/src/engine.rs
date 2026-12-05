@@ -26,6 +26,7 @@ use iroh::EndpointId;
 use iroh::endpoint::{Connection, ConnectionError, SendDatagramError, Side};
 use serde::{Deserialize, Serialize};
 use starmole_core::audit;
+use starmole_core::config::AcceptRoutes;
 use starmole_core::echo::current_path;
 use starmole_core::framing::{read_frame, write_frame};
 use starmole_core::policy::{Capability, Policy};
@@ -58,6 +59,10 @@ pub enum RouteEvent {
 }
 
 pub type RouteHook = Arc<dyn Fn(RouteEvent) + Send + Sync>;
+/// Tells the engine which networks this machine is directly on.
+pub type ConnectedHook = Arc<dyn Fn() -> Vec<IpNet> + Send + Sync>;
+/// The overlay network's prefix length.
+const OVERLAY_PREFIX: u8 = 48;
 
 /// Sent on a unidirectional stream when a connection comes up.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +90,10 @@ pub struct EngineConfig {
     pub peers: Vec<Peer>,
     /// Subnets this node advertises.
     pub exposed: Vec<IpNet>,
-    pub accept_routes: bool,
+    pub accept_routes: AcceptRoutes,
+    /// The networks this machine is directly on right now, which a peer's route must not
+    /// overlap unless `accept_routes` lists it.
+    pub connected: ConnectedHook,
     pub policy: Arc<dyn Policy>,
     pub dialer: Dialer,
     pub on_route: RouteHook,
@@ -586,7 +594,8 @@ impl Engine {
         };
         let (_, received) = tokio::join!(send, receive);
         let mut added = Vec::new();
-        if self.config.accept_routes {
+        if self.config.accept_routes != AcceptRoutes::None {
+            let connected = (self.config.connected)();
             let peers = self.peers.lock().expect("peers lock");
             let mut table = self.table.write().expect("table lock");
             let hosts = self.hosts.lock().expect("hosts lock");
@@ -599,6 +608,7 @@ impl Engine {
                 let held_by = table.owner(net);
                 let is_host = hosts.iter().any(|(host, _)| *host == net);
                 if !may_advertise(&peers, peer, net)
+                    || !self.wanted(net, &connected)
                     || is_host
                     || held_by.is_some_and(|p| p != peer)
                 {
@@ -607,7 +617,8 @@ impl Engine {
                         event = "tun.route_refused",
                         %peer,
                         %net,
-                        "route refused: outside the peer's certificate, or already routed"
+                        "route refused: outside the peer's certificate, already routed, or not \
+                         one accept_routes takes"
                     );
                     continue;
                 }
@@ -621,6 +632,25 @@ impl Engine {
         }
         conn.closed().await;
         added
+    }
+
+    /// Whether `accept_routes` takes `net`, given the networks this machine is on.
+    fn wanted(&self, net: IpNet, connected: &[IpNet]) -> bool {
+        let overlaps = |other: &IpNet| other.contains(&net) || net.contains(other);
+        let overlay = IpNet::new(IpAddr::V6(self.config.overlay), OVERLAY_PREFIX)
+            .expect("a valid prefix length")
+            .trunc();
+        let own = self.config.ipv4.map(|ipv4| IpNet::from(IpAddr::V4(ipv4)));
+        match &self.config.accept_routes {
+            AcceptRoutes::None => false,
+            AcceptRoutes::Only(listed) => listed.iter().any(|listed| listed.contains(&net)),
+            AcceptRoutes::Safe => {
+                net.prefix_len() > 0
+                    && !overlaps(&overlay)
+                    && !own.as_ref().is_some_and(overlaps)
+                    && !connected.iter().any(overlaps)
+            }
+        }
     }
 
     /// Whether a packet from `peer` may be written to the device.

@@ -3872,6 +3872,7 @@ dependencies = [
  "bytes",
  "ipnet",
  "iroh",
+ "libc",
  "rtnetlink",
  "serde",
  "starmole-core",

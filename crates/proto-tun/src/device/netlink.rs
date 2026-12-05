@@ -24,7 +24,7 @@ pub(super) fn kernel_routes(device: u32, ipv4: Option<Ipv4Addr>) -> Result<Route
         while let Some(event) = rx.recv().await {
             let message = route_message(&event, device, ipv4);
             let result = match &event {
-                RouteEvent::Added(_) => handle.route().add(message).replace().execute().await,
+                RouteEvent::Added(_) => handle.route().add(message).execute().await,
                 RouteEvent::Removed(_) => handle.route().del(message).execute().await,
             };
             match result {

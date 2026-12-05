@@ -508,6 +508,43 @@ pub struct ExposeConfig {
     pub routes: Vec<IpNet>,
 }
 
+/// Which of the subnets peers expose this machine routes to them. A peer only ever gets
+/// subnets its certificate covers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AcceptRoutes {
+    /// `false`: none.
+    #[default]
+    None,
+    /// `true`: any, except a default route, anything in the overlay range and anything
+    /// overlapping a network this machine is directly on. Those would take over traffic
+    /// that has nothing to do with the peer.
+    Safe,
+    /// A list: subnets inside these, and nothing else. This is how a default route is
+    /// taken from an exit node.
+    Only(Vec<IpNet>),
+}
+
+impl From<bool> for AcceptRoutes {
+    fn from(accept: bool) -> Self {
+        if accept { Self::Safe } else { Self::None }
+    }
+}
+
+impl<'de> Deserialize<'de> for AcceptRoutes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Flag(bool),
+            Only(Vec<IpNet>),
+        }
+        Ok(match Raw::deserialize(deserializer)? {
+            Raw::Flag(accept) => accept.into(),
+            Raw::Only(nets) => Self::Only(nets),
+        })
+    }
+}
+
 /// The tun device (`starmole up`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -517,7 +554,7 @@ pub struct TunConfig {
     pub enable: bool,
     /// Route to subnets that peers expose.
     #[serde(default)]
-    pub accept_routes: bool,
+    pub accept_routes: AcceptRoutes,
     /// An IPv4 address for this node on the device, for IPv4 subnet routes. Peers list it
     /// as `ipv4` on their entry for this node.
     pub ipv4: Option<Ipv4Addr>,
@@ -1314,7 +1351,17 @@ mod tests {
             "#
         ))
         .unwrap();
-        assert!(c.tun.enable && c.tun.accept_routes);
+        assert!(c.tun.enable && c.tun.accept_routes == AcceptRoutes::Safe);
+        let listed = Config::parse("[tun]\naccept_routes = [\"0.0.0.0/0\"]").unwrap();
+        assert_eq!(
+            listed.tun.accept_routes,
+            AcceptRoutes::Only(vec!["0.0.0.0/0".parse().unwrap()])
+        );
+        assert_eq!(
+            Config::parse("").unwrap().tun.accept_routes,
+            AcceptRoutes::None
+        );
+        assert!(Config::parse("[tun]\naccept_routes = \"yes\"").is_err());
         assert_eq!(c.tun.ipv4, Some("100.64.7.2".parse().unwrap()));
         assert_eq!(
             c.expose.routes,
