@@ -143,11 +143,12 @@ async fn large_output_while_stdin_is_ignored() {
 
 #[tokio::test]
 async fn sh_reading_its_script_from_stdin() {
-    // How greed drives a remote: `sh -s` with the line on stdin.
+    // How greed drives a remote: a shell reading its script from stdin. bash, since dash
+    // reads ahead and would take the line meant for `read` as part of the script.
     let h = Harness::new(r#"["shell"]"#).await;
     let out = h
         .exec(
-            &["sh", "-s"],
+            &["bash", "-s"],
             b"echo ready; read x; echo got:$x\nhello\n".to_vec(),
         )
         .await
