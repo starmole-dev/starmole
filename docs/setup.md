@@ -57,15 +57,31 @@ On the machine that will hold the network key, home here:
 starmole net init
 ```
 
-That writes `~/.config/starmole/network.key` and prints the network id. The network key signs
-certificates, and whoever has it can let anything into the network, so keep it on one
-machine you trust and back it up somewhere offline. If it's lost, you start a new network.
+It asks for a passphrase, writes `~/.config/starmole/network.key` and prints the network id.
+The network key signs certificates, and whoever has it can let anything into the network for
+good: there is no way to change the key of a network. So give it a passphrase, keep it on
+one machine you trust and back it up somewhere offline. If it's lost, you start a new
+network.
 
-The daemon never reads `network.key`. The commands that need it (`net sign`, `net sign-issuer`,
-`revoke`, `net auth` and `net rules`) read it themselves, and the last three hand what they
-sign to the daemon on the same machine, which spreads it. Keep it on one machine: two would
-sign competing revocation lists. If you copied it around while experimenting, delete the
-other copies.
+The passphrase is asked for by the commands that sign with the key (`net sign`,
+`net sign-issuer`, `revoke`, `unrevoke`, `net auth`, `net rules` and `invite --replace`).
+Inviting, renewing and everything day to day never need it, because the daemon never reads
+`network.key`. Pressing Enter at the prompt leaves the key without one, as does
+`net init --no-passphrase`; scripts can give it in `STARMOLE_NETWORK_KEY_PASSPHRASE`.
+
+The key doesn't have to stay on the machine. `--network-key /media/stick/network.key`, or
+`STARMOLE_NETWORK_KEY`, makes every command use the key there, `net init` included, so it
+can live on a stick you only plug in to sign.
+
+The last five of those commands hand what they sign to the daemon on the same machine, which
+spreads it. Keep the key in one place: two would sign competing revocation lists. If you
+copied it around while experimenting, delete the other copies.
+
+On a machine where the daemon runs as you, a peer you allow `shell` or `exec` runs as you
+too. It can read everything in `~/.config/starmole`: the machine's own key, its issuer
+certificate and the network key file. Either give nobody a session on home, or run its
+daemon as root with sessions as another user (see
+[Running the daemon as root](#running-the-daemon-as-root)), and use the passphrase either way.
 
 Add the network id to `~/.config/starmole/config.toml` on home:
 
@@ -252,6 +268,16 @@ certificate with `--route 192.168.1.0/24` (on `starmole net sign` or `invite`), 
 certificate covers it, and the first machine to advertise a subnet keeps it while it's
 connected. The exposing machine has to forward and usually masquerade for that subnet.
 
+`accept_routes = true` leaves out routes that would take over traffic that has nothing to do
+with the peer: a default route, anything in the network's own address range, and anything
+overlapping a network the machine is already on, like your own LAN when the other side uses
+the same `192.168.1.0/24`. To take one of those, name it:
+`accept_routes = ["0.0.0.0/0"]` sends everything through a machine that exposes it. With a
+list, only subnets inside it are taken.
+
+The `tun` capability is every port on the machine. What a peer can reach on it is up to the
+machine's firewall, as for any other network it's on.
+
 ### macOS
 
 The device on macOS is a `utunN` that the system names. Creating it needs root, so it stays
@@ -305,8 +331,10 @@ socks = "1080"             # like ssh -D 1080
 `starmole id` on the target prints its node id. The target has to allow `forward` for this
 machine and expose the destinations; for a SOCKS proxy that reaches anything the target
 can, that's `forward = ["0.0.0.0/0", "::/0"]` in its `[expose]`. Those leave out the target
-itself (`127.0.0.1`, `::1`) and link-local addresses, where cloud metadata services answer;
-list them on their own, like `"127.0.0.1:8250"`, to reach them.
+itself, by `127.0.0.1` and `::1` and by its addresses on its other networks, and the
+addresses where cloud metadata services answer. List them on their own, like
+`"127.0.0.1:8250"` or `"192.168.1.5"`, to reach them. The same goes for `[expose] routes`
+on the tun device.
 
 If an ssh session already holds those ports (`LocalForward` lines), `starmole status` lists the
 forwards as not listening. Close the session, or drop the lines from your ssh config, and
@@ -489,6 +517,17 @@ its connections as soon as it has the list. Vega can't renew either.
 
 Vega's key stays revoked for good, so a certificate somebody kept for it never works again.
 If you revoked the wrong machine, `starmole unrevoke <node id>` takes it back.
+
+Sessions vega had open on other machines end with its connections. The same happens without
+a revocation when a machine loses the right to something: a rule is removed, its tags
+change, or its sign-in runs out. Its open shells, commands and forwards for that end within
+half a minute.
+
+Revoking a machine that issued certificates, like home, is different: every machine it
+invited is turned away too, everywhere, until another issuer invites it again. `starmole
+revoke` says how many that is and asks first; `--yes` skips the question. If home is lost,
+restore the network key somewhere else, sign that machine an issuer certificate as in step
+5, revoke home, and invite the others again from there.
 
 To move a name to a new machine, invite it with `--replace`. On home that revokes the
 machine that had the name right away, before the new one joins. On an issuer without the
@@ -869,6 +908,32 @@ It then renews the certificates you signed with `starmole net sign` too, so noth
 signing again. Do this before the other machines' certificates come up for renewal.
 
 Upgrade one machine first and check it still reaches the others before doing the rest.
+
+## Checking on things
+
+`starmole status` puts a `warning:` line above the peers for anything that will stop the
+machine working if nobody acts: a certificate that's running out because renewing fails, an
+issuer certificate in its last 30 days, a machine holding the network key that can't issue,
+or two machines with the same name.
+
+`starmole doctor` prints the same and nothing else, and exits non-zero when there is
+something, so a timer or your monitoring can run it:
+
+```console
+$ starmole doctor
+this machine's certificate runs out in 4d 2h and getting a new one failed: connecting to
+the issuer: timed out
+```
+
+`starmole access` shows what every machine this one knows may do here, after all the rules
+that apply: your `[[allow]]` rules, signed rules if the machine takes them, and `[[peer]]`
+entries. Run it after changing rules to see that they say what you meant.
+
+```console
+$ starmole access
+laptop  3fa9c1d2e8  shell as alice, forward, tun  (tags admin; user alice)
+nas     b07e55a1c4  service:backup  (tags server)
+```
 
 ## When something doesn't work
 

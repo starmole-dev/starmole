@@ -163,9 +163,10 @@ of the new machine never moves, and the token can't be edited to ask for more.
 Renewal uses the same protocol: a machine with a valid certificate asks its issuer for a
 new one at two thirds of the lifetime, and gets the claims on record for its name. An
 expired certificate can't be renewed; that machine needs a new invite. An issuer only
-renews certificates it signed itself, so a short certificate from one issuer can't be
-turned into a long one by another. It also renews ones the network key signed, within its
-limits, which is how machines signed with `starmole net sign` keep theirs.
+renews certificates for the machines on its record, so a short certificate from one issuer
+can't be turned into a long one by another, and a certificate from a sign-in is never
+renewed: the person signs in again. It also renews ones the network key signed by hand,
+within its limits, which is how machines signed with `starmole net sign` keep theirs.
 
 ## Revocation
 
@@ -181,9 +182,14 @@ net rules` for the network policy. The daemon never reads the key: a bug in it, 
 anything it runs, can't leak it or sign with it. It issues with an issuer certificate like
 any other issuer.
 
-If you restore `network.key` on a new machine, let its daemon sync once before revoking
-anything: the commands start from the newest list and policy that daemon has. Serials never
-go below the current time, so its lists replace the old ones either way.
+If you restore `network.key` on a new machine, let its daemon reach the others before
+revoking anything: the commands start from the newest list and policy that daemon has, and
+wait a few seconds for it to ask around when it has none. Serials never go below the current
+time, so a list signed there replaces the old ones either way, including what they revoked.
+
+Sessions are allowed when they start. So that a right taken away also ends what it opened,
+each machine checks its open connections whenever certificates, rules or the policy change
+and every half minute besides, and closes those whose peer may no longer have them.
 
 ## From a few machines to many
 
@@ -292,8 +298,8 @@ or `/etc/starmole` for a daemon running as root:
 | `cert` | This machine's certificate chain. |
 | `ssh.cert` | An SSH certificate for this machine's key, used when there's no `cert`. |
 | `peers` | Certificates and the revocation list learned from other members. |
-| `connections.log` | Who connected and what they did; `starmole log` shows it. Moves to `connections.log.1` at 1 MiB. |
-| `network.key` | The network key, on the machine that ran `starmole net init`. Only commands read it. |
+| `connections.log` | Who connected and what they did; `starmole log` shows it. Moves to `connections.log.1` at 8 MiB. Long values are cut, and a flood of refusals is summed up in one line, so nobody can push the history out by being turned away a lot. |
+| `network.key` | The network key, on the machine that ran `starmole net init`, sealed with a passphrase if you gave one. Only commands read it. `--network-key` keeps it somewhere else. |
 | `network.state` | The last revocation list and policy signed with it there. |
 | `issuer.cert` | An issuer certificate, on a machine the network key delegated to. |
 | `issuer` | Open invites and issued names, on issuers. |

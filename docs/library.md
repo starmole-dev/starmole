@@ -110,6 +110,7 @@ program:
 - `starmole::admin::Admin` does what needs the network key, like `starmole revoke` and
   `starmole net rules`: it reads `network.key` from a config directory, signs, and hands the
   result to the daemon on a socket. It runs next to the daemon, never inside it.
+  `Admin::open_with` takes a function that gives the passphrase, for a key that has one.
 
 Together they cover machines that admit themselves through a program of yours: invite each
 new machine with a tag like `pending` that no rule matches, let it report to your node over

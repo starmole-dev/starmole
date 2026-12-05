@@ -51,6 +51,8 @@ network's key signs, so adding a machine doesn't mean editing every other machin
   keep their keys and names.
 - `starmole log` lists who connected and what they did: shells and commands with the user and exit
   code, forwards and denials. The daemon's own log (journald) gets the same events.
+- `starmole access` shows what every machine may do on this one, and `starmole doctor` says
+  what will stop this one working if nobody acts, like a certificate that can't be renewed.
 
 ## Install
 
@@ -82,7 +84,7 @@ On the first machine, which will hold the network key:
 
 ```bash
 starmole init                                   # this machine's key
-starmole net init                               # the network's key; prints the network id
+starmole net init                               # the network's key; asks for a passphrase
 ```
 
 Put the network id in `~/.config/starmole/config.toml`:

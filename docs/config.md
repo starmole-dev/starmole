@@ -69,7 +69,7 @@ What peers may reach through this machine.
 
 | Key | What |
 |---|---|
-| `forward` | Destinations for forwards and SOCKS from peers with the `forward` cap: `ADDR:PORT` for one port, or an address or CIDR for any port. Names aren't allowed here; the rules match the addresses names resolve to. Loopback and link-local addresses only match a rule inside their range, so `0.0.0.0/0` doesn't reach `127.0.0.1` or `169.254.169.254`. Empty means nothing. |
+| `forward` | Destinations for forwards and SOCKS from peers with the `forward` cap: `ADDR:PORT` for one port, or an address or CIDR for any port. Names aren't allowed here; the rules match the addresses names resolve to. Loopback, link-local and cloud metadata addresses only match a rule inside their range, so `0.0.0.0/0` doesn't reach `127.0.0.1` or `169.254.169.254`, and this machine's own addresses only match a rule for that one address. Empty means nothing. |
 | `routes` | Subnets behind this machine that peers with the `tun` cap may reach over the tun device. Others only route them here if this machine's certificate has them (`--route`). This machine has to forward, and usually masquerade, for them. |
 
 ## `[tun]`
@@ -78,7 +78,7 @@ What peers may reach through this machine.
 |---|---|---|
 | `enable` | `false` | Bring the device up when the daemon starts. `starmole up` and `starmole down` work either way. |
 | `ipv4` | from certificate | This machine's IPv4 address on the device. Without it, the `ipv4` in its certificate is used, if there is one. |
-| `accept_routes` | `false` | Install routes for subnets peers expose, when the peer's certificate covers them (`--route`) and no other peer has the subnet. |
+| `accept_routes` | `false` | Install routes for subnets peers expose, when the peer's certificate covers them (`--route`) and no other peer has the subnet. `true` takes any but a default route, the network's own address range and what overlaps a network this machine is on. A list, like `["0.0.0.0/0"]`, takes subnets inside it and nothing else. |
 | `congestion` | `"fixed"` | Congestion control for tun connections: `"fixed"` (a fixed 8 MiB window, best on lossy links), `"cubic"` or `"bbr"`. |
 
 The device is `starmole0` on Linux and a `utunN` on macOS. It needs `CAP_NET_ADMIN` on
