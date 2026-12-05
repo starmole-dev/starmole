@@ -233,6 +233,20 @@ async fn stale_socket_is_replaced() {
 }
 
 #[tokio::test]
+async fn bind_socket_sets_the_mode_of_a_directory_it_makes_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o751)).unwrap();
+    bind_socket(&dir.path().join("s.sock")).await.unwrap();
+    assert_eq!(mode(dir.path()), 0o751);
+
+    let made = dir.path().join("run");
+    bind_socket(&made.join("s.sock")).await.unwrap();
+    assert_eq!(mode(&made), 0o700);
+}
+
+#[tokio::test]
 async fn exec_through_socket() {
     use starmole_proto_shell::exec::{self, ExecRequest};
 

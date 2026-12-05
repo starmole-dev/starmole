@@ -1152,7 +1152,9 @@ async fn splice(
 /// what [`permitted`] allows.
 pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
     let shared = starmole_core::is_root() || path == Path::new(ipc::SYSTEM_SOCKET);
-    if let Some(dir) = path.parent() {
+    // Only a directory made here gets a mode: an existing one, like a home directory someone
+    // pointed the socket into, is left as its owner set it.
+    if let Some(dir) = path.parent().filter(|dir| !dir.exists()) {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         let mode = if shared { 0o755 } else { 0o700 };
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;

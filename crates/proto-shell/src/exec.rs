@@ -160,6 +160,7 @@ where
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
     let spawned = {
         let _spawning = crate::pty::spawning();
@@ -172,6 +173,7 @@ where
             return Err(e.into());
         }
     };
+    let mut group = ProcessGroup(child.id());
     let command = request.command.join(" ");
     write_frame(&mut send, &ShellReply::Ok).await?;
     tracing::info!(
@@ -210,6 +212,8 @@ where
             },
             status = child.wait(), if exit_code.is_none() => {
                 let status = status?;
+                // Reaped: its id may be reused, and what it left running may keep going.
+                group.disarm();
                 exit_code = Some(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
                 drain.as_mut().reset(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
             }
@@ -221,6 +225,25 @@ where
     write_frame(&mut send, &ExecServerFrame::Exit(code)).await?;
     tracing::info!(target: audit::TARGET, event = "exec.end", %peer, code, "exec ended");
     Ok(())
+}
+
+/// The process group a command runs in, killed when this is dropped, so what it started goes
+/// when the client does.
+struct ProcessGroup(Option<u32>);
+
+impl ProcessGroup {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if let Some(Ok(pgid)) = self.0.map(libc::pid_t::try_from) {
+            // SAFETY: kill has no memory effects; a negative pid names the group.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
+    }
 }
 
 /// Feeds client frames into the command's stdin. Writing here, rather than in the main

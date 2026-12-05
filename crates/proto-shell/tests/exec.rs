@@ -217,6 +217,38 @@ async fn hangup_kills_the_command() {
 }
 
 #[tokio::test]
+async fn hangup_kills_what_the_command_started_too() {
+    let h = Harness::new(r#"["shell"]"#).await;
+    let (mut send, mut recv) = h.conn.open_bi().await.unwrap();
+    let request = ExecRequest {
+        command: vec!["sleep 60 & echo $!; wait".into()],
+        env: vec![],
+        forwards: vec![],
+        user: None,
+    };
+    write_frame(&mut send, &request).await.unwrap();
+    let reply: ShellReply = read_frame(&mut recv).await.unwrap().unwrap();
+    assert_eq!(reply, ShellReply::Ok);
+    let Some(ExecServerFrame::Stdout(data)) = read_frame(&mut recv).await.unwrap() else {
+        panic!("expected stdout");
+    };
+    let pid: u32 = String::from_utf8(data).unwrap().trim().parse().unwrap();
+    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+    assert!(proc.exists());
+
+    send.finish().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while proc.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background pid {pid} still running"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn connection_loss_kills_command_blocked_on_stdin() {
     // The command never reads stdin, so the server's stdin writer blocks once the pipe
     // fills. Losing the connection must still kill it.
