@@ -148,16 +148,35 @@ mod linux {
         }
     }
 
-    /// Delete commands for the rules in an `iptables -S INPUT` listing that carry [`COMMENT`].
+    /// Delete commands for the rules in an `iptables -S INPUT` listing that a previous run
+    /// added: the rule [`Rule`] makes, for any port. Other rules with the comment are left.
     pub(super) fn leftovers(listing: &str) -> Vec<Vec<&str>> {
         listing
             .lines()
-            .filter(|line| line.split_whitespace().any(|word| word == COMMENT))
-            .filter_map(|line| line.strip_prefix("-A "))
-            .map(|rule| {
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .filter(|words| match words.as_slice() {
+                [
+                    "-A",
+                    "INPUT",
+                    "-p",
+                    "udp",
+                    "-m",
+                    "udp",
+                    "--dport",
+                    port,
+                    "-m",
+                    "comment",
+                    "--comment",
+                    COMMENT,
+                    "-j",
+                    "ACCEPT",
+                ] => port.parse::<u16>().is_ok_and(|port| port != 0),
+                _ => false,
+            })
+            .map(|words| {
                 ["-w", "-D"]
                     .into_iter()
-                    .chain(rule.split_whitespace())
+                    .chain(words.into_iter().skip(1))
                     .collect()
             })
             .collect()
@@ -237,11 +256,14 @@ mod tests {
     use super::linux::{SAFE_PATH, leftovers, run_output};
 
     #[test]
-    fn finds_only_its_own_leftovers() {
+    fn finds_only_rules_it_would_have_added() {
         let listing = "\
 -P INPUT ACCEPT
 -A INPUT -p udp -m udp --dport 39099 -m comment --comment starmole-udp -j ACCEPT
 -A INPUT -p tcp -m tcp --dport 22 -m comment --comment starmole -j ACCEPT
+-A INPUT -s 10.0.0.0/8 -p udp -m udp --dport 39099 -m comment --comment starmole-udp -j ACCEPT
+-A INPUT -p udp -m udp --dport 39099 -m comment --comment starmole-udp -j DROP
+-A INPUT -p udp -m udp --dport 0 -m comment --comment starmole-udp -j ACCEPT
 -A INPUT -j nixos-fw
 ";
         assert_eq!(
