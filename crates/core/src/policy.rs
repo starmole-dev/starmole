@@ -249,13 +249,14 @@ impl CertCache {
         *self.sign_in.write().expect("cert cache lock poisoned") = sign_in;
     }
 
-    /// Runs `f` on `peer`'s identity and whether its user, groups and principals count, if it
-    /// has a credential that hasn't expired at `now`.
+    /// Runs `f` on `peer`'s identity, whether its user, groups and principals count, and a
+    /// test of whether no other valid credential has its name, if it has a credential that
+    /// hasn't expired at `now`.
     pub fn with_people<T>(
         &self,
         peer: &EndpointId,
         now: u64,
-        f: impl FnOnce(&Identity, People) -> T,
+        f: impl FnOnce(&Identity, People, &dyn Fn() -> bool) -> T,
     ) -> Option<T> {
         let held = self.read();
         let entry = held.get(peer).filter(|h| h.valid_at(now))?;
@@ -272,13 +273,21 @@ impl CertCache {
             Some(sign_in) if now < sign_in.from => People::CountUntil(sign_in.from),
             Some(_) => People::Ignored,
         };
-        Some(f(&entry.verified.identity, people))
+        let name = &entry.verified.identity.name;
+        let unique_name = || {
+            held.values()
+                .filter(|h| h.verified.identity.name == *name && h.valid_at(now))
+                .take(2)
+                .count()
+                == 1
+        };
+        Some(f(&entry.verified.identity, people, &unique_name))
     }
 
     /// `peer`'s identity as rules see it: without user, groups and principals when they
     /// don't count, as once the network requires sign-in and it hasn't signed in.
     pub fn counted_identity(&self, peer: &EndpointId, now: u64) -> Option<Identity> {
-        self.with_people(peer, now, |identity, people| {
+        self.with_people(peer, now, |identity, people, _| {
             let mut identity = identity.clone();
             if people == People::Ignored {
                 identity.user = None;
@@ -371,14 +380,21 @@ impl CertCache {
 
 impl Selector {
     /// Whether this matches `peer`, with `identity` from its credential. Users, groups and
-    /// principals only match when `people` count.
-    pub(crate) fn matches(&self, peer: &EndpointId, identity: &Identity, people: bool) -> bool {
+    /// principals only match when `people` count, and names only when `unique_name` says no
+    /// other machine holds the same one, so an issuer allowed any name can't pose as another.
+    pub(crate) fn matches(
+        &self,
+        peer: &EndpointId,
+        identity: &Identity,
+        people: bool,
+        unique_name: &dyn Fn() -> bool,
+    ) -> bool {
         match self {
             Selector::Tag(tag) => identity.tags.contains(tag),
             Selector::Group(group) => people && identity.groups.contains(group),
             Selector::User(user) => people && identity.user.as_ref() == Some(user),
             Selector::Principal(principal) => people && identity.principals.contains(principal),
-            Selector::Name(name) => identity.name == *name,
+            Selector::Name(name) => identity.name == *name && unique_name(),
             Selector::Node(node) => node == peer,
             Selector::Member => true,
         }
@@ -419,12 +435,15 @@ impl Policy for CertPolicy {
     fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
         let signed = self.certs.signed_rules();
         self.certs
-            .with_people(peer, cert::now(), |identity, people| {
+            .with_people(peer, cert::now(), |identity, people, unique_name| {
                 let allowed = |count: bool| {
                     let has = |test: &dyn Fn(&CapName) -> bool| {
                         self.rules.iter().chain(signed.iter()).any(|rule| {
                             rule.caps.iter().any(test)
-                                && rule.from.iter().any(|s| s.matches(peer, identity, count))
+                                && rule
+                                    .from
+                                    .iter()
+                                    .any(|s| s.matches(peer, identity, count, unique_name))
                         })
                     };
                     grants(has, cap, &self.expose, &self.routes)
@@ -454,13 +473,17 @@ impl Policy for CertPolicy {
     fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String> {
         let signed = self.certs.signed_rules();
         self.certs
-            .with_people(peer, cert::now(), |identity, people| {
+            .with_people(peer, cert::now(), |identity, people, unique_name| {
                 let count = people != People::Ignored;
                 let matching = self
                     .rules
                     .iter()
                     .chain(signed.iter())
-                    .filter(|rule| rule.from.iter().any(|s| s.matches(peer, identity, count)))
+                    .filter(|rule| {
+                        rule.from
+                            .iter()
+                            .any(|s| s.matches(peer, identity, count, unique_name))
+                    })
                     .map(|rule| (&rule.caps[..], &rule.users[..]));
                 users_granted(matching, cap)
             })
@@ -963,12 +986,24 @@ mod tests {
             // Before the date they still count.
             require(now + 3_600, vec![unrelated]);
             assert!(p.authorize(&peer, &Capability::Exec));
-            assert!(!net.certs.counted_identity(&peer, now).unwrap().groups.is_empty());
+            assert!(
+                !net.certs
+                    .counted_identity(&peer, now)
+                    .unwrap()
+                    .groups
+                    .is_empty()
+            );
 
             // A credential from an auth service counts.
             require(now - 1, vec![issuer.id()]);
             assert!(p.authorize(&peer, &Capability::Exec));
-            assert!(!net.certs.counted_identity(&peer, now).unwrap().groups.is_empty());
+            assert!(
+                !net.certs
+                    .counted_identity(&peer, now)
+                    .unwrap()
+                    .groups
+                    .is_empty()
+            );
 
             net.certs.set_sign_in(None);
             assert!(p.authorize(&peer, &Capability::Exec));
@@ -985,6 +1020,17 @@ mod tests {
             assert!(p.authorize(&admit(&net, tagged(&[])), &status));
             assert!(!p.authorize(&admit(&net, tagged(&[])), &Capability::Shell));
             assert!(!p.authorize(&node(), &status), "no certificate");
+        }
+
+        #[test]
+        fn a_name_rule_matches_nobody_while_two_machines_hold_the_name() {
+            let net = net();
+            let p = policy(&net, "[[allow]]\nfrom = [\"name:n\"]\ncaps = [\"exec\"]");
+            let real = admit(&net, tagged(&[]));
+            assert!(p.authorize(&real, &Capability::Exec));
+            let impostor = admit(&net, tagged(&[]));
+            assert!(!p.authorize(&impostor, &Capability::Exec));
+            assert!(!p.authorize(&real, &Capability::Exec));
         }
 
         #[test]

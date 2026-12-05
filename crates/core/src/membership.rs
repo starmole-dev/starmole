@@ -427,7 +427,7 @@ impl Membership {
             .filter_map(|signed| match signed.parse() {
                 Ok((on, rule)) => on
                     .iter()
-                    .any(|s| s.matches(&me, &identity, true))
+                    .any(|s| s.matches(&me, &identity, true, &|| true))
                     .then_some(rule),
                 Err(e) => {
                     tracing::warn!("skipping signed rule \"{signed}\": {e:#}");
