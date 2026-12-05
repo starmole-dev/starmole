@@ -3,6 +3,8 @@
 #   sudo install -m 755 starmole /usr/local/bin/starmole
 #   sudo cp contrib/systemd/starmole-root.service /etc/systemd/system/starmole.service
 #   sudo systemctl enable --now starmole
+# No sandboxing options on purpose: the sessions it starts would inherit them, and couldn't run
+# containers, load modules or reach devices the way they can over ssh.
 [Unit]
 Description=starmole daemon
 Wants=network-online.target

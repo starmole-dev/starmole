@@ -49,6 +49,8 @@ in
           Run the daemon as root, with its config in /etc/starmole, so sessions can run as
           the local users in each rule's `as`. Otherwise it runs as the `starmole` user,
           with its config in /var/lib/starmole, and sessions run as that user.
+          As root it gets no systemd sandboxing: sessions would inherit it, and couldn't run
+          containers, load modules or reach devices the way they can over ssh.
         '';
       };
 
@@ -178,12 +180,17 @@ in
             "CAP_NET_ADMIN"
             "CAP_NET_RAW"
           ];
+          # ProtectClock limits devices to the clock's; the tun device is opened too.
+          DeviceAllow = lib.optionals cfg.tun [ "/dev/net/tun rw" ];
           NoNewPrivileges = true;
           ProtectSystem = "strict";
           ProtectHome = true;
           PrivateTmp = true;
           ProtectKernelTunables = true;
           ProtectKernelModules = true;
+          ProtectKernelLogs = true;
+          ProtectClock = true;
+          ProtectHostname = true;
           ProtectControlGroups = true;
           RestrictNamespaces = true;
           LockPersonality = true;
