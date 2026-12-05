@@ -7,8 +7,8 @@ ports. The same steps work for any number of machines.
 ## 1. Install
 
 Download a release from [GitHub](https://github.com/starmole-dev/starmole/releases) and copy
-the binaries somewhere on your `PATH`. The Linux builds are static, for x86_64 and aarch64, and the macOS
-one is signed and runs on Apple silicon and Intel:
+the binaries somewhere on your `PATH`. The Linux builds are static, for x86_64 and aarch64,
+and the macOS one is signed and runs on Apple silicon and Intel:
 
 ```bash
 curl -LO https://github.com/starmole-dev/starmole/releases/latest/download/starmole-x86_64-linux.tar.gz
@@ -63,8 +63,9 @@ machine you trust and back it up somewhere offline. If it's lost, you start a ne
 
 The daemon never reads `network.key`. The commands that need it (`net sign`, `net sign-issuer`,
 `revoke`, `net auth` and `net rules`) read it themselves, and the last three hand what they
-sign to the daemon on the same machine, which spreads it. Keep it on one machine: two would sign competing
-revocation lists. If you copied it around while experimenting, delete the other copies.
+sign to the daemon on the same machine, which spreads it. Keep it on one machine: two would
+sign competing revocation lists. If you copied it around while experimenting, delete the
+other copies.
 
 Add the network id to `~/.config/starmole/config.toml` on home:
 
@@ -272,15 +273,15 @@ GREED_SSH=starmole-ssh greed ssh vega
 ```
 
 `starmole-ssh` reads ssh's command line, runs the command through `starmole exec`, or opens a
-shell when there is none. Options that only tune ssh's connection (`-p`, `-i`, `-o ConnectTimeout=...`,
-`-T`) are ignored; `-A` and `-o ForwardAgent=yes` forward your agent. `starmole-ssh -G host`
-runs `ssh -G host`, so a program asking what your ssh config says about a host gets the real
-answer. Greed does that to decide whether to forward your agent, so `ForwardAgent yes` in
-`~/.ssh/config` works with `GREED_SSH=starmole-ssh`. A user, as in
-`deploy@vega` or `-l deploy`, is passed on: a daemon running as root starts the
-session as that user if a rule allows it, and one running as a normal user refuses anyone
-but itself. Port forwarding options (`-L`, `-R`, `-D`) are refused: forwards come from
-`config.toml` or `starmole forward`, as below.
+shell when there is none. Options that only tune ssh's connection (`-p`, `-i`,
+`-o ConnectTimeout=...`, `-T`) are ignored; `-A` and `-o ForwardAgent=yes` forward your
+agent. `starmole-ssh -G host` runs `ssh -G host`, so a program asking what your ssh config
+says about a host gets the real answer. Greed does that to decide whether to forward your
+agent, so `ForwardAgent yes` in `~/.ssh/config` works with `GREED_SSH=starmole-ssh`. A user,
+as in `deploy@vega` or `-l deploy`, is passed on: a daemon running as root starts the session
+as that user if a rule allows it, and one running as a normal user refuses anyone but itself.
+Port forwarding options (`-L`, `-R`, `-D`) are refused: forwards come from `config.toml` or
+`starmole forward`, as below.
 
 ## Always-on forwards
 
@@ -481,11 +482,10 @@ On home:
 starmole revoke vega
 ```
 
-Home signs a new revocation list and sends it to a few members right away, and each one
-passes it on as soon as it has it. A member that was offline catches up when it next
-syncs.
-Each member drops vega and closes its connections as soon as it has the list.
-Vega can't renew either.
+The command signs a new revocation list with the network key and hands it to home's daemon,
+which sends it to a few members right away. Each one passes it on as soon as it has it, and
+a member that was offline catches up when it next syncs. Each member drops vega and closes
+its connections as soon as it has the list. Vega can't renew either.
 
 To move a name to a new machine, invite it with `--replace`. The old machine is revoked as
 the new one joins.
@@ -500,12 +500,12 @@ starmole net sign-issuer 51f8a2c9e3... --names 'server-*' --tags 'server-*' --ma
 ```
 
 Install the printed `starmoleissuer1:` text on that machine with `starmole cert install` and
-`starmole reload`.
-It can then `starmole invite` and renew machines, but only with names and tags matching
-`server-*` and certificates of at most 7 days. `--names` is required: rules can match names,
-so an issuer that could hand out any name could hand out `home`. Use `'*'` if you trust it with
-any name. It can't revoke; `starmole revoke` stays with the network key. It does check the
-network's revocation list, and won't renew a machine that's on it.
+`starmole reload`. It can then `starmole invite` and renew machines, but only with names and
+tags matching `server-*` and certificates of at most 7 days. `--names` is required: rules
+can match names, so an issuer that could hand out any name could hand out `home`. Use `'*'`
+if you trust it with any name, or `--any` for no limits at all. It can't revoke; `starmole
+revoke` stays with the network key. It does check the network's revocation list, and won't
+renew a machine that's on it.
 
 If two machines end up with the same name, commands like `starmole shell vega` refuse it and
 list both node ids, and `name:vega` rules match neither until one is gone. Use the right id,

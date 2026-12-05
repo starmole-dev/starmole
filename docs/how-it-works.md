@@ -65,8 +65,8 @@ Connections go through [iroh](https://iroh.computer):
   aren't handled yet.
 
 The relay only ever sees encrypted QUIC packets. `starmole status` and `starmole ping` show
-whether a connection is direct or relayed. `starmole status` also lists members it isn't connected to,
-and when each was last connected.
+whether a connection is direct or relayed. `starmole status` also lists members it isn't
+connected to, and when each was last connected.
 
 ## Protocols
 
@@ -169,10 +169,11 @@ limits, which is how machines signed with `starmole net sign` keep theirs.
 
 ## Revocation
 
-The network key signs a revocation list: node keys that are no longer members, each until its last certificate would have expired anyway. A new list has
-a higher serial number and replaces older ones. It spreads through the same sync as the
-certificates, and is pushed as soon as it changes. A machine that gets it drops the revoked
-certificates, removes their tun routes and closes their connections.
+The network key signs a revocation list: node keys that are no longer members, each until
+its last certificate would have expired anyway. A new list has a higher serial number and
+replaces older ones. It spreads through the same sync as the certificates, and is pushed as
+soon as it changes. A machine that gets it drops the revoked certificates, removes their tun
+routes and closes their connections.
 
 `starmole revoke` signs the list on the machine that holds `network.key`, reading the key
 itself, and hands it to the daemon there to spread. So do `starmole net auth` and `starmole
@@ -246,9 +247,9 @@ doesn't exist.
 
 Every member gets an IPv6 address in a /48 derived from the network id, with the rest
 derived from its node id, so nobody hands out addresses and collisions are vanishingly
-unlikely. A machine routes the
-whole /48 to its device. Packets to an address go to the peer it belongs to, and packets
-from a peer are only accepted if their source address belongs to that peer.
+unlikely. A machine routes the whole /48 to its device. Packets to an address go to the peer
+it belongs to, and packets from a peer are only accepted if their source address belongs to
+that peer.
 
 Routes come from `[[peer]]` entries and from members' certificates, and change as members
 join, leave or are revoked. Subnets a machine exposes are announced to peers when the tun
@@ -300,5 +301,6 @@ or `/etc/starmole` for a daemon running as root:
 The daemon's socket is `$XDG_RUNTIME_DIR/starmole/daemon.sock`, or
 `~/.local/state/starmole/daemon.sock` where `XDG_RUNTIME_DIR` isn't set, as on macOS. Only
 its user can open it. A system daemon (as root, or as a service user like the NixOS
-module's) listens on `/var/run/starmole/daemon.sock`, which every local user can open; it asks
-the kernel who is on the other end of each connection and lets only root and the `[daemon] operators` do more than look.
+module's) listens on `/var/run/starmole/daemon.sock`, which every local user can open; it
+asks the kernel who is on the other end of each connection and lets only root and the
+`[daemon] operators` do more than look.

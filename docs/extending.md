@@ -38,7 +38,8 @@ Six places where something can plug in. The first three exist today, and the six
 
 `[credential] helper` is a command that gets this node a credential, usually by signing its
 key somewhere you already sign SSH keys: Vault, step-ca, your own `ssh-keygen` CA.
-`starmole login` runs it and installs what it prints. See [setup](setup.md#signing-in-with-a-credential-helper).
+`starmole login` runs it and installs what it prints. See
+[setup](setup.md#signing-in-with-a-credential-helper).
 
 The command gets:
 
@@ -152,9 +153,10 @@ keeps the name, tags and addresses of the machine's current certificate, adds th
 cuts the result down to what its issuer certificate allows and to `[exchange] ttl`, and
 signs. Leave `name` out unless the verifier knows the machine, like one that looks its key
 up in a fleet's records. Rules can match names, so the issuer certificate should limit
-names to that fleet's pattern (`--names 'node-*'`). A device-flow sign-in at an identity provider is a verifier that shows a URL and
-waits; one that checks a password and a one-time code asks twice. Either way the program
-runs on the auth service, so the machines signing in need nothing but `starmole login`.
+names to that fleet's pattern (`--names 'node-*'`). A device-flow sign-in at an identity
+provider is a verifier that shows a URL and waits; one that checks a password and a one-time
+code asks twice. Either way the program runs on the auth service, so the machines signing in
+need nothing but `starmole login`.
 
 Every sign-in shows up in `starmole log` as `exchange.issued` or `exchange.refused`, with
 the kind and the name or reason. At most 16 run at once.
