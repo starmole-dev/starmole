@@ -346,7 +346,9 @@ gets one line of JSON before anything else:
 {"node":"8ef4e52d...","name":"laptop","tags":["admin"],"user":null,"groups":[],"principals":[],"ipv4":null}
 ```
 
-A machine let in by a `[[peer]]` entry rather than a certificate only gets its `node`.
+A machine let in by a `[[peer]]` entry rather than a certificate only gets its `node`. Once the
+network requires sign-in, machines that haven't signed in get no `user`, `groups` or
+`principals`, the same as this machine's own rules see them.
 That's how a program can tell people apart without passwords of its own. Only point it at
 a program that expects the line and listens on loopback or a Unix socket, so nothing else
 can connect to it and send a line of its own.

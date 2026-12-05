@@ -238,11 +238,11 @@ pub enum Access {
 pub struct Peers(Arc<SharedPolicy>);
 
 impl Peers {
-    /// What `peer`'s certificate says about it, if it holds one this node accepts.
+    /// What `peer`'s certificate says about it, if it holds one this node accepts. The user and
+    /// groups are left out when this node's rules ignore them, as when the network requires
+    /// sign-in and the peer hasn't signed in.
     pub fn identity(&self, peer: &EndpointId) -> Option<Identity> {
-        self.0
-            .cache
-            .with_identity(peer, cert::now(), Identity::clone)
+        self.0.cache.counted_identity(peer, cert::now())
     }
 
     /// Whether this node's rules let `peer` use `cap`.

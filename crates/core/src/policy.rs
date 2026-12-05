@@ -275,6 +275,20 @@ impl CertCache {
         Some(f(&entry.verified.identity, people))
     }
 
+    /// `peer`'s identity as rules see it: without user, groups and principals when they
+    /// don't count, as once the network requires sign-in and it hasn't signed in.
+    pub fn counted_identity(&self, peer: &EndpointId, now: u64) -> Option<Identity> {
+        self.with_people(peer, now, |identity, people| {
+            let mut identity = identity.clone();
+            if people == People::Ignored {
+                identity.user = None;
+                identity.groups.clear();
+                identity.principals.clear();
+            }
+            identity
+        })
+    }
+
     /// The nodes holding a valid credential with name `name`. More than one means someone
     /// else claims the name too, as an issuer allowed any name or an SSH CA can.
     pub fn find_name(&self, name: &str, now: u64) -> Vec<EndpointId> {
@@ -942,14 +956,19 @@ mod tests {
             require(now - 1, vec![unrelated]);
             assert!(!p.authorize(&peer, &Capability::Exec));
             assert!(p.authorize(&peer, &Capability::Tun));
+            let shown = net.certs.counted_identity(&peer, now).unwrap();
+            assert!(shown.groups.is_empty() && shown.user.is_none(), "{shown:?}");
+            assert!(!shown.tags.is_empty());
 
             // Before the date they still count.
             require(now + 3_600, vec![unrelated]);
             assert!(p.authorize(&peer, &Capability::Exec));
+            assert!(!net.certs.counted_identity(&peer, now).unwrap().groups.is_empty());
 
             // A credential from an auth service counts.
             require(now - 1, vec![issuer.id()]);
             assert!(p.authorize(&peer, &Capability::Exec));
+            assert!(!net.certs.counted_identity(&peer, now).unwrap().groups.is_empty());
 
             net.certs.set_sign_in(None);
             assert!(p.authorize(&peer, &Capability::Exec));

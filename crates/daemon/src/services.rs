@@ -158,10 +158,7 @@ impl ServiceServer {
             #[serde(flatten)]
             identity: Option<&'a Identity>,
         }
-        let identity = self
-            .policy
-            .cache
-            .with_identity(peer, cert::now(), Clone::clone);
+        let identity = self.policy.cache.counted_identity(peer, cert::now());
         let mut line = serde_json::to_vec(&Line {
             node: peer.to_string(),
             identity: identity.as_ref(),

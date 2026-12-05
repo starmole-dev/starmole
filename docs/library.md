@@ -91,7 +91,8 @@ members-only protocol needs before it lets the machine in.
 
 Inside the handler, `Peers` says who's connecting:
 
-- `identity(peer)` gives the name, tags, user and groups from the peer's certificate.
+- `identity(peer)` gives the name, tags, user and groups from the peer's certificate. When
+  the network requires sign-in, the user and groups are left out until the peer signs in.
 - `authorize(peer, cap)` asks this node's `[[allow]]` rules, the same way shell and
   forwards do.
 
