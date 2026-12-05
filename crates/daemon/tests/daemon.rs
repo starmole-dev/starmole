@@ -20,7 +20,37 @@ struct Node {
     socket: PathBuf,
 }
 
+/// Takes no events itself, but never tells a callsite it's unwanted for good: whether it's
+/// wanted depends on the thread, as with [`record_into`].
+struct Undecided;
+
+impl tracing::Subscriber for Undecided {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 async fn start(key: SecretKey, config_toml: &str) -> Node {
+    // Some subscriber everywhere, so an event first seen on a thread without one isn't cached
+    // as unwanted and then skipped on a thread that records it ([`record_into`]).
+    static GLOBAL: std::sync::Once = std::sync::Once::new();
+    GLOBAL.call_once(|| {
+        tracing::subscriber::set_global_default(Undecided).unwrap();
+    });
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("config.toml"), config_toml).unwrap();
     let config_dir = ConfigDir::new(dir.path());
