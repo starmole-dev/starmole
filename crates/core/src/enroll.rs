@@ -5,7 +5,7 @@
 //! with the claims to grant, so a token can't be edited to ask for more. A joining node's
 //! private key never leaves it: the issuer certifies the key the node connected with.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::Duration;
@@ -183,9 +183,10 @@ fn load_state(path: &Path) -> Result<State> {
     .with_context(|| format!("reading {}", path.display()))
 }
 
-/// Signs certificates for invites and renewals, with the network key or as an issuer the
-/// network key delegated to. Its state (open invites, the name each node holds and the
-/// revocation list) is kept in a file.
+/// Signs certificates for invites and renewals as an issuer the network key delegated to, as
+/// daemons do, or with the network key itself, as the CLI does to sign revocation lists and
+/// the network policy. Its state (open invites, the name each
+/// node holds, the revocation list and the policy) is kept in a file.
 #[derive(Debug)]
 pub struct Issuer {
     /// Signs certificates: the network key, or this node's key when delegated.
@@ -407,9 +408,11 @@ impl Issuer {
     /// Re-signs a node's certificate with the claims on record for its name. A valid
     /// certificate for a name with no record (signed by hand) creates the record.
     ///
-    /// Only certificates this issuer signed are renewed. Others, like the short ones an auth
-    /// service hands out after a sign-in, would otherwise last forever. `network_list` is the
-    /// newest revocation list this node has: a delegated issuer signs none of its own.
+    /// Only certificates this issuer or the network key signed are renewed, the latter
+    /// within this issuer's limits, so machines keep working when signing moves off the
+    /// network key. Others, like the short ones an auth service hands out after a sign-in,
+    /// would otherwise last forever. `network_list` is the newest revocation list this node
+    /// has: a delegated issuer signs none of its own.
     pub fn renew(
         &self,
         node: EndpointId,
@@ -417,8 +420,9 @@ impl Issuer {
         network_list: Option<RevocationList>,
         now: u64,
     ) -> Result<Chain> {
-        if chain.member.body.issuer != self.key.public() {
-            bail!("this issuer only renews certificates it signed itself");
+        let signer = chain.member.body.issuer;
+        if signer != self.key.public() && signer != *self.network.public_key() {
+            bail!("this issuer only renews certificates it or the network key signed");
         }
         let mut state = self.lock();
         let mut revocations = state.revoked(self.network);
@@ -638,6 +642,29 @@ impl Issuer {
         Ok(policy)
     }
 
+    /// Drops the records of machines whose keys `list` revokes, so their names can be given
+    /// out again.
+    pub fn forget_revoked(&self, list: &RevocationList) -> Result<()> {
+        let revoked: HashSet<EndpointId> = list
+            .body
+            .entries
+            .iter()
+            .filter_map(|(revoked, _)| match revoked {
+                Revoked::Key(node) => Some(*node),
+                Revoked::Cert(_) => None,
+            })
+            .collect();
+        let mut state = self.lock();
+        let before = state.issued.len();
+        state
+            .issued
+            .retain(|_, issued| !revoked.contains(&issued.node));
+        if state.issued.len() != before {
+            self.save(&state)?;
+        }
+        Ok(())
+    }
+
     /// The newest revocation list this issuer signed.
     pub fn revocations(&self) -> Option<RevocationList> {
         self.lock().revocations.clone()
@@ -766,8 +793,8 @@ impl Issuer {
     }
 }
 
-/// Serves `starmole/enroll/1` for this node's issuer, while it has one, and hands the issuer's
-/// revocation list to this node's membership so it spreads.
+/// Serves `starmole/enroll/1` for this node's issuer, while it has one, and hands what the
+/// network key signed to this node's membership so it spreads.
 #[derive(Debug, Clone)]
 pub struct Service {
     issuer: Arc<RwLock<Option<Arc<Issuer>>>>,
@@ -794,73 +821,30 @@ impl Service {
         self.issuer.read().expect("issuer lock poisoned").clone()
     }
 
-    /// Adds or replaces an auth service through the issuer. See [`Issuer::add_auth`].
-    pub fn add_auth(
-        &self,
-        node: EndpointId,
-        kinds: Vec<String>,
-        limits: IssuerLimits,
-        ttl: u64,
-    ) -> Result<NetworkPolicy> {
-        let issuer = self.caught_up()?;
-        let policy = issuer.add_auth(node, kinds, limits, ttl, cert::now())?;
-        self.publish(&issuer);
-        Ok(policy)
-    }
-
-    /// Requires sign-in, or stops, through the issuer. See [`Issuer::require_sign_in`].
-    pub fn require_sign_in(&self, from: Option<u64>) -> Result<NetworkPolicy> {
-        let issuer = self.caught_up()?;
-        let policy = issuer.require_sign_in(from, cert::now())?;
-        self.publish(&issuer);
-        Ok(policy)
-    }
-
-    /// Adds a signed rule through the issuer. See [`Issuer::add_rule`].
-    pub fn add_rule(&self, rule: SignedRule) -> Result<NetworkPolicy> {
-        let issuer = self.caught_up()?;
-        let policy = issuer.add_rule(rule, cert::now())?;
-        self.publish(&issuer);
-        Ok(policy)
-    }
-
-    /// Removes a signed rule through the issuer. See [`Issuer::remove_rule`].
-    pub fn remove_rule(&self, number: usize) -> Result<NetworkPolicy> {
-        let issuer = self.caught_up()?;
-        let policy = issuer.remove_rule(number, cert::now())?;
-        self.publish(&issuer);
-        Ok(policy)
-    }
-
-    /// Removes an auth service through the issuer. See [`Issuer::remove_auth`].
-    pub fn remove_auth(&self, node: EndpointId) -> Result<NetworkPolicy> {
-        let issuer = self.caught_up()?;
-        let policy = issuer.remove_auth(node, cert::now())?;
-        self.publish(&issuer);
-        Ok(policy)
-    }
-
     /// Retags a node through the issuer. See [`Issuer::retag`].
     pub fn retag(&self, name_or_node: &str, tags: Vec<String>) -> Result<Chain> {
-        self.caught_up()?.retag(name_or_node, tags, cert::now())
-    }
-
-    /// Revokes a node through the issuer, if this node is one. See [`Issuer::revoke`].
-    pub fn revoke(&self, name_or_node: &str) -> Result<EndpointId> {
-        let issuer = self.caught_up()?;
-        let node = issuer.revoke(name_or_node, cert::now())?;
-        self.publish(&issuer);
-        Ok(node)
-    }
-
-    /// The issuer, caught up with the newest list and policy this node has seen.
-    fn caught_up(&self) -> Result<Arc<Issuer>> {
         let issuer = self.get().context("this node isn't an issuer")?;
-        issuer.catch_up(
-            self.membership.revocations(),
-            self.membership.newest_policy(),
-        )?;
-        Ok(issuer)
+        issuer.retag(name_or_node, tags, cert::now())
+    }
+
+    /// Takes a revocation list and policy the network key signed elsewhere, as `starmole
+    /// revoke` and `starmole net` do, and spreads them. The issuer drops its records of
+    /// machines the list revokes.
+    pub fn take_signed(
+        &self,
+        list: Option<RevocationList>,
+        policy: Option<NetworkPolicy>,
+    ) -> Result<()> {
+        if let Some(list) = list {
+            self.membership.update_revocations(list.clone())?;
+            if let Some(issuer) = self.get() {
+                issuer.forget_revoked(&list)?;
+            }
+        }
+        if let Some(policy) = policy {
+            self.membership.update_policy(policy)?;
+        }
+        Ok(())
     }
 
     fn publish(&self, issuer: &Issuer) {
@@ -1487,11 +1471,53 @@ mod tests {
         let chain = other.redeem(n, &invite.secret, 0).unwrap();
         let err = root.renew(n, &chain, None, 60).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("only renews certificates it signed"),
+            err.to_string().contains("only renews certificates it"),
             "{err}"
         );
         assert!(other.renew(n, &chain, None, 60).is_ok());
+    }
+
+    #[test]
+    fn delegated_issuers_renew_what_the_network_key_signed_within_their_limits() {
+        let (root_dir, delegated_dir) =
+            (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = issuer(&root_dir);
+        let key = SecretKey::generate();
+        let limits = IssuerLimits {
+            max_ttl: DAY,
+            names: vec!["*".into()],
+            tags: vec!["server".into()],
+            ..IssuerLimits::default()
+        };
+        let body = CertBody::new(
+            root.network(),
+            root.key.public(),
+            key.public(),
+            0,
+            DAY,
+            Claims::Issuer(limits),
+        );
+        let cert = Cert::sign(body, &root.key).unwrap();
+        let delegated =
+            Issuer::delegated(key.clone(), cert, delegated_dir.path().join("issuer"), 0).unwrap();
+        let signed_by_root = |name: &str, tags: &[&str]| {
+            let mut spec = spec(name);
+            spec.member.tags = tags.iter().map(|t| t.to_string()).collect();
+            let node = node();
+            let invite = root.invite(spec, addr(), 0).unwrap();
+            (node, root.redeem(node, &invite.secret, 0).unwrap())
+        };
+
+        let (server, chain) = signed_by_root("a", &["server"]);
+        let renewed = delegated.renew(server, &chain, None, 60).unwrap();
+        assert_eq!(renewed.member.body.issuer, key.public());
+        assert!(
+            renewed.member.body.not_after <= 60 + DAY,
+            "capped at its limit"
+        );
+
+        let (admin, chain) = signed_by_root("b", &["admin"]);
+        assert!(delegated.renew(admin, &chain, None, 60).is_err());
     }
 
     #[test]

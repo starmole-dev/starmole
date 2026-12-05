@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use ipnet::IpNet;
+use starmole::admin::Admin;
 use starmole::ipc::{self, Request, Response};
 use starmole_core::cert::{
     self, Cert, CertBody, Chain, Claims, IssuerLimits, Member, Revocations, human,
@@ -16,6 +17,7 @@ use starmole_core::enroll::InviteSpec;
 use starmole_core::exchange::{self, Hello};
 use starmole_core::install::{self, Installed};
 use starmole_core::network::NetworkId;
+use starmole_core::network_policy::NetworkPolicy;
 use starmole_core::sshcert::SshCert;
 use starmole_core::{EndpointId, SecretKey, keyfile};
 
@@ -72,8 +74,8 @@ pub struct SignArgs {
 /// An issuer certificate: lets a node invite and renew members within limits.
 #[derive(Args)]
 pub struct SignIssuerArgs {
-    /// Node id of the issuer
-    node: EndpointId,
+    /// Node id of the issuer [default: this node]
+    node: Option<EndpointId>,
     #[command(flatten)]
     limits: LimitArgs,
 }
@@ -90,11 +92,16 @@ pub struct AuthAddArgs {
     limits: LimitArgs,
 }
 
+const YEAR: u64 = 365 * 24 * 60 * 60;
+
 /// What an issuer may sign, and how long its own certificate lasts.
 #[derive(Args)]
 pub struct LimitArgs {
+    /// Any name, tag, group, user, address and route: for the machine you invite from
+    #[arg(long, conflicts_with_all = ["names", "tags", "groups", "users", "nets"])]
+    any: bool,
     /// Names it may give out, e.g. ci-*; * for any name
-    #[arg(long, value_delimiter = ',', required = true)]
+    #[arg(long, value_delimiter = ',', required_unless_present = "any")]
     names: Vec<String>,
     /// Tags it may grant; a trailing * matches by prefix, e.g. server-*
     #[arg(long, value_delimiter = ',')]
@@ -111,13 +118,28 @@ pub struct LimitArgs {
     /// Longest member certificate it may sign
     #[arg(long, default_value = "30d", value_parser = parse_duration)]
     max_ttl: u64,
-    /// Lifetime of the issuer certificate itself
-    #[arg(long, default_value = "365d", value_parser = parse_duration)]
-    ttl: u64,
+    /// Lifetime of the issuer certificate itself [default: 365d, or 3650d with --any]
+    #[arg(long, value_parser = parse_duration)]
+    ttl: Option<u64>,
 }
 
 impl LimitArgs {
     pub fn into_limits(self) -> (IssuerLimits, u64) {
+        if self.any {
+            let all = || vec!["*".to_string()];
+            let limits = IssuerLimits {
+                max_ttl: self.max_ttl,
+                names: all(),
+                tags: all(),
+                groups: all(),
+                users: true,
+                nets: vec![
+                    "0.0.0.0/0".parse().expect("valid net"),
+                    "::/0".parse().expect("valid net"),
+                ],
+            };
+            return (limits, self.ttl.unwrap_or(10 * YEAR));
+        }
         let limits = IssuerLimits {
             max_ttl: self.max_ttl,
             names: self.names,
@@ -126,7 +148,7 @@ impl LimitArgs {
             users: self.users,
             nets: self.nets,
         };
-        (limits, self.ttl)
+        (limits, self.ttl.unwrap_or(YEAR))
     }
 }
 
@@ -221,17 +243,12 @@ pub async fn invite(socket: &Path, args: InviteArgs) -> Result<()> {
     }
 }
 
-/// Asks the daemon, which must hold the network key, to revoke a node.
-pub async fn revoke(socket: &Path, node: &str) -> Result<()> {
-    let request = Request::Revoke { node: node.into() };
-    match ipc::request(socket, &request).await? {
-        Response::Revoked { node } => {
-            println!("revoked {node}");
-            eprintln!("members drop it as the revocation list spreads, within minutes");
-            Ok(())
-        }
-        other => bail!("unexpected response: {other:?}"),
-    }
+/// Revokes a node with the network key, and has the daemon spread the new list.
+pub async fn revoke(dir: &ConfigDir, socket: &Path, node: &str) -> Result<()> {
+    let node = Admin::open(dir, socket).await?.revoke(node).await?;
+    println!("revoked {node}");
+    eprintln!("members drop it as the revocation list spreads, within minutes");
+    Ok(())
 }
 
 /// Asks the daemon, which must be the issuer that invited the node, to retag it.
@@ -270,27 +287,29 @@ pub async fn join(socket: &Path, token: &str) -> Result<()> {
     }
 }
 
-/// Makes a node an auth service through the daemon holding the network key.
-pub async fn auth_add(socket: &Path, args: AuthAddArgs) -> Result<()> {
+/// Makes a node an auth service with the network key.
+pub async fn auth_add(dir: &ConfigDir, socket: &Path, args: AuthAddArgs) -> Result<()> {
     let (limits, ttl) = args.limits.into_limits();
-    let request = Request::AuthAdd {
-        node: args.node,
-        kinds: args.kinds,
-        limits,
-        ttl,
-    };
-    show_policy(socket, request).await
+    let admin = Admin::open(dir, socket).await?;
+    let policy = admin.add_auth(&args.node, args.kinds, limits, ttl).await?;
+    print_policy(Some(policy));
+    Ok(())
 }
 
-/// Sends `request` and prints the network policy that comes back.
-pub async fn show_policy(socket: &Path, request: Request) -> Result<()> {
-    let (auth, require) = match ipc::request(socket, &request).await? {
-        Response::Policy(policy) => policy.map_or_else(Default::default, |policy| {
-            let body = policy.into_body();
-            (body.auth, body.require_sign_in)
-        }),
+/// The newest network policy the daemon acts on.
+pub async fn policy(socket: &Path) -> Result<Option<NetworkPolicy>> {
+    match ipc::request(socket, &Request::Policy).await? {
+        Response::Policy(policy) => Ok(policy),
         other => bail!("unexpected response: {other:?}"),
-    };
+    }
+}
+
+/// Prints whether sign-in is required, and the auth services.
+pub fn print_policy(policy: Option<NetworkPolicy>) {
+    let (auth, require) = policy.map_or_else(Default::default, |policy| {
+        let body = policy.into_body();
+        (body.auth, body.require_sign_in)
+    });
     match require {
         Some(from) if from > cert::now() => println!("sign-in required from {}", local_time(from)),
         Some(_) => println!("sign-in required"),
@@ -303,22 +322,17 @@ pub async fn show_policy(socket: &Path, request: Request) -> Result<()> {
         println!("\nauth service, takes {}", service.kinds.join(", "));
         print!("{}", describe_issuer(&service.cert));
     }
-    Ok(())
 }
 
-/// Sends `request` and prints the signed rules in the policy it returns, numbered.
-pub async fn show_rules(socket: &Path, request: Request) -> Result<()> {
-    let rules = match ipc::request(socket, &request).await? {
-        Response::Policy(policy) => policy.map(|p| p.into_body().rules).unwrap_or_default(),
-        other => bail!("unexpected response: {other:?}"),
-    };
+/// Prints the signed rules in `policy`, numbered.
+pub fn print_rules(policy: Option<NetworkPolicy>) {
+    let rules = policy.map(|p| p.into_body().rules).unwrap_or_default();
     if rules.is_empty() {
         println!("no signed rules");
     }
     for (number, rule) in (1..).zip(&rules) {
         println!("{number}  {rule}");
     }
-    Ok(())
 }
 
 /// Unix time as local date and time, to the minute.
@@ -364,11 +378,15 @@ pub(crate) fn parse_time(text: &str) -> Result<u64> {
 /// Signs an issuer cert: `node` may then invite and renew members within the limits.
 pub fn sign_issuer(dir: &ConfigDir, args: SignIssuerArgs) -> Result<()> {
     let key = network_key(dir)?;
+    let node = match args.node {
+        Some(node) => node,
+        None => super::load_identity(dir)?.public(),
+    };
     let (limits, ttl) = args.limits.into_limits();
     let body = CertBody::new(
         NetworkId::new(key.public()),
         key.public(),
-        args.node,
+        node,
         cert::now(),
         ttl,
         Claims::Issuer(limits),

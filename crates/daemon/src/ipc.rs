@@ -11,11 +11,11 @@ use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
-use starmole_core::cert::IssuerLimits;
+use starmole_core::cert::RevocationList;
 use starmole_core::enroll::InviteSpec;
 use starmole_core::framing::{read_frame, write_frame};
 use starmole_core::network::NetworkId;
-use starmole_core::network_policy::{NetworkPolicy, SignedRule};
+use starmole_core::network_policy::NetworkPolicy;
 use starmole_proto_tun::engine::LinkPath;
 use tokio::net::UnixStream;
 
@@ -38,10 +38,6 @@ pub enum Request {
     TunDown,
     /// Create an invite, as the network's issuer.
     Invite(InviteSpec),
-    /// Revoke a node by name or id, as the network's issuer.
-    Revoke {
-        node: String,
-    },
     /// Give a member this node invited new tags, as its issuer.
     Retag {
         node: String,
@@ -63,31 +59,19 @@ pub enum Request {
     WhyRefused {
         peer: String,
     },
-    /// Make `node` an auth service, as the node holding the network key.
-    AuthAdd {
-        node: String,
-        kinds: Vec<String>,
-        limits: IssuerLimits,
-        ttl: u64,
-    },
-    /// Stop `node` being an auth service, as the node holding the network key.
-    AuthRemove {
-        node: String,
-    },
-    /// Require sign-in from this unix time, or stop requiring it, as the node holding the
-    /// network key.
-    RequireSignIn {
-        from: Option<u64>,
-    },
-    /// Add a signed rule, as the node holding the network key.
-    RuleAdd(SignedRule),
-    /// Remove the signed rule with this number, counting from 1, as the node holding the
-    /// network key.
-    RuleRemove {
-        number: usize,
-    },
     /// The newest network policy this node has.
     Policy,
+    /// The newest revocation list and network policy this node has, for signing the next.
+    Signed,
+    /// Spread a revocation list or network policy signed with the network key.
+    Publish {
+        revocations: Option<RevocationList>,
+        policy: Option<NetworkPolicy>,
+    },
+    /// The node id behind a name, as `starmole shell` would resolve it.
+    Resolve {
+        peer: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,9 +89,6 @@ pub enum Response {
         network: NetworkId,
         name: String,
     },
-    Revoked {
-        node: EndpointId,
-    },
     Retagged {
         node: EndpointId,
         name: String,
@@ -123,6 +104,13 @@ pub enum Response {
     /// What to tell the user about being turned away.
     Refused(String),
     Policy(Option<NetworkPolicy>),
+    Signed {
+        revocations: Option<RevocationList>,
+        policy: Option<NetworkPolicy>,
+    },
+    Resolved {
+        node: EndpointId,
+    },
     Error(String),
 }
 

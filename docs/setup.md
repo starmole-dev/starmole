@@ -61,9 +61,10 @@ That writes `~/.config/starmole/network.key` and prints the network id. The netw
 certificates, and whoever has it can let anything into the network, so keep it on one
 machine you trust and back it up somewhere offline. If it's lost, you start a new network.
 
-Only one machine's config directory may hold `network.key`: any daemon that finds it there
-becomes an issuer, and two would sign competing revocation lists. If you copied it around
-while experimenting, move the other copies out of `~/.config/starmole`.
+The daemon never reads `network.key`. The commands that need it (`net sign`, `net sign-issuer`,
+`revoke`, `net auth` and `net rules`) read it themselves, and the last three hand what they
+sign to the daemon on the same machine, which spreads it. Keep it on one machine: two would sign competing
+revocation lists. If you copied it around while experimenting, delete the other copies.
 
 Add the network id to `~/.config/starmole/config.toml` on home:
 
@@ -105,17 +106,23 @@ tun device to macOS; see [Running the daemon as root](#running-the-daemon-as-roo
 
 ## 5. Certify the first machine
 
-Home needs a certificate of its own before others will talk to it. Since it holds the
-network key, it can sign one directly:
+Home needs a certificate of its own before others will talk to it, and an issuer certificate
+to invite them with. Since it holds the network key, it can sign both directly:
 
 ```bash
 starmole net sign --name home --tags admin --ipv4 100.64.0.1 | starmole cert install -
+starmole net sign-issuer --any | starmole cert install -
 starmole reload
 ```
 
 `--name` is how other machines refer to it, `--tags` are what access rules match on, and
 `--ipv4` is its address on the tun device, if you'll use IPv4 there. This certificate lasts
 30 days and the daemon renews it on its own.
+
+The issuer certificate lets home's daemon invite machines and renew their certificates
+without the network key. `--any` puts no limits on what it signs and makes it last ten
+years. If home is ever lost, `starmole revoke home` from wherever you restore the key ends
+both.
 
 ## 6. Invite the other machines
 
@@ -845,6 +852,17 @@ only did that for machines they didn't know yet, so until every machine is upgra
 one can be turned away by a newer one for a few minutes, until the newer one syncs with it.
 Older and newer machines also don't sync with each other (`certsync/6` replaced `certsync/5`),
 so upgrade every machine before relying on new members or revocations reaching them.
+
+Since December 2026 the daemon doesn't sign with `network.key`. On the machine that holds it,
+the daemon logs `not issuing certificates` after the upgrade until you give it an issuer
+certificate:
+
+```bash
+starmole net sign-issuer --any | starmole cert install -
+```
+
+It then renews the certificates you signed with `starmole net sign` too, so nothing needs
+signing again. Do this before the other machines' certificates come up for renewal.
 
 Upgrade one machine first and check it still reaches the others before doing the rest.
 

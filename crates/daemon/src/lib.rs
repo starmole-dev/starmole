@@ -3,6 +3,7 @@
 //! be nodes too, with protocols of their own: see [`Builder`].
 
 mod accept;
+pub mod admin;
 pub mod audit;
 #[cfg(target_os = "linux")]
 pub mod caps;
@@ -506,7 +507,7 @@ impl Daemon {
     }
 
     /// Creates an invite for a new node, as `starmole invite` does. This node must be an
-    /// issuer: it holds `network.key` or `issuer.cert`.
+    /// issuer: it holds `issuer.cert`.
     pub fn invite(&self, spec: enroll::InviteSpec) -> Result<enroll::Invite> {
         self.inner.invite(spec)
     }
@@ -515,11 +516,6 @@ impl Daemon {
     /// new certificate on to every machine, that member included.
     pub async fn retag(&self, name_or_node: &str, tags: Vec<String>) -> Result<Chain> {
         self.inner.retag(name_or_node, tags).await
-    }
-
-    /// Revokes a member, as `starmole revoke` does. Needs the network key.
-    pub fn revoke(&self, name_or_node: &str) -> Result<EndpointId> {
-        self.inner.issuer.revoke(name_or_node)
     }
 
     pub async fn shutdown(self) -> Result<()> {
@@ -673,9 +669,6 @@ impl Inner {
             }
             Request::Invite(spec) => Ok(Response::Invite(self.invite(spec)?.to_text())),
             Request::Join { token } => self.join(&token).await,
-            Request::Revoke { node } => Ok(Response::Revoked {
-                node: self.issuer.revoke(&node)?,
-            }),
             Request::Retag { node, tags } => {
                 let chain = self.retag(&node, tags).await?;
                 let Claims::Member(member) = chain.member.body.claims else {
@@ -703,29 +696,21 @@ impl Inner {
                     path: path.display().to_string(),
                 })
             }
-            Request::AuthAdd {
-                node,
-                kinds,
-                limits,
-                ttl,
-            } => {
-                let policy = self
-                    .issuer
-                    .add_auth(self.resolve(&node)?, kinds, limits, ttl)?;
-                Ok(Response::Policy(Some(policy)))
-            }
-            Request::AuthRemove { node } => {
-                let policy = self.issuer.remove_auth(self.resolve(&node)?)?;
-                Ok(Response::Policy(Some(policy)))
-            }
-            Request::RequireSignIn { from } => {
-                Ok(Response::Policy(Some(self.issuer.require_sign_in(from)?)))
-            }
-            Request::RuleAdd(rule) => Ok(Response::Policy(Some(self.issuer.add_rule(rule)?))),
-            Request::RuleRemove { number } => {
-                Ok(Response::Policy(Some(self.issuer.remove_rule(number)?)))
-            }
             Request::Policy => Ok(Response::Policy(self.membership.policy())),
+            Request::Signed => Ok(Response::Signed {
+                revocations: self.membership.revocations(),
+                policy: self.membership.newest_policy(),
+            }),
+            Request::Publish {
+                revocations,
+                policy,
+            } => {
+                self.issuer.take_signed(revocations, policy)?;
+                Ok(Response::Done)
+            }
+            Request::Resolve { peer } => Ok(Response::Resolved {
+                node: self.resolve(&peer)?,
+            }),
             Request::WhyRefused { peer } => {
                 let node = self.resolve(&peer)?;
                 if self.turned_away(node) {
@@ -1176,23 +1161,22 @@ pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
 /// (`me`) and `operators` may do anything; others may only look.
 fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool {
     let looks_only = match request {
-        Request::Status | Request::Ping { .. } | Request::Policy => true,
+        Request::Status
+        | Request::Ping { .. }
+        | Request::Policy
+        | Request::Signed
+        | Request::Resolve { .. } => true,
         Request::OpenStream { .. }
         | Request::Reload
         | Request::TunUp
         | Request::TunDown
         | Request::Invite(_)
-        | Request::Revoke { .. }
         | Request::Retag { .. }
         | Request::Join { .. }
         | Request::Log { .. }
         | Request::Install { .. }
         | Request::WhyRefused { .. }
-        | Request::AuthAdd { .. }
-        | Request::AuthRemove { .. }
-        | Request::RequireSignIn { .. }
-        | Request::RuleAdd(_)
-        | Request::RuleRemove { .. } => false,
+        | Request::Publish { .. } => false,
     };
     looks_only
         || uid == 0

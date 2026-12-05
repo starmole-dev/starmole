@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Net, Node, Setup, exec_on, introduce, restart, spawn, why_refused};
+use common::{Net, Node, Setup, admin, exec_on, introduce, restart, spawn, why_refused};
 use starmole::ipc::{Request, Response};
 use starmole_core::cert::{Chain, Member};
 use starmole_core::config::Config;
@@ -242,18 +242,8 @@ async fn revoked_node_is_dropped_by_every_member() {
     })
     .await;
 
-    let revoked = home
-        .request(&Request::Revoke {
-            node: "work".into(),
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        revoked,
-        Response::Revoked {
-            node: work.key.public()
-        }
-    );
+    let revoked = admin(&home).await.revoke("work").await.unwrap();
+    assert_eq!(revoked, work.key.public());
     let unknown = |e: &anyhow::Error| e.to_string().contains("neither a known peer");
     assert!(ping(&home, "work").await.is_err_and(|e| unknown(&e)));
     // Home pushes the new list to members right away.
@@ -272,7 +262,7 @@ async fn revoked_node_is_dropped_by_every_member() {
 }
 
 #[tokio::test]
-async fn delegated_issuer_renews_its_own_certificate_with_the_root() {
+async fn delegated_issuer_has_home_renew_a_certificate_it_couldnt_sign() {
     let net = Net::new();
     let home = home(&net, 3_600).await;
     // May issue server* certs, but its own cert is an admin one, so it can't renew it.
@@ -297,5 +287,10 @@ async fn delegated_issuer_renews_its_own_certificate_with_the_root() {
     })
     .await;
     let renewed = Chain::from_text(&cert_text(&office)).unwrap();
-    assert!(renewed.issuer.is_none(), "signed by the network key");
+    let signer = renewed.issuer.map(|cert| cert.body.subject);
+    assert_eq!(
+        signer,
+        Some(home.key.public()),
+        "signed by home's issuer cert"
+    );
 }

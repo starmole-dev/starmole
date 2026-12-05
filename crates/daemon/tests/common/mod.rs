@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
+use starmole::admin::Admin;
 use starmole::ipc::{self, Request, Response};
 use starmole::{Builder, Daemon, bind_socket};
 use starmole_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member};
@@ -105,12 +106,43 @@ impl Node {
 pub struct Setup<'a> {
     pub config: String,
     pub cert: Option<&'a dyn Fn(&SecretKey) -> Chain>,
-    /// Makes the node its network's issuer.
+    /// Puts `network.key` in its directory, for [`admin`], and makes it an issuer with no
+    /// limits, unless `issuer_cert` is given.
     pub network_key: Option<&'a SecretKey>,
     /// Makes the node an issuer by delegation; given the node's key.
     pub issuer_cert: Option<&'a dyn Fn(&SecretKey) -> Cert>,
     /// Adds protocols of its own before it starts.
     pub protocols: Option<Box<dyn FnOnce(Builder) -> Builder>>,
+}
+
+/// What `starmole net sign-issuer --any` signs: an issuer cert for `node` with no limits
+/// but the lifetime of what it signs.
+pub fn any_issuer(network_key: &SecretKey, node: &SecretKey) -> Cert {
+    let all = || vec!["*".to_string()];
+    let limits = IssuerLimits {
+        max_ttl: 30 * 86_400,
+        names: all(),
+        tags: all(),
+        groups: all(),
+        users: true,
+        nets: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+    };
+    let body = CertBody::new(
+        NetworkId::new(network_key.public()),
+        network_key.public(),
+        node.public(),
+        cert::now() - 60,
+        86_400,
+        Claims::Issuer(limits),
+    );
+    Cert::sign(body, network_key).unwrap()
+}
+
+/// Signs with the network key in `node`'s config directory, as the CLI does.
+pub async fn admin(node: &Node) -> Admin {
+    Admin::open(&ConfigDir::new(node.path()), &node.socket)
+        .await
+        .unwrap()
 }
 
 /// Stops `node`'s daemon and starts a new one with the same key and directory.
@@ -142,9 +174,13 @@ pub async fn spawn(setup: Setup<'_>) -> Node {
     if let Some(network_key) = setup.network_key {
         keyfile::write_new(&dir.path().join("network.key"), network_key).unwrap();
     }
-    if let Some(issuer_cert) = setup.issuer_cert {
-        let text = issuer_cert(&key).to_issuer_text();
-        std::fs::write(dir.path().join("issuer.cert"), text).unwrap();
+    let issuer_cert = match (setup.issuer_cert, setup.network_key) {
+        (Some(issuer_cert), _) => Some(issuer_cert(&key)),
+        (None, Some(network_key)) => Some(any_issuer(network_key, &key)),
+        (None, None) => None,
+    };
+    if let Some(cert) = issuer_cert {
+        std::fs::write(dir.path().join("issuer.cert"), cert.to_issuer_text()).unwrap();
     }
     std::fs::write(dir.path().join("config.toml"), &setup.config).unwrap();
     let socket = dir.path().join("daemon.sock");

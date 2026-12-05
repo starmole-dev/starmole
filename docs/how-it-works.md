@@ -164,18 +164,24 @@ Renewal uses the same protocol: a machine with a valid certificate asks its issu
 new one at two thirds of the lifetime, and gets the claims on record for its name. An
 expired certificate can't be renewed; that machine needs a new invite. An issuer only
 renews certificates it signed itself, so a short certificate from one issuer can't be
-turned into a long one by another.
+turned into a long one by another. It also renews ones the network key signed, within its
+limits, which is how machines signed with `starmole net sign` keep theirs.
 
 ## Revocation
 
-The issuer holding the network key keeps a signed revocation list: node keys that are no
-longer members, each until its last certificate would have expired anyway. A new list has
+The network key signs a revocation list: node keys that are no longer members, each until its last certificate would have expired anyway. A new list has
 a higher serial number and replaces older ones. It spreads through the same sync as the
 certificates, and is pushed as soon as it changes. A machine that gets it drops the revoked
 certificates, removes their tun routes and closes their connections.
 
-If you restore `network.key` on a new machine, let it sync once before revoking anything: it
-picks up the newest list and policy from the network and carries on from there. Serials never
+`starmole revoke` signs the list on the machine that holds `network.key`, reading the key
+itself, and hands it to the daemon there to spread. So do `starmole net auth` and `starmole
+net rules` for the network policy. The daemon never reads the key: a bug in it, or in
+anything it runs, can't leak it or sign with it. It issues with an issuer certificate like
+any other issuer.
+
+If you restore `network.key` on a new machine, let its daemon sync once before revoking
+anything: the commands start from the newest list and policy that daemon has. Serials never
 go below the current time, so its lists replace the old ones either way.
 
 ## From a few machines to many
@@ -257,7 +263,7 @@ itself.
 | Relay | n0, or you | Encrypted QUIC packets, which node ids talk, when, how much | No | Relayed connections fail; direct ones carry on |
 | Address lookup (DNS, pkarr) | n0, or you | Each node's relay and addresses | No: records are signed by the node's key, and a wrong address only reaches a machine that can't prove the key | New connections may not find a peer; ones with `addrs` in config still connect |
 | Router port mapping | Your router | A port request | No | Fewer direct paths |
-| Network key | You, offline | Nothing at runtime | Yes, by signing certificates; that's its job | Keep it offline; it's only needed to invite and revoke |
+| Network key | You, offline | Nothing at runtime | Yes, by signing certificates; that's its job | Keep it offline; only `starmole` commands read it, to sign issuers, revocations and the policy |
 | Issuer | A machine you choose | Invites, names it issued | Yes, within the limits the network key gave it | Revoke its issuer certificate |
 | Auth service | A machine you choose | The proof people sign in with | Yes, within its limits, for as long as its certificates last | Sign-ins fail and certificates it signed run out; `net auth remove` revokes them at once |
 | Each machine's rules | That machine | Its own connections | Only to itself | Only that machine is affected |
@@ -286,9 +292,10 @@ or `/etc/starmole` for a daemon running as root:
 | `ssh.cert` | An SSH certificate for this machine's key, used when there's no `cert`. |
 | `peers` | Certificates and the revocation list learned from other members. |
 | `connections.log` | Who connected and what they did; `starmole log` shows it. Moves to `connections.log.1` at 1 MiB. |
-| `network.key` | The network key, on the machine that ran `starmole net init`. |
+| `network.key` | The network key, on the machine that ran `starmole net init`. Only commands read it. |
+| `network.state` | The last revocation list and policy signed with it there. |
 | `issuer.cert` | An issuer certificate, on a machine the network key delegated to. |
-| `issuer` | Open invites, issued names and the revocation list, on issuers. |
+| `issuer` | Open invites and issued names, on issuers. |
 
 The daemon's socket is `$XDG_RUNTIME_DIR/starmole/daemon.sock`, or
 `~/.local/state/starmole/daemon.sock` where `XDG_RUNTIME_DIR` isn't set, as on macOS. Only

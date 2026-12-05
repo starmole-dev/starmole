@@ -10,8 +10,8 @@ use starmole_core::config::{Config, ConfigDir};
 use starmole_core::enroll::{self, Invite, InviteSpec, Issuer};
 use starmole_core::exchange::{self, Hello};
 use starmole_core::identity::Credential;
+use starmole_core::install;
 use starmole_core::network::NetworkId;
-use starmole_core::{install, keyfile};
 
 use crate::ipc::Response;
 use crate::{Inner, Task};
@@ -23,32 +23,30 @@ const RETRY: Duration = Duration::from_secs(300);
 /// How often to look at the clock while it keeps this node's certificate from counting.
 const CLOCK_POLL: Duration = Duration::from_secs(5);
 
-/// The issuer for the configured network: from `network.key` in `dir` if it is the
-/// network's key, or else from `issuer.cert` signing with this node's `key`.
+/// The issuer for the configured network, from `issuer.cert` signing with this node's
+/// `key`. The daemon never reads `network.key`: what needs it, the CLI signs.
 pub(crate) fn load_issuer(dir: &ConfigDir, config: &Config, key: &SecretKey) -> Option<Issuer> {
     let network = config.network.id?;
-    let (root_key, issuer_cert) = (dir.network_key(), dir.issuer_cert());
-    let opened = if root_key.exists() {
-        keyfile::read(&root_key).and_then(|key| {
-            if NetworkId::new(key.public()) != network {
-                bail!("{} is the key of another network", root_key.display());
-            }
-            Issuer::open(key, dir.issuer_state())
-        })
-    } else if issuer_cert.exists() {
-        std::fs::read_to_string(&issuer_cert)
-            .with_context(|| format!("reading {}", issuer_cert.display()))
-            .and_then(|text| {
-                let cert = Cert::from_issuer_text(&text)?;
-                if cert.body.network != network {
-                    bail!("{} is for another network", issuer_cert.display());
-                }
-                Issuer::delegated(key.clone(), cert, dir.issuer_state(), cert::now())
-            })
-    } else {
+    let issuer_cert = dir.issuer_cert();
+    if !issuer_cert.exists() {
+        if dir.network_key().exists() {
+            tracing::warn!(
+                "not issuing certificates: the daemon no longer signs with network.key. To \
+                 keep inviting and renewing from here, run: starmole net sign-issuer --any \
+                 | starmole cert install -"
+            );
+        }
         return None;
-    };
-    opened
+    }
+    std::fs::read_to_string(&issuer_cert)
+        .with_context(|| format!("reading {}", issuer_cert.display()))
+        .and_then(|text| {
+            let cert = Cert::from_issuer_text(&text)?;
+            if cert.body.network != network {
+                bail!("{} is for another network", issuer_cert.display());
+            }
+            Issuer::delegated(key.clone(), cert, dir.issuer_state(), cert::now())
+        })
         .inspect_err(|e| tracing::warn!("not issuing certificates: {e:#}"))
         .ok()
 }
@@ -78,9 +76,10 @@ pub(crate) fn spawn_renewal(inner: Weak<Inner>) -> Task {
 
 impl Inner {
     pub(crate) fn invite(&self, spec: InviteSpec) -> Result<Invite> {
-        let issuer = self.issuer.get().context(
-            "this node isn't an issuer: it needs [network] id and network.key or issuer.cert",
-        )?;
+        let issuer = self
+            .issuer
+            .get()
+            .context("this node isn't an issuer: it needs [network] id and issuer.cert")?;
         issuer.invite(spec, self.endpoint.addr(), cert::now())
     }
 

@@ -92,6 +92,11 @@ impl ConfigDir {
         self.0.join("network.key")
     }
 
+    /// The newest revocation list and policy signed with the network key here, by the CLI.
+    pub fn network_state(&self) -> PathBuf {
+        self.0.join("network.state")
+    }
+
     /// Certificates and the revocation list learned from other members.
     pub fn known_peers(&self) -> PathBuf {
         self.0.join("peers")

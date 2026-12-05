@@ -101,13 +101,15 @@ A node built this way can't take over protocols starmole already serves. Trying 
 
 ## Inviting and retagging from code
 
-A node that holds `network.key` or an issuer certificate can do what `starmole invite`,
-`retag` and `revoke` do, from your program:
+A node with an issuer certificate can do what `starmole invite` and `retag` do, from your
+program:
 
 - `node.invite(spec)` makes an invite, the same `starmole1:` text the command prints.
 - `node.retag(name, tags)` gives a machine new tags. Its new certificate reaches every
   machine, the retagged one included, within seconds.
-- `node.revoke(name)` revokes a machine. It needs the network key.
+- `starmole::admin::Admin` does what needs the network key, like `starmole revoke` and
+  `starmole net rules`: it reads `network.key` from a config directory, signs, and hands the
+  result to the daemon on a socket. It runs next to the daemon, never inside it.
 
 Together they cover machines that admit themselves through a program of yours: invite each
 new machine with a tag like `pending` that no rule matches, let it report to your node over

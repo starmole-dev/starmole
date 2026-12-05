@@ -2,9 +2,11 @@
 
 mod common;
 
-use common::{Net, Node, Setup, eventually_exec, exec_on, introduce, spawn};
+use common::{Net, Node, Setup, admin, eventually_exec, exec_on, introduce, spawn};
+use starmole::admin::Admin;
 use starmole::ipc::{Request, Response};
 use starmole_core::cert::IssuerLimits;
+use starmole_core::config::ConfigDir;
 use starmole_core::network_policy::{NetworkPolicy, SignedRule};
 
 async fn policy(node: &Node) -> Option<NetworkPolicy> {
@@ -15,20 +17,15 @@ async fn policy(node: &Node) -> Option<NetworkPolicy> {
 }
 
 async fn add_auth(home: &Node, node: &str) -> anyhow::Result<NetworkPolicy> {
-    let request = Request::AuthAdd {
-        node: node.into(),
-        kinds: vec!["ssh".into()],
-        limits: IssuerLimits {
-            max_ttl: 3_600,
-            names: vec!["*".into()],
-            ..IssuerLimits::default()
-        },
-        ttl: 86_400,
+    let limits = IssuerLimits {
+        max_ttl: 3_600,
+        names: vec!["*".into()],
+        ..IssuerLimits::default()
     };
-    match home.request(&request).await? {
-        Response::Policy(Some(policy)) => Ok(policy),
-        other => anyhow::bail!("{other:?}"),
-    }
+    Admin::open(&ConfigDir::new(home.path()), &home.socket)
+        .await?
+        .add_auth(node, vec!["ssh".into()], limits, 86_400)
+        .await
 }
 
 #[tokio::test]
@@ -65,15 +62,12 @@ async fn auth_services_named_on_home_reach_every_member() {
     }
     assert_eq!(policy(&laptop).await, Some(added));
 
-    let request = Request::AuthRemove { node: laptop.id() };
-    let Response::Policy(Some(removed)) = home.request(&request).await.unwrap() else {
-        panic!("not removed");
-    };
+    let removed = admin(&home).await.remove_auth(&laptop.id()).await.unwrap();
     assert!(removed.body().auth.is_empty());
 }
 
 #[tokio::test]
-async fn only_the_node_with_the_network_key_names_auth_services() {
+async fn only_the_machine_with_the_network_key_names_auth_services() {
     let net = Net::new();
     let laptop = spawn(Setup {
         config: format!("[network]\nid = \"{}\"\n", net.id),
@@ -82,14 +76,7 @@ async fn only_the_node_with_the_network_key_names_auth_services() {
     })
     .await;
     let err = add_auth(&laptop, &laptop.id()).await.unwrap_err();
-    assert!(err.to_string().contains("isn't an issuer"), "{err}");
-}
-
-async fn rules_request(home: &Node, request: Request) -> NetworkPolicy {
-    match home.request(&request).await.unwrap() {
-        Response::Policy(Some(policy)) => policy,
-        other => panic!("{other:?}"),
-    }
+    assert!(err.to_string().contains("no network key"), "{err}");
 }
 
 async fn wait_for_policy(node: &Node, wanted: &NetworkPolicy) {
@@ -139,36 +126,89 @@ async fn signed_rules_apply_only_on_machines_that_take_them() {
         "nothing allowed yet"
     );
 
-    let rule = |on: &str| {
-        Request::RuleAdd(SignedRule {
-            on: vec![on.into()],
-            from: vec!["tag:admin".into()],
-            caps: vec!["exec".into()],
-            users: vec![],
-        })
+    let rule = |on: &str| SignedRule {
+        on: vec![on.into()],
+        from: vec!["tag:admin".into()],
+        caps: vec!["exec".into()],
+        users: vec![],
     };
+    let admin = admin(&home).await;
     // A rule for other machines changes nothing here.
-    rules_request(&home, rule("tag:database")).await;
-    let signed = rules_request(&home, rule("tag:server")).await;
+    admin.add_rule(rule("tag:database")).await.unwrap();
+    let signed = admin.add_rule(rule("tag:server")).await.unwrap();
     assert_eq!(signed.body().rules.len(), 2);
     wait_for_policy(&takes, &signed).await;
     wait_for_policy(&ignores, &signed).await;
     eventually_exec(&home, &takes.id()).await;
     assert!(exec_on(&home, &ignores.id()).await.is_err());
 
-    let removed = rules_request(&home, Request::RuleRemove { number: 2 }).await;
+    let removed = admin.remove_rule(2).await.unwrap();
     assert_eq!(removed.body().rules.len(), 1);
     wait_for_policy(&takes, &removed).await;
     assert!(exec_on(&home, &takes.id()).await.is_err());
 
-    let refused = home
-        .request(&Request::RuleAdd(SignedRule {
+    let refused = admin
+        .add_rule(SignedRule {
             on: vec!["member".into()],
             from: vec!["member".into()],
             caps: vec!["shell".into()],
             users: vec!["root".into()],
-        }))
+        })
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("root"), "{refused}");
+}
+
+#[tokio::test]
+async fn the_daemon_takes_only_what_the_network_key_signed() {
+    let net = Net::new();
+    let other = Net::new();
+    let home = spawn(Setup {
+        config: format!("[network]\nid = \"{}\"\n", net.id),
+        cert: Some(&|k| net.sign_named(k, "home", &[], 3_600)),
+        ..Setup::default()
+    })
+    .await;
+    let body = starmole_core::network_policy::PolicyBody {
+        network: other.id,
+        version: 1,
+        needs_format: 1,
+        auth: vec![],
+        require_sign_in: None,
+        rules: vec![],
+    };
+    let forged = NetworkPolicy::sign(body, &other.key).unwrap();
+    let publish = Request::Publish {
+        revocations: None,
+        policy: Some(forged),
+    };
+    assert!(home.request(&publish).await.is_err());
+    assert_eq!(policy(&home).await, None);
+}
+
+#[tokio::test]
+async fn a_daemon_with_only_the_network_key_doesnt_issue() {
+    let net = Net::new();
+    let home = spawn(Setup {
+        config: format!("[network]\nid = \"{}\"\n", net.id),
+        cert: Some(&|k| net.sign_named(k, "home", &[], 3_600)),
+        ..Setup::default()
+    })
+    .await;
+    starmole_core::keyfile::write_new(&home.path().join("network.key"), &net.key).unwrap();
+    home.request(&Request::Reload).await.unwrap();
+    let spec = starmole_core::enroll::InviteSpec {
+        member: starmole_core::cert::Member {
+            name: "vega".into(),
+            ..Default::default()
+        },
+        cert_ttl: 3_600,
+        token_ttl: 3_600,
+        replace: false,
+    };
+    let err = home.request(&Request::Invite(spec)).await.unwrap_err();
+    assert!(err.to_string().contains("isn't an issuer"), "{err}");
+
+    // What needs the key still works, signed on the CLI's side.
+    admin(&home).await.require_sign_in(None).await.unwrap();
 }

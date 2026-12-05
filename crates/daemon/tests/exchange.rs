@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Net, Node, Setup, eventually_exec, exec_on, introduce, reload, spawn};
+use common::{Net, Node, Setup, admin, eventually_exec, exec_on, introduce, reload, spawn};
 use starmole::ipc::{self, Request, Response};
 use starmole_core::cert::{Chain, Claims, IssuerLimits, Member};
 use starmole_core::exchange::{self, Hello};
@@ -108,15 +108,11 @@ impl Mesh {
             users: true,
             nets: Vec::new(),
         };
-        let request = Request::AuthAdd {
-            node: self.auth.id(),
-            kinds: vec!["test".into()],
-            limits,
-            ttl: 86_400,
-        };
-        let Response::Policy(Some(policy)) = self.home.request(&request).await.unwrap() else {
-            panic!("no policy");
-        };
+        let policy = admin(&self.home)
+            .await
+            .add_auth(&self.auth.id(), vec!["test".into()], limits, 86_400)
+            .await
+            .unwrap();
         for _ in 0..50 {
             if self.auth.request(&Request::Policy).await.unwrap()
                 == Response::Policy(Some(policy.clone()))
@@ -307,10 +303,11 @@ async fn without_renew_a_signed_in_machine_waits_for_a_person() {
 #[tokio::test]
 async fn a_removed_auth_service_stops_signing() {
     let m = Mesh::start().await;
-    let request = Request::AuthRemove { node: m.auth.id() };
-    let Response::Policy(Some(policy)) = m.home.request(&request).await.unwrap() else {
-        panic!("not removed");
-    };
+    let policy = admin(&m.home)
+        .await
+        .remove_auth(&m.auth.id())
+        .await
+        .unwrap();
     for _ in 0..50 {
         if m.auth.request(&Request::Policy).await.unwrap() == Response::Policy(Some(policy.clone()))
         {
@@ -332,12 +329,11 @@ async fn once_sign_in_is_required_only_a_signed_in_machine_gets_its_groups() {
     // The laptop's certificate from home says group eng, which the auth node lets exec.
     eventually_exec(&m.laptop, &m.auth.id()).await;
 
-    let request = Request::RequireSignIn {
-        from: Some(starmole_core::cert::now()),
-    };
-    let Response::Policy(Some(policy)) = m.home.request(&request).await.unwrap() else {
-        panic!("not required");
-    };
+    let policy = admin(&m.home)
+        .await
+        .require_sign_in(Some(starmole_core::cert::now()))
+        .await
+        .unwrap();
     let mut refused = false;
     for _ in 0..50 {
         refused = m.auth.request(&Request::Policy).await.unwrap()

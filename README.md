@@ -99,6 +99,7 @@ invite another:
 ```bash
 starmole daemon &
 starmole net sign --name home --tags admin | starmole cert install -
+starmole net sign-issuer --any | starmole cert install -     # lets it invite
 starmole reload
 starmole invite --name vega --tags server
 ```

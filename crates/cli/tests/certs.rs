@@ -171,6 +171,8 @@ async fn invite_and_join() {
     .unwrap();
     let cert = ok(admin.path(), &["net", "sign", "--name", "home"]);
     ok(admin.path(), &["cert", "install", cert.trim()]);
+    let issuer = ok(admin.path(), &["net", "sign-issuer", "--any"]);
+    ok(admin.path(), &["cert", "install", issuer.trim()]);
     let _admin_daemon = daemon(admin.path()).await;
     let _node_daemon = daemon(node.path()).await;
     let alone = x_daemon(admin.path(), &["check"]).await;

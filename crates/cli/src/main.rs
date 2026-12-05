@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use iroh::protocol::Router;
+use starmole::admin::Admin;
 use starmole::audit::Entry;
 use starmole::ipc::{self, Request, Response};
 use starmole::services;
@@ -399,9 +400,11 @@ async fn cli() -> Result<()> {
         Command::Net {
             command: NetCommand::Auth { command },
         } => match command {
-            AuthCommand::Add(args) => certs::auth_add(&socket, args).await,
+            AuthCommand::Add(args) => certs::auth_add(&dir, &socket, args).await,
             AuthCommand::Remove { node } => {
-                certs::show_policy(&socket, Request::AuthRemove { node }).await
+                let admin = Admin::open(&dir, &socket).await?;
+                certs::print_policy(Some(admin.remove_auth(&node).await?));
+                Ok(())
             }
             AuthCommand::Require { from, off } => {
                 let from = match (off, from) {
@@ -409,35 +412,48 @@ async fn cli() -> Result<()> {
                     (false, Some(when)) => Some(certs::parse_time(&when)?),
                     (false, None) => Some(starmole_core::cert::now()),
                 };
-                certs::show_policy(&socket, Request::RequireSignIn { from }).await
+                let admin = Admin::open(&dir, &socket).await?;
+                certs::print_policy(Some(admin.require_sign_in(from).await?));
+                Ok(())
             }
-            AuthCommand::List => certs::show_policy(&socket, Request::Policy).await,
+            AuthCommand::List => {
+                certs::print_policy(certs::policy(&socket).await?);
+                Ok(())
+            }
         },
         Command::Net {
             command: NetCommand::Rules { command },
         } => {
-            let request = match command {
+            let policy = match command {
                 RulesCommand::Add {
                     on,
                     from,
                     caps,
                     users,
-                } => Request::RuleAdd(SignedRule {
-                    on,
-                    from,
-                    caps,
-                    users,
-                }),
-                RulesCommand::List => Request::Policy,
-                RulesCommand::Remove { number } => Request::RuleRemove { number },
+                } => {
+                    let rule = SignedRule {
+                        on,
+                        from,
+                        caps,
+                        users,
+                    };
+                    let admin = Admin::open(&dir, &socket).await?;
+                    Some(admin.add_rule(rule).await?)
+                }
+                RulesCommand::List => certs::policy(&socket).await?,
+                RulesCommand::Remove { number } => {
+                    let admin = Admin::open(&dir, &socket).await?;
+                    Some(admin.remove_rule(number).await?)
+                }
             };
-            certs::show_rules(&socket, request).await
+            certs::print_rules(policy);
+            Ok(())
         }
         Command::Cert { command } => certs::run(&dir, &socket, command).await,
         Command::Login { with } => certs::login(&dir, &socket, with).await,
         Command::Invite(args) => certs::invite(&socket, args).await,
         Command::Join { token } => certs::join(&socket, &token).await,
-        Command::Revoke { node } => certs::revoke(&socket, &node).await,
+        Command::Revoke { node } => certs::revoke(&dir, &socket, &node).await,
         Command::Retag { node, tags } => certs::retag(&socket, &node, tags).await,
         Command::Peer {
             command: PeerCommand::Add { name, node, caps },
