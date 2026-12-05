@@ -10,6 +10,7 @@
 //! | `shell.denied`, `exec.denied` | `user`, `reason` when the user was refused |
 //! | `shell.start`, `exec.start` | `user`, `command` |
 //! | `shell.end`, `exec.end` | `code` |
+//! | `session.limit` | `limit` |
 //! | `forward.denied` | `target` |
 //! | `forward.open` | `target` |
 //! | `forward.close` | `target`, `up`, `down` |
@@ -23,7 +24,8 @@
 //! | `exchange.refused` | `kind`, `reason` |
 //! | `policy.would_refuse` | `cap`, `from` |
 //!
-//! `rejected` and `policy.would_refuse` are logged at most once a minute per peer.
+//! `rejected`, `session.limit` and `policy.would_refuse` are logged at most once a minute per
+//! peer.
 
 use std::collections::HashMap;
 use std::sync::Mutex;

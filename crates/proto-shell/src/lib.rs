@@ -12,6 +12,10 @@ pub mod exec;
 mod pty;
 pub mod server;
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::{LazyLock, Mutex};
+
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use starmole_core::audit;
@@ -21,6 +25,52 @@ use crate::account::{Account, Runner};
 use crate::channels::{ChannelMsg, Forward};
 
 pub const ALPN: &[u8] = b"starmole/shell/1";
+
+/// Shells and commands one peer may have running at once. Each holds a process, a pty or
+/// pipes and a thread, so a member could otherwise wear the machine down.
+const MAX_SESSIONS: usize = 32;
+
+static SESSIONS: LazyLock<Mutex<HashMap<EndpointId, usize>>> = LazyLock::new(Mutex::default);
+static OVER_LIMIT: LazyLock<audit::Throttle> = LazyLock::new(audit::Throttle::default);
+
+/// One of a peer's running sessions. Dropping it frees the place.
+#[derive(Debug)]
+struct Slot(EndpointId);
+
+impl Slot {
+    /// A place for another session of `peer`'s, unless it has [`MAX_SESSIONS`] running. A
+    /// refusal goes in the connection log.
+    fn take(peer: EndpointId) -> Option<Self> {
+        let mut sessions = SESSIONS.lock().expect("sessions lock poisoned");
+        let running = sessions.entry(peer).or_default();
+        if *running >= MAX_SESSIONS {
+            if OVER_LIMIT.allow(&peer) {
+                tracing::warn!(
+                    target: audit::TARGET,
+                    event = "session.limit",
+                    %peer,
+                    limit = MAX_SESSIONS,
+                    "refused a session: too many running"
+                );
+            }
+            return None;
+        }
+        *running += 1;
+        Some(Self(peer))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut sessions = SESSIONS.lock().expect("sessions lock poisoned");
+        if let Entry::Occupied(mut running) = sessions.entry(self.0) {
+            *running.get_mut() -= 1;
+            if *running.get() == 0 {
+                running.remove();
+            }
+        }
+    }
+}
 
 /// Environment variables a client passes on and a server accepts.
 fn is_forwarded_env(key: &str) -> bool {
@@ -136,4 +186,27 @@ pub enum ServerFrame {
     Data(#[serde(with = "serde_bytes")] Vec<u8>),
     Channel(ChannelMsg),
     Exit(i32),
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::SecretKey;
+
+    use super::*;
+
+    #[test]
+    fn a_peer_gets_a_limited_number_of_sessions_and_others_are_unaffected() {
+        let (peer, other) = (
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+        );
+        let slots: Vec<Slot> = (0..MAX_SESSIONS)
+            .map(|_| Slot::take(peer).unwrap())
+            .collect();
+        assert!(Slot::take(peer).is_none());
+        assert!(Slot::take(other).is_some());
+        drop(slots);
+        assert!(Slot::take(peer).is_some());
+        assert!(!SESSIONS.lock().unwrap().contains_key(&peer));
+    }
 }

@@ -24,7 +24,7 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::channels::{ChannelMsg, Channels, ClientForwards, Forward, ServerForwards};
-use crate::{ShellReply, forwarded_env, is_forwarded_env, runner, spawn_frame_reader};
+use crate::{ShellReply, Slot, forwarded_env, is_forwarded_env, runner, spawn_frame_reader};
 
 pub const ALPN: &[u8] = b"starmole/exec/1";
 
@@ -90,9 +90,14 @@ impl ExecServer {
 impl ProtocolHandler for ExecServer {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let peer = conn.remote_id();
-        while let Ok((send, recv)) = conn.accept_bi().await {
+        while let Ok((mut send, recv)) = conn.accept_bi().await {
+            let Some(slot) = Slot::take(peer) else {
+                let _ = send.reset(0u32.into());
+                continue;
+            };
             let policy = self.policy.clone();
             tokio::spawn(async move {
+                let _slot = slot;
                 if let Err(e) = serve(peer, policy.as_ref(), recv, send).await {
                     tracing::warn!(peer = %peer.fmt_short(), "exec failed: {e:#}");
                 }
