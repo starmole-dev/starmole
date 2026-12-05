@@ -6,6 +6,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
@@ -88,6 +89,24 @@ impl Pty {
         // SAFETY: signals the child's process group, which setsid made it lead.
         unsafe { libc::kill(-self.pid, libc::SIGHUP) };
     }
+
+    /// Kills the session's process group, for a shell that ignored the hangup.
+    pub fn kill(&self) {
+        // SAFETY: as in `hang_up`.
+        unsafe { libc::kill(-self.pid, libc::SIGKILL) };
+    }
+}
+
+/// Waits up to `timeout` for `file` to have something to read, or to have ended.
+pub(crate) fn readable(file: &File, timeout: Duration) -> bool {
+    let mut fd = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: poll reads and writes the one pollfd it's given.
+    unsafe { libc::poll(&raw mut fd, 1, millis) > 0 }
 }
 
 /// The exit code, or 128 + the signal that ended the process.

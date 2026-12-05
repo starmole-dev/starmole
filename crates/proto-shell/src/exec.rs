@@ -287,7 +287,14 @@ fn spawn_pipe_reader<P>(
 {
     tokio::spawn(async move {
         let mut buf = vec![0u8; CHUNK];
-        while let Ok(n @ 1..) = pipe.read(&mut buf).await {
+        loop {
+            // The session ending closes the channel, also while something the command left
+            // behind keeps the pipe open and says nothing.
+            let read = tokio::select! {
+                read = pipe.read(&mut buf) => read,
+                () = tx.closed() => break,
+            };
+            let Ok(n @ 1..) = read else { break };
             if tx.send(frame(buf[..n].to_vec())).await.is_err() {
                 break;
             }

@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::{Read, Write};
-use std::process::Child;
+use std::process::{Child, ExitStatus};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use starmole_core::framing::{read_frame, write_frame};
 use starmole_core::policy::{Capability, Policy};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::account::Runner;
 use crate::channels::{ChannelMsg, Channels, ServerForwards};
@@ -27,6 +28,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// inherited the PTY and keep it open.
 const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(500);
 const EOF_CHAR: u8 = 0x04;
+/// How long a shell gets to exit after a hangup before its process group is killed.
+const KILL_AFTER_HANGUP: Duration = Duration::from_secs(2);
+/// How often the output reader looks whether anyone still wants the output.
+const READER_POLL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct ShellServer {
@@ -100,7 +105,10 @@ where
         }
     };
     let command = request.command.as_ref().map(|c| c.join(" "));
-    write_frame(&mut send, &ShellReply::Ok).await?;
+    if let Err(e) = write_frame(&mut send, &ShellReply::Ok).await {
+        session.end().await;
+        return Err(e.into());
+    }
     tracing::info!(
         target: audit::TARGET,
         event = "shell.start",
@@ -151,14 +159,25 @@ impl Session {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin,
     {
+        let files = self
+            .pty
+            .file()
+            .and_then(|output| Ok((output, self.pty.file()?)));
+        let (output, input) = match files {
+            Ok(files) => files,
+            Err(e) => {
+                self.end().await;
+                return Err(e);
+            }
+        };
         let Session { pty, mut child } = self;
-        let mut output = spawn_reader(pty.file()?);
-        let input = spawn_writer(pty.file()?);
+        let mut output = spawn_reader(output);
+        let input = spawn_writer(input);
         let mut frames = spawn_frame_reader(recv);
         let mut exited = tokio::task::spawn_blocking(move || child.wait());
+        let mut exit_code = None;
 
         let result = async {
-            let mut exit_code = None;
             let mut output_done = false;
             let drain = tokio::time::sleep(Duration::MAX);
             tokio::pin!(drain);
@@ -204,20 +223,45 @@ impl Session {
             Ok(code)
         }
         .await;
-        // The client went away or can't be written to: hang up on the shell.
-        if result.is_err() {
-            pty.hang_up();
+        // The client went away or can't be written to before the shell was done: hang up
+        // on it, and stay until it's gone, so the session's place isn't free before then.
+        if exit_code.is_none() {
+            reap(&pty, exited).await;
         }
         result
     }
+
+    /// Ends a session that never got going.
+    async fn end(self) {
+        let Session { pty, mut child } = self;
+        reap(&pty, tokio::task::spawn_blocking(move || child.wait())).await;
+    }
 }
 
-/// Reads PTY output on a blocking thread. The channel closes on EOF or error.
+/// Hangs up on the shell and waits for it to exit, killing whatever is left of its
+/// process group if it hasn't after [`KILL_AFTER_HANGUP`].
+async fn reap(pty: &Pty, mut exited: JoinHandle<std::io::Result<ExitStatus>>) {
+    pty.hang_up();
+    if tokio::time::timeout(KILL_AFTER_HANGUP, &mut exited)
+        .await
+        .is_err()
+    {
+        pty.kill();
+        let _ = exited.await;
+    }
+}
+
+/// Reads PTY output on a blocking thread. The channel closes on EOF or error, and the
+/// thread ends soon after the receiver is dropped, also while something the session left
+/// behind keeps the terminal open and says nothing.
 fn spawn_reader(mut reader: File) -> mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel(32);
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 16 * 1024];
-        loop {
+        while !tx.is_closed() {
+            if !pty::readable(&reader, READER_POLL) {
+                continue;
+            }
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
@@ -280,5 +324,22 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the shell is still running");
+    }
+
+    #[tokio::test]
+    async fn a_shell_that_ignores_the_hangup_is_killed_before_the_session_ends() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "trap '' HUP; echo hi; sleep 30"]);
+        let (pty, child) = Pty::spawn(cmd, 80, 24, None).unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        let (_client_send, recv) = tokio::io::duplex(64);
+        let (mut send, gone) = tokio::io::duplex(64);
+        drop(gone);
+        let (channels, channel_out) = Channels::new();
+        let session = Session { pty, child };
+        let ended = session.run(recv, &mut send, &channels, channel_out).await;
+        assert!(ended.is_err());
+        // SAFETY: signal 0 only checks that the process exists.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "still running");
     }
 }
