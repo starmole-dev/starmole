@@ -282,7 +282,7 @@ machine's firewall, as for any other network it's on.
 
 The device on macOS is a `utunN` that the system names. Creating it needs root, so it stays
 off under the launchd agent above, which runs as you. Run the daemon as root to get it (see
-[below](#running-the-daemon-as-root)). I haven't tried tun on a Mac yet.
+[below](#running-the-daemon-as-root)).
 
 ## Programs that run ssh
 
