@@ -406,13 +406,14 @@ impl Issuer {
     }
 
     /// Re-signs a node's certificate with the claims on record for its name. A valid
-    /// certificate for a name with no record (signed by hand) creates the record.
+    /// certificate the network key signed by hand, for a name with no record, creates the
+    /// record, within this issuer's limits, so machines keep working when signing moves off
+    /// the network key.
     ///
-    /// Only certificates this issuer or the network key signed are renewed, the latter
-    /// within this issuer's limits, so machines keep working when signing moves off the
-    /// network key. Others, like the short ones an auth service hands out after a sign-in,
-    /// would otherwise last forever. `network_list` is the newest revocation list this node
-    /// has: a delegated issuer signs none of its own.
+    /// Nothing else is renewed. The short certificates an auth service hands out after a
+    /// sign-in would otherwise last forever, also when the auth service is this node and
+    /// signed them with the same key. `network_list` is the newest revocation list this
+    /// node has: a delegated issuer signs none of its own.
     pub fn renew(
         &self,
         node: EndpointId,
@@ -435,7 +436,13 @@ impl Issuer {
         let (member, cert_ttl) = match state.issued.get(&member.name) {
             Some(issued) if issued.node == node => (issued.member.clone(), issued.cert_ttl),
             Some(_) => bail!("{} belongs to another node now", member.name),
-            None => (member, lifetime(chain)),
+            None if signer == *self.network.public_key() => (member, lifetime(chain)),
+            // This node's key signed it, but not as this issuer: the node is an auth service
+            // too, and this came from a sign-in there, which has to be done again.
+            None => bail!(
+                "{} isn't on record with this issuer; sign in again, or ask for a new invite",
+                member.name
+            ),
         };
         let renewed = self.sign(node, &member, cert_ttl, now)?;
         state.assign(node, member, cert_ttl, renewed.member.body.not_after);
@@ -1523,8 +1530,13 @@ mod tests {
             Claims::Issuer(limits),
         );
         let cert = Cert::sign(body, &root.key).unwrap();
-        let delegated =
-            Issuer::delegated(key.clone(), cert, delegated_dir.path().join("issuer"), 0).unwrap();
+        let delegated = Issuer::delegated(
+            key.clone(),
+            cert.clone(),
+            delegated_dir.path().join("issuer"),
+            0,
+        )
+        .unwrap();
         let signed_by_root = |name: &str, tags: &[&str]| {
             let mut spec = spec(name);
             spec.member.tags = tags.iter().map(|t| t.to_string()).collect();
@@ -1543,6 +1555,24 @@ mod tests {
 
         let (admin, chain) = signed_by_root("b", &["admin"]);
         assert!(delegated.renew(admin, &chain, None, 60).is_err());
+
+        // What this node's key signed some other way, as an auth service does after a
+        // sign-in, isn't on record and isn't renewed.
+        let visitor = node();
+        let body = CertBody::new(
+            root.network(),
+            key.public(),
+            visitor,
+            0,
+            3_600,
+            Claims::Member(spec("c").member),
+        );
+        let signed_in = Chain {
+            member: Cert::sign(body, &key).unwrap(),
+            issuer: Some(cert),
+        };
+        let err = delegated.renew(visitor, &signed_in, None, 60).unwrap_err();
+        assert!(err.to_string().contains("isn't on record"), "{err}");
     }
 
     #[test]
