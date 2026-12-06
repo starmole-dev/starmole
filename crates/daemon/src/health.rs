@@ -32,25 +32,66 @@ impl Inner {
         }
         warnings.extend(self.issuer_warning(now));
 
-        let mut holders: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut holders: BTreeMap<String, Vec<EndpointId>> = BTreeMap::new();
         for (node, identity) in self.policy.cache.members(now) {
             if !identity.name.is_empty() {
-                holders
-                    .entry(identity.name)
-                    .or_default()
-                    .push(node.fmt_short().to_string());
+                holders.entry(identity.name).or_default().push(node);
             }
         }
-        for (name, mut nodes) in holders.into_iter().filter(|(_, nodes)| nodes.len() > 1) {
-            nodes.sort();
+        for (name, nodes) in holders.into_iter().filter(|(_, nodes)| nodes.len() > 1) {
             warnings.push(format!(
-                "{} machines hold the name {name} ({}), so rules for name:{name} match none of \
-                 them; revoke the one that shouldn't",
+                "{} machines hold the name {name}: {}. Rules for name:{name} match none of \
+                 them; where the network key is, run `starmole revoke {}` for the one that \
+                 shouldn't have it",
                 nodes.len(),
-                nodes.join(", ")
+                self.holders(&nodes),
+                self.stale(&nodes)
+                    .map_or("<id>".into(), |node| node.fmt_short().to_string()),
             ));
         }
         warnings
+    }
+
+    /// Each of `nodes` by short id, with when it was last connected, oldest first.
+    pub(crate) fn holders(&self, nodes: &[EndpointId]) -> String {
+        let mut nodes = nodes.to_vec();
+        nodes.sort_by_key(|node| self.seen_at(node));
+        let described: Vec<_> = nodes
+            .iter()
+            .map(|node| format!("{} ({})", node.fmt_short(), self.seen(node)))
+            .collect();
+        described.join(", ")
+    }
+
+    /// The one of `nodes` that isn't connected when all the others are: the likely leftover
+    /// of a reinstall.
+    fn stale(&self, nodes: &[EndpointId]) -> Option<EndpointId> {
+        let mut away = nodes.iter().filter(|node| !self.connected(node));
+        let node = away.next()?;
+        away.next().is_none().then_some(*node)
+    }
+
+    fn connected(&self, node: &EndpointId) -> bool {
+        self.live_connections().iter().any(|c| c.remote_id() == *node)
+    }
+
+    /// Connected now, or when it last was since the daemon started.
+    fn seen(&self, node: &EndpointId) -> String {
+        if self.connected(node) {
+            return "connected".into();
+        }
+        match self.seen_at(node) {
+            Some(seen) => format!("last seen {} ago", human(cert::now().saturating_sub(seen))),
+            None => "not seen since start".into(),
+        }
+    }
+
+    pub(crate) fn seen_at(&self, node: &EndpointId) -> Option<u64> {
+        self.last_seen
+            .lock()
+            .expect("last seen lock poisoned")
+            .get(node)
+            .copied()
     }
 
     fn own_certificate_warning(&self, now: u64) -> Option<String> {

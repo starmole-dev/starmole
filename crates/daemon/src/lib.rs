@@ -1031,11 +1031,10 @@ impl Inner {
         resolved.or_else(|err| {
             let holders = self.policy.cache.find_name(peer, cert::now());
             if holders.len() > 1 {
-                let ids: Vec<_> = holders.iter().map(ToString::to_string).collect();
                 bail!(
-                    "{} machines hold the name {peer}; use a node id: {}",
+                    "{} machines hold the name {peer}; name one by its id: {}",
                     holders.len(),
-                    ids.join(", ")
+                    self.holders(&holders)
                 );
             }
             let named = holders
@@ -1267,12 +1266,7 @@ impl Inner {
                     ))
                 });
             let (path, rtt_micros) = selected.unzip();
-            let last_seen = self
-                .last_seen
-                .lock()
-                .expect("last seen lock poisoned")
-                .get(&node)
-                .copied();
+            let last_seen = self.seen_at(&node);
             PeerStatus {
                 name,
                 node,

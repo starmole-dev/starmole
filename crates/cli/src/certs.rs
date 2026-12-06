@@ -308,9 +308,31 @@ pub async fn invite(dir: &ConfigDir, socket: &Path, args: InviteArgs) -> Result<
             );
             eprint!("  starmole join ");
             println!("{token}");
+            if !args.replace {
+                warn_held(socket, &name).await;
+            }
             Ok(())
         }
         other => bail!("unexpected response: {other:?}"),
+    }
+}
+
+/// Says who else holds `name`, as a machine from another issuer may. Joining under it then
+/// leaves two holders, which is right when the invite is for that same machine and a
+/// leftover to revoke when it's a reinstall.
+async fn warn_held(socket: &Path, name: &str) {
+    let Ok(Response::Status(status)) = ipc::request(socket, &Request::Status).await else {
+        return;
+    };
+    let now = cert::now();
+    for peer in status.peers.iter().filter(|p| p.name.as_deref() == Some(name)) {
+        let short = peer.node.fmt_short();
+        eprintln!(
+            "{short} already holds the name {name} ({}). If this invite is for that machine, \
+             that's fine. If it's a reinstall, run `starmole revoke {short}` where the network \
+             key is once the new one has joined, or make the invite with --replace",
+            super::peer_state(peer, now)
+        );
     }
 }
 

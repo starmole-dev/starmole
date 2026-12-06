@@ -294,3 +294,44 @@ async fn delegated_issuer_has_home_renew_a_certificate_it_couldnt_sign() {
         "signed by home's issuer cert"
     );
 }
+
+#[tokio::test]
+async fn a_name_two_machines_hold_says_how_to_revoke_one() {
+    let net = Net::new();
+    let home = home(&net, 3_600).await;
+    let member = |name| {
+        let net = &net;
+        async move {
+            spawn(Setup {
+                config: format!("[network]\nid = \"{}\"\n", net.id),
+                cert: Some(&|k| net.sign_named(k, name, &["server"], 3_600)),
+                ..Setup::default()
+            })
+            .await
+        }
+    };
+    let (old, new) = (member("vega").await, member("vega").await);
+    for node in [&old, &new] {
+        introduce(node, &home);
+        ping(node, &home.id()).await.unwrap();
+    }
+    let short = |node: &Node| node.id()[..10].to_string();
+
+    let Response::Status(status) = home.request(&Request::Status).await.unwrap() else {
+        panic!("no status");
+    };
+    let warning = status
+        .warnings
+        .iter()
+        .find(|w| w.contains("2 machines hold the name vega"))
+        .expect("a warning about the name");
+    assert!(warning.contains(&short(&old)) && warning.contains(&short(&new)), "{warning}");
+    assert!(warning.contains("connected") && warning.contains("starmole revoke"), "{warning}");
+
+    let err = ping(&home, "vega").await.unwrap_err().to_string();
+    assert!(err.contains("name one by its id"), "{err}");
+    assert!(err.contains(&short(&old)) && err.contains(&short(&new)), "{err}");
+
+    let revoked = admin(&home).await.revoke(&short(&old)).await.unwrap();
+    assert_eq!(revoked, old.key.public());
+}

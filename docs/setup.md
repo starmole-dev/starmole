@@ -542,6 +542,12 @@ To move a name to a new machine, invite it with `--replace`. On home that revoke
 machine that had the name right away, before the new one joins. On an issuer without the
 network key it can't, so it prints the `starmole revoke` to run on home.
 
+A reinstalled machine invited again without `--replace` ends up next to its old self under
+the same name. `starmole invite` mentions it when another machine holds the name, and once
+the new one has joined `starmole status` lists both with when each was last seen, plus the
+`starmole revoke` for the one that's gone. A name two machines hold stops working in
+commands and in `name:` rules until one is revoked.
+
 ## Sharing the work of inviting
 
 If one machine shouldn't be the only one that can invite, give another one an issuer
