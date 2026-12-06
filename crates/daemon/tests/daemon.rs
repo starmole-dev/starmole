@@ -8,7 +8,7 @@ use starmole::ipc::{self, Request, Response};
 use starmole::{Daemon, bind_socket};
 use starmole_core::audit::TARGET;
 use starmole_core::config::{Config, ConfigDir};
-use starmole_core::framing::read_frame;
+use starmole_core::framing::{MAX_FRAME, read_frame};
 use starmole_core::testing::{bind_with, loopback_addr};
 use starmole_proto_shell::ShellRequest;
 use starmole_proto_shell::channels::ClientForwards;
@@ -341,13 +341,10 @@ async fn peers_are_found_by_static_addrs() {
 
 /// The connection log entries `node`'s daemon returns.
 async fn log_entries(node: &Node) -> Vec<Entry> {
-    match ipc::request(&node.socket, &Request::Log { limit: 100 })
+    let (lines, _) = ipc::log(&node.socket, &Request::Log { limit: 100_000 })
         .await
-        .unwrap()
-    {
-        Response::Log(lines) => lines.iter().map(|l| Entry::from_json(l).unwrap()).collect(),
-        other => panic!("{other:?}"),
-    }
+        .unwrap();
+    lines.iter().map(|l| Entry::from_json(l).unwrap()).collect()
 }
 
 /// Records connection log events into `node`'s config dir while the guard lives. The
@@ -423,15 +420,14 @@ async fn following_the_log_gives_what_was_there_then_each_new_entry() {
     tracing::info!(target: TARGET, event = "before");
 
     let follow = Request::FollowLog { limit: 10 };
-    let (first, mut stream) = ipc::call(&b.socket, &follow).await.unwrap();
-    let events = |response: Response| match response {
-        Response::Log(lines) => lines
+    let (lines, mut stream) = ipc::log(&b.socket, &follow).await.unwrap();
+    let events = |lines: Vec<String>| {
+        lines
             .iter()
             .map(|l| Entry::from_json(l).unwrap().event)
-            .collect::<Vec<_>>(),
-        other => panic!("{other:?}"),
+            .collect::<Vec<_>>()
     };
-    assert_eq!(events(first), ["before"]);
+    assert_eq!(events(lines), ["before"]);
 
     tracing::info!(target: TARGET, event = "after");
     let next = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
@@ -439,7 +435,34 @@ async fn following_the_log_gives_what_was_there_then_each_new_entry() {
         .expect("a new entry within the poll")
         .unwrap()
         .unwrap();
-    assert_eq!(events(next), ["after"]);
+    let Response::Log(lines) = next else {
+        panic!("{next:?}");
+    };
+    assert_eq!(events(lines), ["after"]);
+}
+
+#[tokio::test]
+async fn a_log_bigger_than_one_message_comes_whole() {
+    let (_a, b) = pair("[]").await;
+    let field = "x".repeat(400);
+    let mut text = String::new();
+    for n in 0..5_000 {
+        let entry = Entry {
+            time: 1,
+            event: format!("e{n}"),
+            peer: None,
+            fields: [("detail".to_string(), field.clone())].into(),
+        };
+        text += &entry.to_json();
+        text.push('\n');
+    }
+    assert!(text.len() > MAX_FRAME);
+    std::fs::write(b.dir.path().join(starmole::audit::FILE), text).unwrap();
+
+    let entries = log_entries(&b).await;
+    assert_eq!(entries.len(), 5_000);
+    assert_eq!(entries[0].event, "e0");
+    assert_eq!(entries[4_999].event, "e4999");
 }
 
 #[tokio::test]

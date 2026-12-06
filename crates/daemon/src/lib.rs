@@ -37,7 +37,7 @@ use starmole_core::config::ExchangeConfig;
 pub use starmole_core::config::{Config, ConfigDir};
 use starmole_core::echo::{self, Echo};
 use starmole_core::enroll;
-use starmole_core::framing::{read_frame, write_frame};
+use starmole_core::framing::{MAX_FRAME, read_frame, write_frame};
 use starmole_core::guard::{CLOSE_NOT_ALLOWED, Guarded};
 use starmole_core::identity::Credential;
 pub use starmole_core::identity::Identity;
@@ -724,8 +724,10 @@ impl Inner {
             return splice(stream, send, recv).await;
         }
 
-        if let Request::FollowLog { limit } = request {
-            return self.follow_log(stream, limit).await;
+        match request {
+            Request::Log { limit } => return self.send_log(stream, limit, false).await,
+            Request::FollowLog { limit } => return self.send_log(stream, limit, true).await,
+            _ => {}
         }
 
         let response = match self.respond(request).await {
@@ -736,16 +738,23 @@ impl Inner {
         Ok(())
     }
 
-    /// Sends the last `limit` log entries, then new ones every [`FOLLOW_POLL`], until the client
-    /// hangs up.
-    async fn follow_log(&self, mut stream: UnixStream, limit: usize) -> Result<()> {
+    /// Sends the last `limit` log entries and [`Response::Done`]. With `follow`, then sends
+    /// new ones every [`FOLLOW_POLL`] until the client hangs up.
+    async fn send_log(&self, mut stream: UnixStream, limit: usize, follow: bool) -> Result<()> {
         let dir = self.dir.path().to_path_buf();
         let (entries, mut tail) =
-            tokio::task::spawn_blocking(move || audit::Tail::start(&dir, limit)).await??;
-        let log = |entries: &[audit::Entry]| {
-            Response::Log(entries.iter().map(audit::Entry::to_json).collect())
-        };
-        write_frame(&mut stream, &log(&entries)).await?;
+            match tokio::task::spawn_blocking(move || audit::Tail::start(&dir, limit)).await? {
+                Ok(started) => started,
+                Err(e) => {
+                    write_frame(&mut stream, &Response::Error(format!("{e:#}"))).await?;
+                    return Ok(());
+                }
+            };
+        send_entries(&mut stream, &entries).await?;
+        write_frame(&mut stream, &Response::Done).await?;
+        if !follow {
+            return Ok(());
+        }
         let mut tick = tokio::time::interval(FOLLOW_POLL);
         let mut byte = [0u8; 1];
         loop {
@@ -756,10 +765,7 @@ impl Inner {
             }
             let entries;
             (entries, tail) = tokio::task::spawn_blocking(move || (tail.read_new(), tail)).await?;
-            let entries = entries?;
-            if !entries.is_empty() {
-                write_frame(&mut stream, &log(&entries)).await?;
-            }
+            send_entries(&mut stream, &entries?).await?;
         }
     }
 
@@ -781,7 +787,7 @@ impl Inner {
 
     async fn respond(&self, request: Request) -> Result<Response> {
         match request {
-            Request::OpenStream { .. } | Request::FollowLog { .. } => {
+            Request::OpenStream { .. } | Request::Log { .. } | Request::FollowLog { .. } => {
                 unreachable!("handled by the caller")
             }
             Request::Ping { peer, seq } => {
@@ -817,14 +823,6 @@ impl Inner {
                     name: member.name,
                     tags: member.tags,
                 })
-            }
-            Request::Log { limit } => {
-                let dir = self.dir.path().to_path_buf();
-                let entries =
-                    tokio::task::spawn_blocking(move || audit::read(&dir, limit)).await??;
-                Ok(Response::Log(
-                    entries.iter().map(audit::Entry::to_json).collect(),
-                ))
             }
             Request::Install { text } => {
                 let network = self.dir.load_config()?.network.id;
@@ -1359,6 +1357,37 @@ pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
+/// Bytes of log lines in one [`Response::Log`], leaving room under [`MAX_FRAME`] for the
+/// encoding.
+const LOG_FRAME: usize = MAX_FRAME / 2;
+
+/// Sends `entries` as [`Response::Log`] frames of up to [`LOG_FRAME`] bytes of lines, or nothing
+/// if there are none.
+async fn send_entries(stream: &mut UnixStream, entries: &[audit::Entry]) -> Result<()> {
+    for lines in log_frames(entries) {
+        write_frame(stream, &Response::Log(lines)).await?;
+    }
+    Ok(())
+}
+
+fn log_frames(entries: &[audit::Entry]) -> Vec<Vec<String>> {
+    let mut frames = Vec::new();
+    let mut lines = Vec::new();
+    let mut size = 0;
+    for line in entries.iter().map(audit::Entry::to_json) {
+        if !lines.is_empty() && size + line.len() > LOG_FRAME {
+            frames.push(std::mem::take(&mut lines));
+            size = 0;
+        }
+        size += line.len();
+        lines.push(line);
+    }
+    if !lines.is_empty() {
+        frames.push(lines);
+    }
+    frames
+}
+
 /// Whether a client running as `uid` may make `request`. Root, the daemon's own user
 /// (`me`) and `operators` may do anything; others may only look.
 fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool {
@@ -1433,6 +1462,31 @@ pub async fn run(dir: ConfigDir, socket: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_frames_split_by_size_and_keep_order() {
+        assert!(log_frames(&[]).is_empty());
+        let entry = |n: usize| audit::Entry {
+            time: 1,
+            event: format!("e{n}"),
+            peer: None,
+            fields: [("detail".to_string(), "x".repeat(1_000))].into(),
+        };
+        let entries: Vec<_> = (0..1_000).map(entry).collect();
+        let frames = log_frames(&entries);
+        assert!(frames.len() > 1);
+        for frame in &frames {
+            let size: usize = frame.iter().map(String::len).sum();
+            assert!(size <= LOG_FRAME);
+        }
+        assert_eq!(
+            frames.concat(),
+            entries
+                .iter()
+                .map(audit::Entry::to_json)
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn the_key_comes_from_a_systemd_credential_when_there_is_one() {

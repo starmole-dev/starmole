@@ -226,12 +226,6 @@ fn older(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The last `limit` entries of `dir`'s log, oldest first. Lines that don't parse are
-/// skipped.
-pub fn read(dir: &Path, limit: usize) -> Result<Vec<Entry>> {
-    Ok(Tail::start(dir, limit)?.0)
-}
-
 /// Follows the log as it grows, for `starmole log --follow`.
 pub struct Tail {
     path: PathBuf,
@@ -241,7 +235,8 @@ pub struct Tail {
 }
 
 impl Tail {
-    /// The last `limit` entries, oldest first, and a tail that picks up after them.
+    /// The last `limit` entries, oldest first, skipping lines that don't parse, and a tail
+    /// that picks up after them.
     pub fn start(dir: &Path, limit: usize) -> Result<(Vec<Entry>, Self)> {
         let path = dir.join(FILE);
         let mut entries = match open(&older(&path))? {
@@ -317,6 +312,10 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
+
+    fn read(dir: &Path, limit: usize) -> Result<Vec<Entry>> {
+        Ok(Tail::start(dir, limit)?.0)
+    }
 
     fn with_recorder(dir: &Path, f: impl FnOnce()) {
         let subscriber = tracing_subscriber::registry().with(Recorder::new(dir).layer());

@@ -1056,11 +1056,7 @@ async fn show_log(
     } else {
         Request::Log { limit: LOG_FETCH }
     };
-    let (lines, mut stream) = match ipc::call(socket, &request).await? {
-        (Response::Log(lines), stream) => (lines, stream),
-        (Response::Error(e), _) => bail!("{e}"),
-        _ => bail!("unexpected response from daemon"),
-    };
+    let (lines, mut stream) = ipc::log(socket, &request).await?;
     let shown = select(lines);
     let shown = &shown[shown.len().saturating_sub(limit)..];
     if shown.is_empty() && !json && !follow {

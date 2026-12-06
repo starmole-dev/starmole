@@ -47,7 +47,8 @@ pub enum Request {
     Join {
         token: String,
     },
-    /// The last `limit` entries of the connection log.
+    /// The last `limit` entries of the connection log, as [`Response::Log`] frames and then
+    /// [`Response::Done`].
     Log {
         limit: usize,
     },
@@ -78,8 +79,8 @@ pub enum Request {
     IssuedBy {
         node: EndpointId,
     },
-    /// The last `limit` entries of the connection log, then each new one as it's written, as
-    /// [`Response::Log`] frames until the client goes away.
+    /// Like [`Request::Log`], then each new entry as it's written, as [`Response::Log`] frames
+    /// until the client goes away.
     FollowLog {
         limit: usize,
     },
@@ -258,6 +259,27 @@ pub async fn call(socket: &Path, request: &Request) -> Result<(Response, UnixStr
         .await?
         .context("daemon closed the connection without replying")?;
     Ok((response, stream))
+}
+
+/// Sends a [`Request::Log`] or [`Request::FollowLog`] and gathers the entries the daemon has,
+/// which may take several frames. For [`Request::FollowLog`], new entries follow on the socket
+/// as [`Response::Log`] frames.
+pub async fn log(socket: &Path, request: &Request) -> Result<(Vec<String>, UnixStream)> {
+    let (mut response, mut stream) = call(socket, request).await?;
+    let mut lines = Vec::new();
+    loop {
+        match response {
+            Response::Log(more) => lines.extend(more),
+            Response::Done => return Ok((lines, stream)),
+            Response::Error(e) => bail!("{e}"),
+            other => bail!("unexpected response from daemon: {other:?}"),
+        }
+        response = match read_frame(&mut stream).await? {
+            Some(next) => next,
+            // A daemon from before logs came in parts sends one frame and hangs up.
+            None => return Ok((lines, stream)),
+        };
+    }
 }
 
 /// Like [`call`], but turns [`Response::Error`] into an error and drops the socket.
