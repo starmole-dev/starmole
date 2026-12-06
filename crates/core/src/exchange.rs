@@ -30,6 +30,39 @@ pub struct Hello {
     /// The proof itself, if the machine brings one. Some kinds ask for everything they
     /// need during the conversation instead.
     pub proof: String,
+    /// The machine's host name, for a name when it has none and the verifier gives none.
+    pub host: Option<String>,
+}
+
+impl Hello {
+    /// A sign-in from this machine.
+    pub fn new(network: NetworkId, kind: String, proof: String) -> Self {
+        Self {
+            network,
+            kind,
+            proof,
+            host: crate::naming::this_host(),
+        }
+    }
+}
+
+/// [`Hello`] as builds before `host` sent it.
+#[derive(Debug, Deserialize)]
+pub struct OlderHello {
+    network: NetworkId,
+    kind: String,
+    proof: String,
+}
+
+impl From<OlderHello> for Hello {
+    fn from(older: OlderHello) -> Self {
+        Self {
+            network: older.network,
+            kind: older.kind,
+            proof: older.proof,
+            host: None,
+        }
+    }
 }
 
 /// What the auth service says next.

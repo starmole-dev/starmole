@@ -456,6 +456,12 @@ impl Membership {
         Some((state.network, state.own.clone()?))
     }
 
+    /// Whether a machine other than `but` holds a valid certificate named `name`, this one
+    /// included.
+    pub fn holds_name(&self, name: &str, but: EndpointId) -> bool {
+        self.0.certs.name_taken(name, but, crate::cert::now())
+    }
+
     /// The newest revocation list this node has.
     pub fn revocations(&self) -> Option<RevocationList> {
         let state = self.0.state.read().expect("membership lock poisoned");

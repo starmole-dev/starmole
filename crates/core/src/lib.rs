@@ -17,6 +17,7 @@ pub mod identity;
 pub mod install;
 pub mod keyfile;
 pub mod membership;
+pub mod naming;
 pub mod network;
 pub mod network_policy;
 pub mod policy;

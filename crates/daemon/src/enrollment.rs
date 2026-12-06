@@ -268,11 +268,7 @@ impl Inner {
             .await?
             .open_bi()
             .await?;
-        let hello = Hello {
-            network,
-            kind,
-            proof,
-        };
+        let hello = Hello::new(network, kind, proof);
         let chain = exchange::sign_in(
             &mut tokio::io::join(recv, send),
             &hello,

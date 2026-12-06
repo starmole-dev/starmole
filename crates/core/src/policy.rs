@@ -339,6 +339,17 @@ impl CertCache {
             .collect()
     }
 
+    /// Whether a machine other than `but` has a valid certificate named `name`, this one
+    /// included.
+    pub fn name_taken(&self, name: &str, but: EndpointId, now: u64) -> bool {
+        let own = self.own();
+        let own = own.iter().map(|(node, held)| (node, held));
+        self.read()
+            .iter()
+            .chain(own)
+            .any(|(node, h)| *node != but && h.verified.identity.name == name && h.valid_at(now))
+    }
+
     /// `peer`'s credential, for handing on to others.
     pub fn credential(&self, peer: &EndpointId) -> Option<Credential> {
         self.read().get(peer).map(|h| h.credential.clone())

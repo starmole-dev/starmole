@@ -132,16 +132,30 @@ impl Mesh {
         proof: &str,
         code: &str,
     ) -> anyhow::Result<(Vec<String>, Chain)> {
+        self.sign_in_from(&self.laptop, None, kind, proof, code)
+            .await
+    }
+
+    /// Signs `node` in, saying it runs on `host`.
+    async fn sign_in_from(
+        &self,
+        node: &Node,
+        host: Option<&str>,
+        kind: &str,
+        proof: &str,
+        code: &str,
+    ) -> anyhow::Result<(Vec<String>, Chain)> {
         let request = Request::OpenStream {
             peer: self.auth.id(),
             alpn: exchange::ALPN.to_vec(),
         };
-        let (response, mut stream) = ipc::call(&self.laptop.socket, &request).await?;
+        let (response, mut stream) = ipc::call(&node.socket, &request).await?;
         anyhow::ensure!(response == Response::StreamOpened, "{response:?}");
         let hello = Hello {
             network: self.net.id,
             kind: kind.into(),
             proof: proof.into(),
+            host: host.map(str::to_owned),
         };
         let mut shown = Vec::new();
         let chain = exchange::sign_in(
@@ -365,4 +379,76 @@ async fn once_sign_in_is_required_only_a_signed_in_machine_gets_its_groups() {
         panic!("no status");
     };
     assert_eq!(status.sign_in_due, None);
+}
+
+impl Mesh {
+    /// A machine in the network with no certificate yet, that knows the auth service.
+    async fn fresh(&self) -> Node {
+        let node = spawn(Setup {
+            config: format!(
+                "[network]\nid = \"{}\"\nissuer = \"{}\"\n",
+                self.net.id,
+                self.home.id()
+            ),
+            ..Setup::default()
+        })
+        .await;
+        introduce(&node, &self.auth);
+        introduce(&self.auth, &node);
+        node
+    }
+}
+
+#[tokio::test]
+async fn a_machine_without_a_name_is_named_by_its_host_and_who_signed_in() {
+    let m = Mesh::start().await;
+    let vega = m.fresh().await;
+    let (_, chain) = m
+        .sign_in_from(&vega, Some("Vega"), "test", "letmein", "42")
+        .await
+        .unwrap();
+    assert_eq!(chain.name(), "vega.alice");
+
+    // Signing in again, with the name now its own, keeps it.
+    std::fs::write(vega.path().join("cert"), chain.to_text()).unwrap();
+    vega.request(&Request::Reload).await.unwrap();
+    let (_, again) = m
+        .sign_in_from(&vega, Some("other"), "test", "letmein", "42")
+        .await
+        .unwrap();
+    assert_eq!(again.name(), "vega.alice");
+}
+
+#[tokio::test]
+async fn a_machine_that_sends_no_host_is_named_by_its_id() {
+    let m = Mesh::start().await;
+    let phone = m.fresh().await;
+    let (_, chain) = m
+        .sign_in_from(&phone, None, "test", "letmein", "42")
+        .await
+        .unwrap();
+    assert_eq!(chain.name(), phone.key.public().fmt_short().to_string());
+}
+
+#[tokio::test]
+async fn a_host_name_the_auth_service_may_not_sign_falls_back_to_the_id() {
+    let m = Mesh::start().await;
+    m.add_auth(&["node-*"]).await;
+    let vega = m.fresh().await;
+    let result = m
+        .sign_in_from(&vega, Some("vega"), "test", "letmein", "42")
+        .await;
+    // The id isn't a node-* name either, so it's refused, but for the id and not vega.alice.
+    let error = result.unwrap_err().to_string();
+    assert!(!error.contains("vega.alice"), "{error}");
+}
+
+#[tokio::test]
+async fn a_machine_keeps_a_name_it_has_over_its_host() {
+    let m = Mesh::start().await;
+    let (_, chain) = m
+        .sign_in_from(&m.laptop, Some("vega"), "test", "letmein", "42")
+        .await
+        .unwrap();
+    assert_eq!(chain.name(), "laptop");
 }

@@ -43,6 +43,33 @@ where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
 {
+    match read_bytes(r).await? {
+        Some(buf) => Ok(Some(postcard::from_bytes(&buf)?)),
+        None => Ok(None),
+    }
+}
+
+/// Like [`read_frame`], for a message that gained fields at its end: one from a build
+/// before them is read as `Older` and turned into `T`. Builds before the fields read the
+/// newer message as before, since a message's trailing bytes are ignored.
+pub async fn read_frame_or<R, T, Older>(r: &mut R) -> Result<Option<T>, FrameError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+    Older: DeserializeOwned + Into<T>,
+{
+    let Some(buf) = read_bytes(r).await? else {
+        return Ok(None);
+    };
+    match postcard::from_bytes(&buf) {
+        Ok(message) => Ok(Some(message)),
+        Err(e) => postcard::from_bytes::<Older>(&buf)
+            .map(|older| Some(older.into()))
+            .map_err(|_| e.into()),
+    }
+}
+
+async fn read_bytes<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Vec<u8>>, FrameError> {
     let mut len = [0u8; 4];
     let n = read_full(r, &mut len).await?;
     if n == 0 {
@@ -59,7 +86,7 @@ where
     if read_full(r, &mut buf).await? < len {
         return Err(FrameError::UnexpectedEof);
     }
-    Ok(Some(postcard::from_bytes(&buf)?))
+    Ok(Some(buf))
 }
 
 /// Like `read_exact`, but returns how many bytes were read before EOF.
@@ -163,5 +190,51 @@ mod tests {
         a.write_all(&[0xff]).await.unwrap();
         let err = read_frame::<_, Msg>(&mut b).await.unwrap_err();
         assert!(matches!(err, FrameError::Codec(_)), "{err}");
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Before {
+        a: u8,
+    }
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct After {
+        a: u8,
+        b: Option<String>,
+    }
+
+    impl From<Before> for After {
+        fn from(before: Before) -> Self {
+            Self {
+                a: before.a,
+                b: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_from_before_its_new_fields_reads_as_the_older_one() {
+        let (mut a, mut b) = duplex(64);
+        write_frame(&mut a, &Before { a: 1 }).await.unwrap();
+        let after = After {
+            a: 2,
+            b: Some("x".into()),
+        };
+        write_frame(&mut a, &after).await.unwrap();
+        write_frame(&mut a, &()).await.unwrap();
+        drop(a);
+        assert_eq!(
+            read_frame_or::<_, After, Before>(&mut b).await.unwrap(),
+            Some(After { a: 1, b: None })
+        );
+        assert_eq!(
+            read_frame_or::<_, After, Before>(&mut b).await.unwrap(),
+            Some(after)
+        );
+        assert!(read_frame_or::<_, After, Before>(&mut b).await.is_err());
+        assert_eq!(
+            read_frame_or::<_, After, Before>(&mut b).await.unwrap(),
+            None
+        );
     }
 }

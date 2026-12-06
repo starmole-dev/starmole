@@ -26,9 +26,10 @@ use crate::ThisNode;
 /// What a member certificate says about a node.
 #[derive(Args)]
 pub struct ClaimArgs {
-    /// The node's name in the network
+    /// The node's name in the network. An invite without one leaves it to the joining machine,
+    /// which proposes its host name
     #[arg(long)]
-    name: String,
+    name: Option<String>,
     /// Machine tags, e.g. server,prod
     #[arg(long, value_delimiter = ',')]
     tags: Vec<String>,
@@ -49,7 +50,7 @@ pub struct ClaimArgs {
 impl ClaimArgs {
     fn into_member(self) -> Member {
         Member {
-            name: self.name,
+            name: self.name.unwrap_or_default(),
             tags: self.tags,
             user: self.user,
             groups: self.groups,
@@ -254,6 +255,9 @@ pub fn net_init(dir: &ConfigDir, no_passphrase: bool) -> Result<()> {
 pub fn sign(dir: &ConfigDir, args: SignArgs) -> Result<()> {
     let key = network_key(dir)?;
     let network = NetworkId::new(key.public());
+    if args.claims.name.is_none() {
+        bail!("a certificate needs a name: pass --name");
+    }
     let node = match args.node {
         Some(node) => node,
         None => super::load_identity(dir)?.public(),
@@ -302,13 +306,18 @@ pub async fn invite(dir: &ConfigDir, socket: &Path, args: InviteArgs) -> Result<
             if let Some(old) = old {
                 revoke_replaced(dir, socket, &name, old).await;
             }
+            let whom = if name.is_empty() {
+                "a machine that takes its host name"
+            } else {
+                &name
+            };
             eprintln!(
-                "invite for {name}, valid {}; on the new node run:",
+                "invite for {whom}, valid {}; on the new node run:",
                 human(args.expires)
             );
             eprint!("  starmole join ");
             println!("{token}");
-            if !args.replace {
+            if !args.replace && !name.is_empty() {
                 warn_held(socket, &name).await;
             }
             Ok(())
@@ -602,11 +611,7 @@ pub async fn login(dir: &ConfigDir, socket: &Path, with: Option<String>) -> Resu
         (Response::StreamOpened, stream) => stream,
         (other, _) => bail!("couldn't reach the auth service: {other:?}"),
     };
-    let hello = Hello {
-        network,
-        kind,
-        proof,
-    };
+    let hello = Hello::new(network, kind, proof);
     let chain = exchange::sign_in(
         &mut stream,
         &hello,

@@ -159,11 +159,13 @@ environment. It answers with one JSON object per line:
 keeps the name, tags and addresses of the machine's current certificate, adds the claims,
 cuts the result down to what its issuer certificate allows and to `[exchange] ttl`, and
 signs. Leave `name` out unless the verifier knows the machine, like one that looks its key
-up in a fleet's records. Rules can match names, so the issuer certificate should limit
-names to that fleet's pattern (`--names 'node-*'`). A device-flow sign-in at an identity
-provider is a verifier that shows a URL and waits; one that checks a password and a one-time
-code asks twice. Either way the program runs on the auth service, so the machines signing in
-need nothing but `starmole login`.
+up in a fleet's records. A machine with no name gets `host.user` from the host name it sends
+and the `user` claim (see [setup](setup.md#signing-in-at-an-auth-service)). Rules can match
+names, so the issuer certificate should limit names to that fleet's pattern
+(`--names 'node-*'`). A device-flow sign-in at an identity provider is a verifier that shows
+a URL and waits; one that checks a password and a one-time code asks twice. Either way the
+program runs on the auth service, so the machines signing in need nothing but
+`starmole login`.
 
 Every sign-in shows up in `starmole log` as `exchange.issued` or `exchange.refused`, with
 the kind and the name or reason. At most 16 run at once.

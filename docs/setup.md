@@ -166,6 +166,22 @@ reloads the daemon.
 
 Do the same for the Mac with `--name mac` and whatever tags fit.
 
+Leave `--name` out and the machine names itself after its host name when it joins. A Mac
+called `Alice's MacBook Pro` joins as `alice-s-macbook-pro`, and `vega.example.com` as
+`vega`. When another machine already has the name, or an open invite is for it, the new one
+gets a number:
+
+```console
+$ starmole invite --tags server
+invite for a machine that takes its host name, valid 1h 0m; on the new node run:
+  starmole join starmole1:4ba8edda0c...
+
+$ starmole join starmole1:4ba8edda0c...      # on a second machine called vega
+joined network 9a41c7f2b0... as vega-2
+```
+
+Replacing a machine (`--replace`) needs the name it has.
+
 Joined machines renew their certificates with home at two thirds of their lifetime. Home
 only has to be reachable now and then: with the default 30 days, it can be gone for a week
 and nobody notices.
@@ -707,6 +723,12 @@ installed /home/alice/.config/starmole/cert
 The laptop keeps its name, and its tags if the auth service may hand them out (`--tags` on
 `net auth add`); the user and groups come from the sign-in. The name has to match `--names`,
 or the sign-in is refused; `'*'` lets every machine sign in under the name it already has.
+
+A machine signing in without a name of its own gets its host name and the user's: alice
+signing in on a laptop called vega makes it `vega.alice`, so two people's `mac` don't clash.
+The part of the user before any `@` is used. When another machine has the name it gets a
+number (`vega.alice-2`), and when `--names` doesn't allow it, or the machine sent no host
+name, it's named by its short id instead.
 A certificate from a sign-in isn't renewed. When it runs out, `starmole login` again.
 
 Running `net auth add` again for the same machine, to change its limits or extend it, revokes

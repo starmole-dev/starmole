@@ -344,3 +344,26 @@ async fn a_name_two_machines_hold_says_how_to_revoke_one() {
     let revoked = admin(&home).await.revoke(&short(&old)).await.unwrap();
     assert_eq!(revoked, old.key.public());
 }
+
+#[tokio::test]
+async fn an_invite_without_a_name_takes_the_host_name_and_a_number_when_it_is_taken() {
+    let net = Net::new();
+    let home = home(&net, 3_600).await;
+    let first = spawn(Setup::default()).await;
+    let second = spawn(Setup::default()).await;
+    let joined = |response| match response {
+        Response::Joined { name, .. } => name,
+        other => panic!("{other:?}"),
+    };
+
+    let token = invite(&home, spec("", 86_400)).await;
+    let name = joined(join(&first, &token).await.unwrap());
+    let host = starmole_core::naming::this_host()
+        .unwrap_or_else(|| first.key.public().fmt_short().to_string());
+    assert_eq!(name, host);
+
+    // Both run on this test's machine, so they propose the same host name.
+    let token = invite(&home, spec("", 86_400)).await;
+    let name = joined(join(&second, &token).await.unwrap());
+    assert_eq!(name, format!("{host}-2"));
+}

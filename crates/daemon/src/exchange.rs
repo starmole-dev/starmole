@@ -26,10 +26,11 @@ use serde::{Deserialize, Serialize};
 use starmole_core::audit;
 use starmole_core::cert::{self, Cert, CertBody, Chain, Claims as CertClaims, Member, Revocations};
 use starmole_core::config::ExchangeConfig;
-use starmole_core::exchange::{Answer, Hello, Step};
-use starmole_core::framing::{read_frame, write_frame};
+use starmole_core::exchange::{Answer, Hello, OlderHello, Step};
+use starmole_core::framing::{read_frame, read_frame_or, write_frame};
 use starmole_core::identity::{Credential, Source, Trust};
 use starmole_core::membership::Membership;
+use starmole_core::naming;
 use starmole_core::policy::CertCache;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -134,10 +135,13 @@ impl ExchangeServer {
 
     async fn serve(&self, peer: EndpointId, send: SendStream, recv: RecvStream) -> Result<()> {
         let mut stream = tokio::io::join(recv, send);
-        let hello: Hello = tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut stream))
-            .await
-            .context("timed out waiting for a sign-in")??
-            .context("stream closed before a sign-in")?;
+        let hello: Hello = tokio::time::timeout(
+            HELLO_TIMEOUT,
+            read_frame_or::<_, _, OlderHello>(&mut stream),
+        )
+        .await
+        .context("timed out waiting for a sign-in")??
+        .context("stream closed before a sign-in")?;
         let signed = match self.slots.try_acquire() {
             Ok(_slot) => {
                 tokio::time::timeout(SIGN_IN_TIMEOUT, self.sign_in(peer, &hello, &mut stream))
@@ -224,7 +228,9 @@ impl ExchangeServer {
         .chain(claims.ttl)
         .min()
         .expect("not empty");
-        let member = limits.cut(self.member(peer, claims, now));
+        let host = hello.host.as_deref();
+        let member =
+            limits.cut(self.member(peer, host, claims, |name| limits.allows_name(name), now));
         if !limits.allows_name(&member.name) {
             return Err(Refusal::new(format!(
                 "this auth service may not sign certificates named {}; whoever holds the \
@@ -239,7 +245,18 @@ impl ExchangeServer {
     /// The member claims for `peer`: the name, user, groups and tags the verifier gave, plus
     /// the name, tags and addresses of the certificate it holds now, so the machine keeps
     /// them. A name from the verifier still has to be one the issuer certificate allows.
-    fn member(&self, peer: EndpointId, claims: Claims, now: u64) -> Member {
+    ///
+    /// A machine with no name of its own, or only its short id, is named `host.user` from the
+    /// host name it sent and the user signing in, with a number added when another machine has
+    /// that; its short id when it sent no host name or `allowed` refuses the name.
+    fn member(
+        &self,
+        peer: EndpointId,
+        host: Option<&str>,
+        claims: Claims,
+        allowed: impl Fn(&str) -> bool,
+        now: u64,
+    ) -> Member {
         let current = self
             .certs
             .with_identity(&peer, now, |_| ())
@@ -257,10 +274,16 @@ impl ExchangeServer {
                 tags.push(tag);
             }
         }
+        let short = peer.fmt_short().to_string();
+        let own = Some(current.name).filter(|name| !name.is_empty() && *name != short);
+        let name = claims.name.or(own).unwrap_or_else(|| {
+            host.and_then(|host| naming::signed_in(host, claims.user.as_deref()))
+                .map(|name| naming::unused(&name, |name| self.certs.name_taken(name, peer, now)))
+                .filter(|name| allowed(name))
+                .unwrap_or(short)
+        });
         Member {
-            name: Some(claims.name.unwrap_or(current.name))
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| peer.fmt_short().to_string()),
+            name,
             tags,
             user: claims.user,
             groups: claims.groups,
