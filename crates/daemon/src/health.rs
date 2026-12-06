@@ -72,7 +72,9 @@ impl Inner {
     }
 
     fn connected(&self, node: &EndpointId) -> bool {
-        self.live_connections().iter().any(|c| c.remote_id() == *node)
+        self.live_connections()
+            .iter()
+            .any(|c| c.remote_id() == *node)
     }
 
     /// Connected now, or when it last was since the daemon started.

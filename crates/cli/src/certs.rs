@@ -325,7 +325,11 @@ async fn warn_held(socket: &Path, name: &str) {
         return;
     };
     let now = cert::now();
-    for peer in status.peers.iter().filter(|p| p.name.as_deref() == Some(name)) {
+    for peer in status
+        .peers
+        .iter()
+        .filter(|p| p.name.as_deref() == Some(name))
+    {
         let short = peer.node.fmt_short();
         eprintln!(
             "{short} already holds the name {name} ({}). If this invite is for that machine, \

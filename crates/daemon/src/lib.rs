@@ -1080,13 +1080,27 @@ impl Inner {
             .peers
             .iter()
             .map(|p| p.node)
-            .chain(self.policy.cache.members(cert::now()).into_iter().map(|(n, _)| n))
+            .chain(
+                self.policy
+                    .cache
+                    .members(cert::now())
+                    .into_iter()
+                    .map(|(n, _)| n),
+            )
             .chain(config.network.issuer)
-            .chain(self.issuer.get().into_iter().flat_map(|i| i.peers()).map(|p| p.node))
+            .chain(
+                self.issuer
+                    .get()
+                    .into_iter()
+                    .flat_map(|i| i.peers())
+                    .map(|p| p.node),
+            )
             .chain(self.live_connections().iter().map(|c| c.remote_id()))
             .chain([self.endpoint.id()])
             .collect();
-        let mut matching = known.into_iter().filter(|n| n.to_string().starts_with(&short));
+        let mut matching = known
+            .into_iter()
+            .filter(|n| n.to_string().starts_with(&short));
         let node = matching.next();
         if matching.next().is_some() {
             bail!("more than one node's id starts with {short}");

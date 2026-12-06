@@ -207,9 +207,9 @@ impl Tun {
 
     /// See [`Status::tun_looped`](crate::ipc::Status::tun_looped).
     pub(crate) fn looped(&self) -> u64 {
-        self.lock()
-            .as_ref()
-            .map_or(0, |running| running.engine.counters.dropped_loop.load(Ordering::Relaxed))
+        self.lock().as_ref().map_or(0, |running| {
+            running.engine.counters.dropped_loop.load(Ordering::Relaxed)
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Running>> {

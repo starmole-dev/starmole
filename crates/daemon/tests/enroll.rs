@@ -325,12 +325,21 @@ async fn a_name_two_machines_hold_says_how_to_revoke_one() {
         .iter()
         .find(|w| w.contains("2 machines hold the name vega"))
         .expect("a warning about the name");
-    assert!(warning.contains(&short(&old)) && warning.contains(&short(&new)), "{warning}");
-    assert!(warning.contains("connected") && warning.contains("starmole revoke"), "{warning}");
+    assert!(
+        warning.contains(&short(&old)) && warning.contains(&short(&new)),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("connected") && warning.contains("starmole revoke"),
+        "{warning}"
+    );
 
     let err = ping(&home, "vega").await.unwrap_err().to_string();
     assert!(err.contains("name one by its id"), "{err}");
-    assert!(err.contains(&short(&old)) && err.contains(&short(&new)), "{err}");
+    assert!(
+        err.contains(&short(&old)) && err.contains(&short(&new)),
+        "{err}"
+    );
 
     let revoked = admin(&home).await.revoke(&short(&old)).await.unwrap();
     assert_eq!(revoked, old.key.public());
