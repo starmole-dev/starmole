@@ -77,6 +77,9 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(200);
 const IPC_PER_USER: usize = 32;
 /// How often `starmole log --follow` looks for new entries.
 const FOLLOW_POLL: Duration = Duration::from_millis(500);
+/// The fewest hex digits of a node id that name it, where one node is meant. `starmole status`
+/// shows ten.
+const SHORT_ID_MIN: usize = 6;
 
 /// The `[[peer]]` allowlist and the `[[allow]]` certificate policy, swapped on reload.
 /// A peer gets whatever either grants.
@@ -1015,9 +1018,10 @@ impl Inner {
         }
     }
 
-    /// A peer by `[[peer]]` name, node id, or the name in a certificate this node has
-    /// seen or issued, its own included. A name more than one node holds is refused, so
-    /// nobody can step in for a machine by claiming its name.
+    /// A peer by `[[peer]]` name, node id, the name in a certificate this node has seen or
+    /// issued, its own included, or the start of a known node's id, as `starmole status`
+    /// shows it. A name or id start more than one node has is refused, so nobody can step in
+    /// for a machine by claiming its name.
     fn resolve(&self, peer: &str) -> Result<EndpointId> {
         let resolved = self
             .config
@@ -1034,7 +1038,7 @@ impl Inner {
                     ids.join(", ")
                 );
             }
-            holders
+            let named = holders
                 .first()
                 .copied()
                 .or_else(|| {
@@ -1048,9 +1052,37 @@ impl Inner {
                 .or_else(|| {
                     let own = self.own_member()?;
                     (own.name == peer).then(|| self.endpoint.id())
-                })
-                .ok_or(err)
+                });
+            match named {
+                Some(node) => Ok(node),
+                None => self.resolve_short(peer)?.ok_or(err),
+            }
         })
+    }
+
+    /// The known node whose id starts with `short`, at least [`SHORT_ID_MIN`] hex digits.
+    fn resolve_short(&self, short: &str) -> Result<Option<EndpointId>> {
+        if short.len() < SHORT_ID_MIN || !short.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let short = short.to_ascii_lowercase();
+        let config = self.config.read().expect("config lock poisoned");
+        let known: BTreeSet<EndpointId> = config
+            .peers
+            .iter()
+            .map(|p| p.node)
+            .chain(self.policy.cache.members(cert::now()).into_iter().map(|(n, _)| n))
+            .chain(config.network.issuer)
+            .chain(self.issuer.get().into_iter().flat_map(|i| i.peers()).map(|p| p.node))
+            .chain(self.live_connections().iter().map(|c| c.remote_id()))
+            .chain([self.endpoint.id()])
+            .collect();
+        let mut matching = known.into_iter().filter(|n| n.to_string().starts_with(&short));
+        let node = matching.next();
+        if matching.next().is_some() {
+            bail!("more than one node's id starts with {short}");
+        }
+        Ok(node)
     }
 
     async fn open_stream(

@@ -215,6 +215,23 @@ async fn unknown_peer_is_an_error() {
 }
 
 #[tokio::test]
+async fn a_peer_resolves_by_the_start_of_its_id() {
+    let (a, b) = pair("[]").await;
+    let resolve = async |peer: String| ipc::request(&a.socket, &Request::Resolve { peer }).await;
+    let b_id = b.daemon.endpoint().id();
+    let short = b_id.to_string()[..10].to_string();
+
+    for peer in [short.clone(), short.to_uppercase()] {
+        let Response::Resolved { node } = resolve(peer).await.unwrap() else {
+            panic!("not resolved");
+        };
+        assert_eq!(node, b_id);
+    }
+    let err = resolve(short[..5].into()).await.unwrap_err();
+    assert!(err.to_string().contains("neither a known peer"), "{err}");
+}
+
+#[tokio::test]
 async fn stranger_is_rejected_by_peer() {
     // B doesn't list A at all.
     let (a_key, b_key) = (SecretKey::generate(), SecretKey::generate());

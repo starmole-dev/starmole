@@ -515,6 +515,9 @@ which sends it to a few members right away. Each one passes it on as soon as it 
 a member that was offline catches up when it next syncs. Each member drops vega and closes
 its connections as soon as it has the list. Vega can't renew either.
 
+Where a command takes a machine, the short id from `starmole status` works too, so
+`starmole revoke 3f9c01a7e2` picks the old home out when the new one has its name.
+
 Vega's key stays revoked for good, so a certificate somebody kept for it never works again.
 If you revoked the wrong machine, `starmole unrevoke <node id>` takes it back.
 
