@@ -90,11 +90,18 @@ it wants to do: a shell as which user, a forward to where. It answers yes or no.
 where OPA, Cedar or a script that checks an on-call schedule would go. It can't widen
 anything, so a broken or compromised authorizer can only lock people out.
 
-### 5. Watching what happens (planned)
+### 5. Watching what happens
 
-The connection log as a stream over the socket: the same JSON lines `starmole log` reads,
-as they happen. A traffic view, a forwarder to your SIEM or alerts on odd connections all
-read from it.
+`starmole log --follow --json` prints the connection log as JSON lines, one per event, and
+keeps printing them as they happen. A traffic view, a forwarder to your SIEM or alerts on
+odd connections can read from it:
+
+```sh
+starmole log --follow --json | jq -c 'select(.event | endswith(".denied"))'
+```
+
+It needs the same rights as `starmole log`: root, the daemon's user or a `[daemon]`
+operator. `--peer` and `--since` work with both flags.
 
 ### 6. Policy for many machines (partly built)
 

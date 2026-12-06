@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -229,23 +229,87 @@ fn older(path: &Path) -> PathBuf {
 /// The last `limit` entries of `dir`'s log, oldest first. Lines that don't parse are
 /// skipped.
 pub fn read(dir: &Path, limit: usize) -> Result<Vec<Entry>> {
-    let path = dir.join(FILE);
-    let mut entries = Vec::new();
-    for path in [older(&path), path] {
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    Ok(Tail::start(dir, limit)?.0)
+}
+
+/// Follows the log as it grows, for `starmole log --follow`.
+pub struct Tail {
+    path: PathBuf,
+    /// Where the next read starts in the file `inode` names.
+    offset: u64,
+    inode: Option<u64>,
+}
+
+impl Tail {
+    /// The last `limit` entries, oldest first, and a tail that picks up after them.
+    pub fn start(dir: &Path, limit: usize) -> Result<(Vec<Entry>, Self)> {
+        let path = dir.join(FILE);
+        let mut entries = match open(&older(&path))? {
+            Some(file) => read_lines(file, 0)?.0,
+            None => Vec::new(),
         };
-        for line in BufReader::new(file).lines() {
-            if let Ok(entry) = Entry::from_json(&line?) {
-                entries.push(entry);
+        let mut tail = Self {
+            path,
+            offset: 0,
+            inode: None,
+        };
+        entries.extend(tail.read_new()?);
+        let skip = entries.len().saturating_sub(limit);
+        entries.drain(..skip);
+        Ok((entries, tail))
+    }
+
+    /// Entries written since the last call. If the log moved aside in between, the rest of
+    /// the old file comes first.
+    pub fn read_new(&mut self) -> Result<Vec<Entry>> {
+        let Some(file) = open(&self.path)? else {
+            return Ok(Vec::new());
+        };
+        let inode = file.metadata()?.ino();
+        let mut entries = Vec::new();
+        if self.inode.is_some_and(|known| known != inode) {
+            if let Some(old) = open(&older(&self.path))?
+                && self.inode == Some(old.metadata()?.ino())
+            {
+                entries = read_lines(old, self.offset)?.0;
             }
+            self.offset = 0;
+        }
+        self.inode = Some(inode);
+        let (more, end) = read_lines(file, self.offset)?;
+        entries.extend(more);
+        self.offset = end;
+        Ok(entries)
+    }
+}
+
+fn open(path: &Path) -> Result<Option<File>> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// The entries in `file` from `offset` on, and the offset after the last whole line. A line
+/// still being written is left for the next read.
+fn read_lines(file: File, offset: u64) -> Result<(Vec<Entry>, u64)> {
+    let mut reader = BufReader::new(file);
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut entries = Vec::new();
+    let mut end = offset;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || !line.ends_with('\n') {
+            return Ok((entries, end));
+        }
+        end += n as u64;
+        if let Ok(entry) = Entry::from_json(&line) {
+            entries.push(entry);
         }
     }
-    let skip = entries.len().saturating_sub(limit);
-    entries.drain(..skip);
-    Ok(entries)
 }
 
 #[cfg(test)]
@@ -371,5 +435,72 @@ mod tests {
     fn reading_a_missing_log_gives_nothing() {
         let dir = tempfile::tempdir().unwrap();
         assert!(read(dir.path(), 10).unwrap().is_empty());
+    }
+
+    fn line(event: &str) -> String {
+        let entry = Entry {
+            time: 1,
+            event: event.into(),
+            peer: None,
+            fields: BTreeMap::new(),
+        };
+        entry.to_json() + "\n"
+    }
+
+    fn append(path: &Path, text: &str) {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    fn events(entries: Vec<Entry>) -> Vec<String> {
+        entries.into_iter().map(|e| e.event).collect()
+    }
+
+    #[test]
+    fn a_tail_gives_each_new_entry_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        append(&path, &(line("a") + &line("b") + &line("c")));
+        let (entries, mut tail) = Tail::start(dir.path(), 2).unwrap();
+        assert_eq!(events(entries), ["b", "c"]);
+        assert!(tail.read_new().unwrap().is_empty());
+
+        append(&path, &line("d"));
+        assert_eq!(events(tail.read_new().unwrap()), ["d"]);
+        assert!(tail.read_new().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_tail_waits_for_a_line_to_be_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let (_, mut tail) = Tail::start(dir.path(), 10).unwrap();
+        let whole = line("a");
+        let (first, rest) = whole.split_at(5);
+        append(&path, first);
+        assert!(tail.read_new().unwrap().is_empty());
+        append(&path, rest);
+        assert_eq!(events(tail.read_new().unwrap()), ["a"]);
+    }
+
+    #[test]
+    fn a_tail_finishes_a_log_moved_aside_before_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        append(&path, &line("a"));
+        let (_, mut tail) = Tail::start(dir.path(), 10).unwrap();
+        append(&path, &line("b"));
+        fs::rename(&path, older(&path)).unwrap();
+        // Moved aside, the new file not made yet.
+        assert!(tail.read_new().unwrap().is_empty());
+        append(&path, &line("c"));
+        assert_eq!(events(tail.read_new().unwrap()), ["b", "c"]);
+        append(&path, &line("d"));
+        assert_eq!(events(tail.read_new().unwrap()), ["d"]);
     }
 }

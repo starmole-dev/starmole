@@ -1,11 +1,14 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
 use starmole::audit::Entry;
 use starmole::ipc::{self, Request, Response};
 use starmole::{Daemon, bind_socket};
+use starmole_core::audit::TARGET;
 use starmole_core::config::{Config, ConfigDir};
+use starmole_core::framing::read_frame;
 use starmole_core::testing::{bind_with, loopback_addr};
 use starmole_proto_shell::ShellRequest;
 use starmole_proto_shell::channels::ClientForwards;
@@ -411,6 +414,32 @@ async fn denials_are_logged() {
         entries.iter().any(|e| e.event == "shell.denied"),
         "{entries:?}"
     );
+}
+
+#[tokio::test]
+async fn following_the_log_gives_what_was_there_then_each_new_entry() {
+    let (_a, b) = pair("[]").await;
+    let _recording = record_into(&b);
+    tracing::info!(target: TARGET, event = "before");
+
+    let follow = Request::FollowLog { limit: 10 };
+    let (first, mut stream) = ipc::call(&b.socket, &follow).await.unwrap();
+    let events = |response: Response| match response {
+        Response::Log(lines) => lines
+            .iter()
+            .map(|l| Entry::from_json(l).unwrap().event)
+            .collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(events(first), ["before"]);
+
+    tracing::info!(target: TARGET, event = "after");
+    let next = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
+        .await
+        .expect("a new entry within the poll")
+        .unwrap()
+        .unwrap();
+    assert_eq!(events(next), ["after"]);
 }
 
 #[tokio::test]

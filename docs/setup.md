@@ -960,6 +960,7 @@ trust.
   opened" or why not.
 - `starmole log` on the machine being connected to lists denials next to the sessions that
   worked, by peer name: `starmole log --peer laptop --since 1h`.
+  Add `--follow` to watch them come in while you try again from the laptop.
 - The daemon logs say why a connection was refused: unknown peer, no certificate, a cert
   for another network, or no rule granting the cap.
 - `starmole cert show` prints this machine's certificate and whether it's valid.

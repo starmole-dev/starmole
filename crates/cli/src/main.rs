@@ -16,6 +16,7 @@ use starmole::services;
 use starmole_core::config::{self, Config, ConfigDir};
 use starmole_core::echo::{self, Echo};
 use starmole_core::forward::{LocalForward, SocksListen};
+use starmole_core::framing::read_frame;
 use starmole_core::network::NetworkId;
 use starmole_core::network_policy::SignedRule;
 use starmole_core::{EndpointId, addr, endpoint, keyfile};
@@ -203,6 +204,12 @@ enum Command {
         /// Most entries to show
         #[arg(short = 'n', long, default_value_t = 50)]
         limit: usize,
+        /// Print each entry as the JSON line it was logged as
+        #[arg(long)]
+        json: bool,
+        /// Keep printing new entries as they come
+        #[arg(short, long)]
+        follow: bool,
     },
     /// Measure round-trip time to a peer and show the path in use
     Ping {
@@ -553,9 +560,13 @@ async fn cli() -> Result<()> {
         Command::Status { json } => status(&socket, json).await,
         Command::Doctor => doctor(&socket).await,
         Command::Access => access(&socket).await,
-        Command::Log { peer, since, limit } => {
-            show_log(&socket, peer.as_deref(), since, limit).await
-        }
+        Command::Log {
+            peer,
+            since,
+            limit,
+            json,
+            follow,
+        } => show_log(&socket, peer.as_deref(), since, limit, json, follow).await,
         Command::Ping {
             peer,
             count,
@@ -1012,11 +1023,9 @@ async fn show_log(
     peer: Option<&str>,
     since: Option<u64>,
     limit: usize,
+    json: bool,
+    follow: bool,
 ) -> Result<()> {
-    let Response::Log(lines) = ipc::request(socket, &Request::Log { limit: LOG_FETCH }).await?
-    else {
-        bail!("unexpected response from daemon");
-    };
     let names: HashMap<String, String> = match ipc::request(socket, &Request::Status).await? {
         Response::Status(status) => status
             .peers
@@ -1025,40 +1034,72 @@ async fn show_log(
             .collect(),
         _ => HashMap::new(),
     };
-    let name_of = |id: &str| {
-        names
-            .get(id)
-            .cloned()
-            .unwrap_or_else(|| id.chars().take(10).collect())
-    };
     let cutoff = since.map(|secs| starmole_core::cert::now().saturating_sub(secs));
-    let shown: Vec<Entry> = lines
-        .iter()
-        .filter_map(|line| Entry::from_json(line).ok())
-        .filter(|e| cutoff.is_none_or(|cutoff| e.time >= cutoff))
-        .filter(|e| {
-            peer.is_none_or(|wanted| {
+    let wanted = |e: &Entry| {
+        cutoff.is_none_or(|cutoff| e.time >= cutoff)
+            && peer.is_none_or(|wanted| {
                 e.peer
                     .as_deref()
                     .is_some_and(|id| id == wanted || names.get(id).is_some_and(|n| n == wanted))
             })
-        })
-        .collect();
+    };
+    let select = |lines: Vec<String>| -> Vec<(String, Entry)> {
+        lines
+            .into_iter()
+            .filter_map(|line| Entry::from_json(&line).ok().map(|e| (line, e)))
+            .filter(|(_, e)| wanted(e))
+            .collect()
+    };
+
+    let request = if follow {
+        Request::FollowLog { limit: LOG_FETCH }
+    } else {
+        Request::Log { limit: LOG_FETCH }
+    };
+    let (lines, mut stream) = match ipc::call(socket, &request).await? {
+        (Response::Log(lines), stream) => (lines, stream),
+        (Response::Error(e), _) => bail!("{e}"),
+        _ => bail!("unexpected response from daemon"),
+    };
+    let shown = select(lines);
     let shown = &shown[shown.len().saturating_sub(limit)..];
-    if shown.is_empty() {
+    if shown.is_empty() && !json && !follow {
         println!("nothing logged");
-        return Ok(());
     }
-    let who: Vec<String> = shown
+    print_log(shown, &names, json);
+    if follow {
+        while let Some(response) = read_frame(&mut stream).await? {
+            let Response::Log(lines) = response else {
+                bail!("unexpected response from daemon");
+            };
+            print_log(&select(lines), &names, json);
+        }
+    }
+    Ok(())
+}
+
+/// Prints `entries` as they were logged with `json`, or one aligned line each.
+fn print_log(entries: &[(String, Entry)], names: &HashMap<String, String>, json: bool) {
+    if json {
+        for (line, _) in entries {
+            println!("{line}");
+        }
+        return;
+    }
+    let who: Vec<String> = entries
         .iter()
-        .map(|e| {
-            e.peer
-                .as_deref()
-                .map_or_else(|| "-".into(), |id| printable(&name_of(id)))
+        .map(|(_, e)| {
+            e.peer.as_deref().map_or_else(
+                || "-".into(),
+                |id| match names.get(id) {
+                    Some(name) => printable(name),
+                    None => printable(&id.chars().take(10).collect::<String>()),
+                },
+            )
         })
         .collect();
     let width = who.iter().map(String::len).max().unwrap_or(1);
-    for (entry, who) in shown.iter().zip(&who) {
+    for ((_, entry), who) in entries.iter().zip(&who) {
         println!(
             "{}  {who:<width$}  {:<14}  {}",
             local_time(entry.time),
@@ -1066,7 +1107,6 @@ async fn show_log(
             log_fields(&entry.fields)
         );
     }
-    Ok(())
 }
 
 fn local_time(unix: u64) -> String {

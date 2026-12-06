@@ -54,7 +54,7 @@ use starmole_proto_shell::account::Account;
 use starmole_proto_shell::exec::ExecServer;
 use starmole_proto_shell::server::ShellServer;
 use starmole_proto_tun::engine::Peer;
-use tokio::io::{AsyncWriteExt, Join};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Join};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
@@ -75,6 +75,8 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(200);
 /// Connections one local user may have open on the socket, root and the daemon's own user
 /// aside.
 const IPC_PER_USER: usize = 32;
+/// How often `starmole log --follow` looks for new entries.
+const FOLLOW_POLL: Duration = Duration::from_millis(500);
 
 /// The `[[peer]]` allowlist and the `[[allow]]` certificate policy, swapped on reload.
 /// A peer gets whatever either grants.
@@ -722,12 +724,43 @@ impl Inner {
             return splice(stream, send, recv).await;
         }
 
+        if let Request::FollowLog { limit } = request {
+            return self.follow_log(stream, limit).await;
+        }
+
         let response = match self.respond(request).await {
             Ok(response) => response,
             Err(e) => Response::Error(format!("{e:#}")),
         };
         write_frame(&mut stream, &response).await?;
         Ok(())
+    }
+
+    /// Sends the last `limit` log entries, then new ones every [`FOLLOW_POLL`], until the client
+    /// hangs up.
+    async fn follow_log(&self, mut stream: UnixStream, limit: usize) -> Result<()> {
+        let dir = self.dir.path().to_path_buf();
+        let (entries, mut tail) =
+            tokio::task::spawn_blocking(move || audit::Tail::start(&dir, limit)).await??;
+        let log = |entries: &[audit::Entry]| {
+            Response::Log(entries.iter().map(audit::Entry::to_json).collect())
+        };
+        write_frame(&mut stream, &log(&entries)).await?;
+        let mut tick = tokio::time::interval(FOLLOW_POLL);
+        let mut byte = [0u8; 1];
+        loop {
+            tokio::select! {
+                // The client sends nothing more, so any read ends the stream.
+                _ = stream.read(&mut byte) => return Ok(()),
+                _ = tick.tick() => {}
+            }
+            let entries;
+            (entries, tail) = tokio::task::spawn_blocking(move || (tail.read_new(), tail)).await?;
+            let entries = entries?;
+            if !entries.is_empty() {
+                write_frame(&mut stream, &log(&entries)).await?;
+            }
+        }
     }
 
     /// Counts a connection from `uid` on the socket until the slot is dropped. Other local
@@ -748,7 +781,9 @@ impl Inner {
 
     async fn respond(&self, request: Request) -> Result<Response> {
         match request {
-            Request::OpenStream { .. } => unreachable!("handled by the caller"),
+            Request::OpenStream { .. } | Request::FollowLog { .. } => {
+                unreachable!("handled by the caller")
+            }
             Request::Ping { peer, seq } => {
                 let conn = self.connection(self.resolve(&peer)?, echo::ALPN).await?;
                 let rtt = echo::ping(&conn, seq).await?;
@@ -1342,6 +1377,7 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
         | Request::Retag { .. }
         | Request::Join { .. }
         | Request::Log { .. }
+        | Request::FollowLog { .. }
         | Request::Install { .. }
         | Request::WhyRefused { .. }
         | Request::Access
@@ -1435,10 +1471,18 @@ mod tests {
         }
         // The connection log says who connected, so it's not for everyone either.
         let log = Request::Log { limit: 10 };
+        let follow = Request::FollowLog { limit: 10 };
         let install = Request::Install {
             text: String::new(),
         };
-        for changes in [&open, &Request::Reload, &Request::TunUp, &log, &install] {
+        for changes in [
+            &open,
+            &Request::Reload,
+            &Request::TunUp,
+            &log,
+            &follow,
+            &install,
+        ] {
             assert!(!permitted(changes, stranger, daemon, &operators));
             assert!(permitted(changes, 0, daemon, &[]), "root");
             assert!(permitted(changes, daemon, daemon, &[]), "the daemon's user");

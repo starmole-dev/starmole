@@ -78,6 +78,11 @@ pub enum Request {
     IssuedBy {
         node: EndpointId,
     },
+    /// The last `limit` entries of the connection log, then each new one as it's written, as
+    /// [`Response::Log`] frames until the client goes away.
+    FollowLog {
+        limit: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
