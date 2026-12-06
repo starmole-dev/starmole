@@ -869,6 +869,19 @@ systemctl --user restart starmole
 starmole check
 ```
 
+The `starmole` command and the daemon it talks to have to come from the same release. Until
+the daemon restarts, a new command says so:
+
+```console
+$ starmole status
+Error: the daemon speaks IPC 1 (starmole 0.4.0) and this client IPC 2 (starmole 0.5.0); they
+come from different builds: restart the daemon after upgrading, or use the starmole that came
+with it
+```
+
+Programs built on starmole, like the console, check the same way. A daemon or command from
+before this check shows up as one from an older starmole.
+
 If you use tun this way, run `setcap` again before the restart. If the daemon runs from
 `/usr/local/bin` (for tun, or as root), replace it there and restart its unit, `starmole@$USER`
 or `starmole`:

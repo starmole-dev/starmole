@@ -695,6 +695,19 @@ impl Inner {
     async fn handle(&self, mut stream: UnixStream) -> Result<()> {
         let uid = stream.peer_cred()?.uid();
         let _slot = self.ipc_slot(uid)?;
+        let client: Option<ipc::Hello> =
+            tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut stream))
+                .await
+                .context("timed out waiting for request")?
+                .ok()
+                .flatten();
+        write_frame(&mut stream, &ipc::Hello::ours()).await?;
+        if let Some(problem) =
+            ipc::Hello::ours().mismatch(client.as_ref(), "a client", "the daemon")
+        {
+            tracing::warn!(uid, "{problem}");
+            return Ok(());
+        }
         let request: Request = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut stream))
             .await
             .context("timed out waiting for request")??

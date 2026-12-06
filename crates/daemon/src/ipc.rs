@@ -258,11 +258,62 @@ pub async fn call(socket: &Path, request: &Request) -> Result<(Response, UnixStr
             socket.display()
         )
     })?;
+    // Both go at once, so the check costs no round trip.
+    write_frame(&mut stream, &Hello::ours()).await?;
     write_frame(&mut stream, request).await?;
+    let daemon: Option<Hello> = read_frame(&mut stream).await.ok().flatten();
+    if let Some(problem) = Hello::ours().mismatch(daemon.as_ref(), "the daemon", "this client") {
+        bail!("{problem}");
+    }
     let response = read_frame(&mut stream)
         .await?
         .context("daemon closed the connection without replying")?;
     Ok((response, stream))
+}
+
+/// Which messages this build speaks. Each [`Request`] and [`Response`] is postcard, which is
+/// positional, so a changed message reads as garbage on the other side; a test fails when they
+/// change, to say this needs bumping.
+pub const IPC_VERSION: u32 = 1;
+
+/// What each side sends first on a socket connection, the client before its [`Request`] and
+/// the daemon before its [`Response`]. Its shape never changes, so two builds can always read
+/// each other's, and neither reads further when they differ.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    magic: [u8; 8],
+    ipc: u32,
+    version: String,
+}
+
+const MAGIC: [u8; 8] = *b"starmole";
+
+impl Hello {
+    pub fn ours() -> Self {
+        Self {
+            magic: MAGIC,
+            ipc: IPC_VERSION,
+            version: env!("CARGO_PKG_VERSION").into(),
+        }
+    }
+
+    /// What to tell the user when `theirs`, from `them`, isn't what `us` speaks: `None` when
+    /// it is. A missing or unreadable one is a build from before these checks.
+    pub fn mismatch(&self, theirs: Option<&Hello>, them: &str, us: &str) -> Option<String> {
+        let advice = "they come from different builds: restart the daemon after upgrading, or \
+                      use the starmole that came with it";
+        match theirs.filter(|hello| hello.magic == MAGIC) {
+            None => Some(format!(
+                "{them} is from an older starmole than {us} (starmole {}, IPC {}); {advice}",
+                self.version, self.ipc
+            )),
+            Some(hello) if hello.ipc != self.ipc => Some(format!(
+                "{them} speaks IPC {} (starmole {}) and {us} IPC {} (starmole {}); {advice}",
+                hello.ipc, hello.version, self.ipc, self.version
+            )),
+            Some(_) => None,
+        }
+    }
 }
 
 /// Sends a [`Request::Log`] or [`Request::FollowLog`] and gathers the entries the daemon has,
@@ -291,5 +342,266 @@ pub async fn request(socket: &Path, request: &Request) -> Result<Response> {
     match call(socket, request).await?.0 {
         Response::Error(e) => bail!("{e}"),
         response => Ok(response),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn speaking(ipc: u32, version: &str) -> Hello {
+        Hello {
+            magic: MAGIC,
+            ipc,
+            version: version.into(),
+        }
+    }
+
+    #[test]
+    fn hellos_that_match_say_nothing_and_others_say_how_they_differ() {
+        let ours = speaking(4, "0.3.0");
+        assert_eq!(ours.mismatch(Some(&speaking(4, "0.3.1")), "a", "b"), None);
+
+        let other = ours
+            .mismatch(Some(&speaking(3, "0.2.9")), "the daemon", "this client")
+            .unwrap();
+        assert!(
+            other.starts_with("the daemon speaks IPC 3 (starmole 0.2.9)"),
+            "{other}"
+        );
+        assert!(
+            other.contains("this client IPC 4 (starmole 0.3.0)"),
+            "{other}"
+        );
+
+        let older = ours.mismatch(None, "the daemon", "this client").unwrap();
+        assert!(
+            older.starts_with("the daemon is from an older starmole"),
+            "{older}"
+        );
+        let garbled = Hello {
+            magic: *b"notmagic",
+            ..speaking(4, "0.3.0")
+        };
+        assert_eq!(
+            ours.mismatch(Some(&garbled), "the daemon", "this client"),
+            Some(older)
+        );
+    }
+
+    /// One of every request and response, to see when the bytes on the socket change. A
+    /// match with no wildcard stops a new variant from being left out.
+    fn every_message() -> (Vec<Request>, Vec<Response>) {
+        let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let requests = vec![
+            Request::OpenStream {
+                peer: "vega".into(),
+                alpn: b"svc/1".to_vec(),
+            },
+            Request::Ping {
+                peer: "vega".into(),
+                seq: 1,
+            },
+            Request::Status,
+            Request::Reload,
+            Request::TunUp,
+            Request::TunDown,
+            Request::Invite(InviteSpec {
+                member: starmole_core::cert::Member {
+                    name: "vega".into(),
+                    tags: vec!["server".into()],
+                    user: Some("alice".into()),
+                    groups: vec!["ops".into()],
+                    ipv4: Some(Ipv4Addr::new(100, 64, 0, 2)),
+                    routes: vec!["10.0.0.0/24".parse().unwrap()],
+                },
+                cert_ttl: 3600,
+                token_ttl: 60,
+                replace: false,
+            }),
+            Request::Retag {
+                node: "vega".into(),
+                tags: vec!["db".into()],
+            },
+            Request::Join {
+                token: "token".into(),
+            },
+            Request::Log { limit: 5 },
+            Request::Install {
+                text: "cert".into(),
+            },
+            Request::WhyRefused {
+                peer: "vega".into(),
+            },
+            Request::Policy,
+            Request::Signed,
+            Request::Publish {
+                revocations: None,
+                policy: None,
+            },
+            Request::Resolve {
+                peer: "vega".into(),
+            },
+            Request::Access,
+            Request::IssuedBy { node },
+            Request::FollowLog { limit: 5 },
+        ];
+        let status = Status {
+            node,
+            network: None,
+            peers: vec![PeerStatus {
+                name: Some("vega".into()),
+                node,
+                path: Some("direct".into()),
+                rtt_micros: Some(5400),
+                last_seen: Some(1),
+            }],
+            forwards: vec![ForwardStatus {
+                listen: "127.0.0.1:8080".parse().unwrap(),
+                peer: "vega".into(),
+                target: "localhost:80".into(),
+                error: None,
+            }],
+            tun: Some(TunStatus {
+                device: "starmole0".into(),
+                overlay: Ipv6Addr::LOCALHOST,
+                ipv4: Some(Ipv4Addr::new(100, 64, 0, 1)),
+                routes: vec![TunRoute {
+                    net: "10.0.0.0/24".parse().unwrap(),
+                    peer: "vega".into(),
+                }],
+                links: vec![TunLink {
+                    peer: "vega".into(),
+                    max_datagram: Some(1200),
+                    quic_datagrams: 3,
+                    path: Some(LinkPath {
+                        relay: false,
+                        rtt: std::time::Duration::from_millis(5),
+                        mtu: 1452,
+                        cwnd: 1,
+                        lost_packets: 2,
+                        congestion_events: 3,
+                    }),
+                }],
+                tx_packets: 1,
+                tx_datagrams: 2,
+                tx_fragmented: 3,
+                rx_packets: 4,
+                dropped: 5,
+            }),
+            sign_in_due: Some(9),
+            warnings: vec!["warning".into()],
+            tun_looped: 6,
+        };
+        let responses = vec![
+            Response::StreamOpened,
+            Response::Pong {
+                rtt_micros: 1,
+                path: "direct".into(),
+            },
+            Response::Status(Box::new(status)),
+            Response::Reloaded,
+            Response::Done,
+            Response::Invite("invite".into()),
+            Response::Joined {
+                network: NetworkId::new(iroh::SecretKey::from_bytes(&[3; 32]).public()),
+                name: "vega".into(),
+            },
+            Response::Retagged {
+                node,
+                name: "vega".into(),
+                tags: vec!["db".into()],
+            },
+            Response::Log(vec!["{}".into()]),
+            Response::Installed {
+                path: "/etc/starmole/cert".into(),
+            },
+            Response::Refused("no".into()),
+            Response::Policy(None),
+            Response::Signed {
+                revocations: None,
+                policy: None,
+            },
+            Response::Resolved { node },
+            Response::Access(vec![Access {
+                name: "vega".into(),
+                node,
+                tags: vec!["server".into()],
+                user: None,
+                caps: vec!["tun".into()],
+            }]),
+            Response::IssuedBy { machines: 2 },
+            Response::Error("error".into()),
+        ];
+        for request in &requests {
+            match request {
+                Request::OpenStream { .. }
+                | Request::Ping { .. }
+                | Request::Status
+                | Request::Reload
+                | Request::TunUp
+                | Request::TunDown
+                | Request::Invite(_)
+                | Request::Retag { .. }
+                | Request::Join { .. }
+                | Request::Log { .. }
+                | Request::Install { .. }
+                | Request::WhyRefused { .. }
+                | Request::Policy
+                | Request::Signed
+                | Request::Publish { .. }
+                | Request::Resolve { .. }
+                | Request::Access
+                | Request::IssuedBy { .. }
+                | Request::FollowLog { .. } => {}
+            }
+        }
+        for response in &responses {
+            match response {
+                Response::StreamOpened
+                | Response::Pong { .. }
+                | Response::Status(_)
+                | Response::Reloaded
+                | Response::Done
+                | Response::Invite(_)
+                | Response::Joined { .. }
+                | Response::Retagged { .. }
+                | Response::Log(_)
+                | Response::Installed { .. }
+                | Response::Refused(_)
+                | Response::Policy(_)
+                | Response::Signed { .. }
+                | Response::Resolved { .. }
+                | Response::Access(_)
+                | Response::IssuedBy { .. }
+                | Response::Error(_) => {}
+            }
+        }
+        (requests, responses)
+    }
+
+    /// The messages' bytes, as of [`IPC_VERSION`]. When this fails, the other side of an older
+    /// build would misread them: bump [`IPC_VERSION`] and put the new digest here.
+    const WIRE: (u32, &str) = (
+        1,
+        "8ffe250a941e3506ea031edc2cf942b25efd28b605898773b85b22badbbecb05",
+    );
+
+    #[test]
+    fn the_messages_on_the_socket_are_what_ipc_version_says() {
+        let (requests, responses) = every_message();
+        let mut hasher = blake3::Hasher::new();
+        for request in &requests {
+            hasher.update(&postcard::to_stdvec(request).unwrap());
+        }
+        for response in &responses {
+            hasher.update(&postcard::to_stdvec(response).unwrap());
+        }
+        let digest = hasher.finalize().to_hex().to_string();
+        assert_eq!(
+            (IPC_VERSION, digest.as_str()),
+            WIRE,
+            "the IPC messages changed: bump IPC_VERSION and set WIRE to its digest"
+        );
     }
 }

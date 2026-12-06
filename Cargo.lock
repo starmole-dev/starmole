@@ -3755,9 +3755,11 @@ name = "starmole"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "ipnet",
  "iroh",
  "libc",
+ "postcard",
  "serde",
  "serde_json",
  "starmole-core",

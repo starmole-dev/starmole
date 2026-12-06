@@ -8,7 +8,7 @@ use starmole::ipc::{self, Request, Response};
 use starmole::{Daemon, bind_socket};
 use starmole_core::audit::TARGET;
 use starmole_core::config::{Config, ConfigDir};
-use starmole_core::framing::{MAX_FRAME, read_frame};
+use starmole_core::framing::{MAX_FRAME, read_frame, write_frame};
 use starmole_core::testing::{bind_with, loopback_addr};
 use starmole_proto_shell::ShellRequest;
 use starmole_proto_shell::channels::ClientForwards;
@@ -491,4 +491,39 @@ async fn reload_closes_connections_of_removed_peers() {
     let response = ipc::request(&b.socket, &Request::Reload).await.unwrap();
     assert_eq!(response, Response::Reloaded);
     assert!(ipc::request(&a.socket, &ping("b", 2)).await.is_err());
+}
+
+#[tokio::test]
+async fn a_client_from_an_older_build_gets_no_answer_it_would_misread() {
+    let node = start(SecretKey::generate(), "").await;
+    let mut old = UnixStream::connect(&node.socket).await.unwrap();
+    write_frame(&mut old, &Request::Status).await.unwrap();
+    let hello: ipc::Hello = read_frame(&mut old).await.unwrap().unwrap();
+    assert_eq!(hello, ipc::Hello::ours());
+    assert!(read_frame::<_, Response>(&mut old).await.unwrap().is_none());
+    // The daemon goes on answering clients that match it.
+    status(&node.socket).await;
+}
+
+#[tokio::test]
+async fn a_daemon_from_an_older_build_is_named_as_one() {
+    let dir = TempDir::new().unwrap();
+    let socket = dir.path().join("old.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        // As a daemon before the check: one frame in, an error about it out.
+        let _: Option<ipc::Hello> = read_frame(&mut stream).await.unwrap_or_default();
+        let refusal = Response::Error("malformed frame".into());
+        write_frame(&mut stream, &refusal).await.unwrap();
+    });
+    let error = ipc::request(&socket, &Request::Status)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("the daemon is from an older starmole"),
+        "{error}"
+    );
+    assert!(error.contains("restart the daemon"), "{error}");
 }
