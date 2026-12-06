@@ -336,6 +336,7 @@ impl Membership {
         let Some(network) = network else {
             *self.0.state.write().expect("membership lock poisoned") = None;
             self.0.certs.clear();
+            self.0.certs.clear_own();
             self.clear_failures();
             return;
         };
@@ -348,7 +349,7 @@ impl Membership {
                 || (Revocations::new(network), None, None),
                 |old| (old.revocations, old.policy, old.usable),
             );
-            *state = Some(State {
+            let state = state.insert(State {
                 network,
                 own,
                 revocations,
@@ -356,6 +357,7 @@ impl Membership {
                 policy,
                 usable,
             });
+            self.cache_own(state);
             (fresh, new_own)
         };
         if fresh {
@@ -435,6 +437,16 @@ impl Membership {
                 }
             })
             .collect()
+    }
+
+    /// Hands this node's own credential to the cache, so rules are checked for it as for a
+    /// peer when it opens its own services.
+    fn cache_own(&self, state: &State) {
+        let me = self.0.endpoint.id();
+        let own = state.own.clone();
+        if let Err(e) = self.0.certs.set_own(own, &state.trust(), &me, cert::now()) {
+            tracing::warn!("this node's own certificate doesn't verify: {e}");
+        }
     }
 
     /// This node's network and credential, if it has both.
@@ -746,6 +758,7 @@ impl Membership {
             let new_own = own.is_some();
             if new_own {
                 state.own = own;
+                self.cache_own(state);
             }
             (revoked, new_policy, new_own)
         };

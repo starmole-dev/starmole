@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use serde::{Deserialize, Serialize};
 use starmole_core::config::{Service, ServiceAddr};
@@ -58,7 +58,7 @@ impl ProtocolHandler for ServiceServer {
         while let Ok((send, recv)) = conn.accept_bi().await {
             let server = self.clone();
             tokio::spawn(async move {
-                if let Err(e) = server.serve(peer, send, recv).await {
+                if let Err(e) = server.serve(peer, tokio::io::join(recv, send)).await {
                     tracing::debug!(peer = %peer.fmt_short(), "service stream ended: {e:#}");
                 }
             });
@@ -68,32 +68,32 @@ impl ProtocolHandler for ServiceServer {
 }
 
 impl ServiceServer {
-    async fn serve(
+    /// Answers one request on `stream`, from `peer`: over QUIC, or this machine's own from
+    /// its socket.
+    pub(crate) async fn serve(
         &self,
         peer: EndpointId,
-        mut send: SendStream,
-        mut recv: RecvStream,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
     ) -> Result<()> {
-        let request: Request = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut recv))
+        let request: Request = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut stream))
             .await
             .context("timed out waiting for a service request")??
             .context("stream closed before a service request")?;
         let name = match request {
             Request::List => {
                 let names = self.offered(&peer);
-                write_frame(&mut send, &Reply::List(names)).await?;
-                send.finish()?;
+                write_frame(&mut stream, &Reply::List(names)).await?;
+                stream.shutdown().await?;
                 return Ok(());
             }
             Request::Open(name) => name,
         };
         let Some(service) = self.offered_service(&peer, &name) else {
             tracing::warn!(target: audit::TARGET, event = "service.denied", %peer, service = ?name, "service denied");
-            write_frame(&mut send, &Reply::NotOffered).await?;
-            send.finish()?;
+            write_frame(&mut stream, &Reply::NotOffered).await?;
+            stream.shutdown().await?;
             return Ok(());
         };
-        let mut stream = tokio::io::join(recv, send);
         let opened = match &service.connect {
             ServiceAddr::Tcp(addr) => match TcpStream::connect(addr).await {
                 Ok(backend) => self.pipe(peer, &name, &service, &mut stream, backend).await,

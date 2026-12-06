@@ -715,6 +715,16 @@ impl Inner {
         }
 
         if let Request::OpenStream { peer, alpn } = request {
+            // This machine's own services, checked and served as for a peer, without
+            // dialing itself.
+            if alpn == services::ALPN && self.resolve(&peer).ok() == Some(self.endpoint.id()) {
+                write_frame(&mut stream, &Response::StreamOpened).await?;
+                let server = ServiceServer {
+                    services: self.services.clone(),
+                    policy: self.policy.clone(),
+                };
+                return server.serve(self.endpoint.id(), stream).await;
+            }
             let opened = self.open_stream(&peer, &alpn).await;
             let (send, recv) = match opened {
                 Ok(pair) => pair,

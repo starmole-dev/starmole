@@ -165,6 +165,9 @@ pub struct CertCache {
     sign_in: RwLock<Option<SignIn>>,
     /// Rules signed into the network policy for this machine, when it takes them.
     signed_rules: RwLock<Arc<Vec<AllowRule>>>,
+    /// This machine's own credential, so rules can be checked for it as for a peer. Kept
+    /// apart from `held`, which is what's known of others and passed on.
+    own: RwLock<Option<(EndpointId, Held)>>,
 }
 
 /// A network's requirement that people sign in: from when, and at which auth services.
@@ -194,6 +197,7 @@ impl Default for CertCache {
             changed: watch::Sender::new(0),
             sign_in: RwLock::default(),
             signed_rules: RwLock::default(),
+            own: RwLock::default(),
         }
     }
 }
@@ -254,7 +258,8 @@ impl CertCache {
         f: impl FnOnce(&Identity) -> T,
     ) -> Option<T> {
         let held = self.read();
-        let entry = held.get(peer).filter(|h| h.valid_at(now))?;
+        let own = self.own();
+        let entry = entry(&held, &own, peer).filter(|h| h.valid_at(now))?;
         Some(f(&entry.verified.identity))
     }
 
@@ -286,7 +291,8 @@ impl CertCache {
         f: impl FnOnce(&Identity, People, &dyn Fn() -> bool) -> T,
     ) -> Option<T> {
         let held = self.read();
-        let entry = held.get(peer).filter(|h| h.valid_at(now))?;
+        let own = self.own();
+        let entry = entry(&held, &own, peer).filter(|h| h.valid_at(now))?;
         let sign_in = self.sign_in.read().expect("cert cache lock poisoned");
         let signed_in = |sign_in: &SignIn| {
             entry
@@ -302,11 +308,9 @@ impl CertCache {
         };
         let name = &entry.verified.identity.name;
         let unique_name = || {
-            held.values()
-                .filter(|h| h.verified.identity.name == *name && h.valid_at(now))
-                .take(2)
-                .count()
-                == 1
+            !held.iter().any(|(other, h)| {
+                other != peer && h.verified.identity.name == *name && h.valid_at(now)
+            })
         };
         Some(f(&entry.verified.identity, people, &unique_name))
     }
@@ -359,7 +363,7 @@ impl CertCache {
         self.changed.subscribe()
     }
 
-    /// Forgets every credential.
+    /// Forgets every credential known of others. This machine's own stays.
     pub fn clear(&self) {
         let mut held = self.write();
         if !held.is_empty() {
@@ -384,6 +388,10 @@ impl CertCache {
     /// Drops credentials that no longer verify, after a revocation list or the network
     /// changed.
     pub fn revalidate(&self, trust: &Trust<'_>, now: u64) {
+        self.own
+            .write()
+            .expect("cert cache lock poisoned")
+            .take_if(|(me, h)| h.credential.verify(trust, me, now).is_err());
         let mut held = self.write();
         let before = held.len();
         held.retain(|peer, h| h.credential.verify(trust, peer, now).is_ok());
@@ -403,6 +411,49 @@ impl CertCache {
     fn write(&self) -> RwLockWriteGuard<'_, HashMap<EndpointId, Held>> {
         self.held.write().expect("cert cache lock poisoned")
     }
+
+    /// Sets this machine's own credential, `me`'s, or forgets it. One that doesn't verify
+    /// is forgotten too, and the error returned.
+    pub fn set_own(
+        &self,
+        credential: Option<Credential>,
+        trust: &Trust<'_>,
+        me: &EndpointId,
+        now: u64,
+    ) -> Result<(), CertError> {
+        let mut own = self.own.write().expect("cert cache lock poisoned");
+        *own = None;
+        if let Some(credential) = credential {
+            let verified = credential.verify(trust, me, now)?;
+            *own = Some((
+                *me,
+                Held {
+                    credential,
+                    verified,
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    /// Forgets this machine's own credential, as when it leaves the network.
+    pub fn clear_own(&self) {
+        *self.own.write().expect("cert cache lock poisoned") = None;
+    }
+
+    fn own(&self) -> RwLockReadGuard<'_, Option<(EndpointId, Held)>> {
+        self.own.read().expect("cert cache lock poisoned")
+    }
+}
+
+/// What's held for `peer`: a credential known of another machine, or this machine's own.
+fn entry<'a>(
+    held: &'a HashMap<EndpointId, Held>,
+    own: &'a Option<(EndpointId, Held)>,
+    peer: &EndpointId,
+) -> Option<&'a Held> {
+    held.get(peer)
+        .or_else(|| own.as_ref().filter(|(me, _)| me == peer).map(|(_, h)| h))
 }
 
 impl Selector {

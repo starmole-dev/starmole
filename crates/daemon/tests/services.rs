@@ -149,3 +149,35 @@ async fn services_added_on_reload_are_offered() {
     let stream = open(&laptop, &server, "echo").await.unwrap();
     assert_eq!(roundtrip(stream).await, b"ping");
 }
+
+#[tokio::test]
+async fn a_machine_opens_its_own_services_by_the_same_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let net = Net::new();
+    let config = format!(
+        "{}\n[services.app]\nconnect = \"{}\"\nidentity = true\n[services.hidden]\nconnect = \"{}\"",
+        LAPTOPS_GET_ECHO.replace("echo", "app"),
+        path.display(),
+        path.display(),
+    );
+    let laptop = start(
+        &net,
+        Some(&|k| net.sign_named(k, "laptop", &["laptop"], 3_600)),
+        &config,
+    )
+    .await;
+
+    let mut list = stream(&laptop, &laptop).await.unwrap();
+    assert_eq!(services::list(&mut list).await.unwrap(), ["app"]);
+    assert!(open(&laptop, &laptop, "hidden").await.is_err());
+
+    let _stream = open(&laptop, &laptop, "app").await.unwrap();
+    let (backend, _) = listener.accept().await.unwrap();
+    let mut first = String::new();
+    BufReader::new(backend).read_line(&mut first).await.unwrap();
+    let who: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(who["node"], laptop.id());
+    assert_eq!(who["name"], "laptop");
+}

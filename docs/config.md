@@ -119,6 +119,10 @@ cap to open it, with `starmole open thismachine/grafana`. One that may not open 
 the same as for a service that doesn't exist, and `starmole services` only lists what the
 asker may open.
 
+The machine can open its own services the same way, and the same rules apply to it, with its
+own certificate. That's how a program using services, like a console, works on the machine
+that offers them too.
+
 | Key | What |
 |---|---|
 | `connect` | Where connections go: `IP:PORT`, like `127.0.0.1:3000`, or the path of a Unix socket. |
