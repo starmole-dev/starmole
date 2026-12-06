@@ -182,7 +182,11 @@ enum Command {
     /// Make the daemon re-read config.toml (peers, caps, expose rules, forwards)
     Reload,
     /// Show peers and connection paths
-    Status,
+    Status {
+        /// Print the status as one line of JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Check this machine for what will stop it working if left alone, like a certificate
     /// that can't be renewed. Fails if it finds any, for scripts and monitoring
     Doctor,
@@ -546,7 +550,7 @@ async fn cli() -> Result<()> {
             eprintln!("reloaded");
             Ok(())
         }
-        Command::Status => status(&socket).await,
+        Command::Status { json } => status(&socket, json).await,
         Command::Doctor => doctor(&socket).await,
         Command::Access => access(&socket).await,
         Command::Log { peer, since, limit } => {
@@ -1166,10 +1170,14 @@ async fn access(socket: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn status(socket: &Path) -> Result<()> {
+async fn status(socket: &Path, json: bool) -> Result<()> {
     let Response::Status(status) = ipc::request(socket, &Request::Status).await? else {
         bail!("unexpected response from daemon");
     };
+    if json {
+        println!("{}", serde_json::to_string(&status)?);
+        return Ok(());
+    }
     println!("node    {}", status.node);
     match status.network {
         Some(net) => println!("network {net}"),
@@ -1540,6 +1548,22 @@ mod tests {
             peer_state(&peer(None, None, None), 9),
             "not seen since start"
         );
+    }
+
+    #[test]
+    fn status_json_names_nodes_by_id() {
+        let node = node();
+        let status = ipc::Status {
+            node,
+            network: None,
+            peers: Vec::new(),
+            forwards: Vec::new(),
+            tun: None,
+            sign_in_due: None,
+            warnings: Vec::new(),
+        };
+        let json: serde_json::Value = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["node"], node.to_string());
     }
 
     fn node() -> EndpointId {
