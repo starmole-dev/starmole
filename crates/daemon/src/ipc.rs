@@ -142,6 +142,10 @@ pub struct Status {
     /// What will stop this node working if left alone, one sentence each.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Packets for a peer's tun address that the tun device handed back to it: starmole's own
+    /// QUIC packets, trying a path through the tunnel, which can't work. Not in `dropped`.
+    #[serde(default)]
+    pub tun_looped: u64,
 }
 
 /// What one machine may do on this node.

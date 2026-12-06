@@ -169,7 +169,6 @@ impl Tun {
             &counters.dropped_source,
             &counters.dropped_destination,
             &counters.dropped_send,
-            &counters.dropped_loop,
         ]
         .iter()
         .map(|c| c.load(Ordering::Relaxed))
@@ -204,6 +203,13 @@ impl Tun {
             rx_packets: counters.rx_packets.load(Ordering::Relaxed),
             dropped,
         })
+    }
+
+    /// See [`Status::tun_looped`](crate::ipc::Status::tun_looped).
+    pub(crate) fn looped(&self) -> u64 {
+        self.lock()
+            .as_ref()
+            .map_or(0, |running| running.engine.counters.dropped_loop.load(Ordering::Relaxed))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Running>> {

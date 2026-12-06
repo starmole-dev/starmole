@@ -1324,6 +1324,7 @@ impl Inner {
             }),
             sign_in_due: self.sign_in_due(config.policy.follow),
             warnings: self.warnings(&config),
+            tun_looped: self.tun.looped(),
         }
     }
 

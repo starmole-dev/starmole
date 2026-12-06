@@ -256,6 +256,12 @@ Either way, the programs the daemon starts, like your shells, don't get them. `s
 status` shows the device, its addresses, routes and per-peer links; `starmole id` prints this
 machine's overlay address.
 
+A `looped` count in that status is normal with IPv4. Each machine tells its peers every
+IPv4 address it has, tun address included, as a place to reach it directly. A peer that tries
+that one sends starmole's own packets into its tun device, which hands them back instead of
+tunneling the tunnel. The attempt fails and the connection keeps its real path. IPv6 doesn't
+do this, since the overlay addresses aren't offered.
+
 Machines only know each other's IPv4 addresses from their certificates, so for IPv4 between
 two machines, both need `--ipv4` in their certificates (or `ipv4` in `[tun]` plus a
 `[[peer]]` entry on the other side). IPv6 works without it.

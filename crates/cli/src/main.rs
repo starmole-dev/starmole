@@ -1256,8 +1256,12 @@ async fn status(socket: &Path, json: bool) -> Result<()> {
     if let Some(tun) = &status.tun {
         let ipv4 = tun.ipv4.map(|ip| format!(" {ip}")).unwrap_or_default();
         println!("tun {}  {}{ipv4}", tun.device, tun.overlay);
+        let looped = match status.tun_looped {
+            0 => String::new(),
+            n => format!(" looped {n}"),
+        };
         println!(
-            "  packets tx {} rx {} dropped {}",
+            "  packets tx {} rx {} dropped {}{looped}",
             tun.tx_packets, tun.rx_packets, tun.dropped
         );
         println!(
@@ -1594,6 +1598,7 @@ mod tests {
             tun: None,
             sign_in_due: None,
             warnings: Vec::new(),
+            tun_looped: 0,
         };
         let json: serde_json::Value = serde_json::to_value(&status).unwrap();
         assert_eq!(json["node"], node.to_string());
