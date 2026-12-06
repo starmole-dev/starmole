@@ -37,12 +37,12 @@ impl Admin {
         passphrase: impl FnOnce() -> Result<String>,
     ) -> Result<Self> {
         let path = dir.network_key();
-        if !path.exists() {
-            bail!(
+        keyfile::require(&path, || {
+            format!(
                 "no network key at {}; run this on the machine that ran `starmole net init`",
                 path.display()
-            );
-        }
+            )
+        })?;
         let key = keyfile::read_with(&path, passphrase)?;
         let issuer = Issuer::open(key, dir.network_state())?;
         let Response::Signed {

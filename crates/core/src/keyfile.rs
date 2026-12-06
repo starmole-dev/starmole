@@ -31,6 +31,21 @@ pub fn write_new(path: &Path, key: &SecretKey) -> Result<()> {
     Ok(())
 }
 
+/// Fails with `missing` when there's no file at `path`. When `path` can't even be looked
+/// for, as in a root daemon's 0700 directory, it says to use sudo instead, since the key
+/// may well be there.
+pub fn require(path: &Path, missing: impl FnOnce() -> String) -> Result<()> {
+    match path.try_exists() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(anyhow!(missing())),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            let dir = path.parent().unwrap_or(path);
+            bail!("can't look in {}: {e}; run it with sudo", dir.display())
+        }
+        Err(e) => Err(e).with_context(|| format!("looking for {}", path.display())),
+    }
+}
+
 /// Reads a key written by [`write_new`]. Rejects files readable by group or others.
 pub fn read(path: &Path) -> Result<SecretKey> {
     let mode = fs::metadata(path)
@@ -169,6 +184,25 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_in_a_directory_you_cant_look_in_says_sudo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("network.key");
+        let missing = || "missing".to_string();
+        assert_eq!(require(&path, missing).unwrap_err().to_string(), "missing");
+        write_new(&path, &SecretKey::generate()).unwrap();
+        require(&path, missing).unwrap();
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o000)).unwrap();
+        let err = require(&path, missing).map_err(|e| e.to_string());
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        // Root looks in anyway.
+        if err.is_ok() {
+            return;
+        }
+        assert!(err.unwrap_err().contains("run it with sudo"));
+    }
 
     #[test]
     fn a_sealed_key_opens_with_its_passphrase_only() {

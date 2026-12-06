@@ -604,12 +604,9 @@ fn init(dir: &ConfigDir) -> Result<()> {
 
 fn load_identity(dir: &ConfigDir) -> Result<iroh::SecretKey> {
     let path = dir.identity_key();
-    if !path.exists() {
-        bail!(
-            "no identity at {}, run `starmole init` first",
-            path.display()
-        );
-    }
+    keyfile::require(&path, || {
+        format!("no identity at {}, run `starmole init` first", path.display())
+    })?;
     keyfile::read(&path)
 }
 

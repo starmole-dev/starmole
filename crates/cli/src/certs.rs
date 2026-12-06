@@ -186,12 +186,12 @@ pub enum CertCommand {
 /// The network key, which only the machine that ran `starmole net init` has.
 fn network_key(dir: &ConfigDir) -> Result<SecretKey> {
     let path = dir.network_key();
-    if !path.exists() {
-        bail!(
+    keyfile::require(&path, || {
+        format!(
             "no network key at {}; sign on the machine that ran `starmole net init`",
             path.display()
-        );
-    }
+        )
+    })?;
     keyfile::read_with(&path, key_passphrase)
 }
 
