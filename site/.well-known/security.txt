@@ -1,0 +1,5 @@
+Contact: https://github.com/starmole-dev/starmole/security/advisories/new
+Policy: https://github.com/starmole-dev/starmole/blob/main/SECURITY.md
+Preferred-Languages: en
+Canonical: https://starmole.com/.well-known/security.txt
+Expires: 2027-12-08T00:00:00Z
