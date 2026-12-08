@@ -8,9 +8,10 @@
 <meta name="theme-color" content="#0F3D44">
 <link rel="canonical" href="https://starmole.com/docs/$page$.html">
 <meta property="og:title" content="$pagetitle$ · Starmole docs">
-<meta property="og:image" content="https://starmole.com/assets/og-image.jpg">
+<meta property="og:image" content="https://starmole.com/assets/og-image.png">
 <link rel="icon" type="image/png" sizes="32x32" href="../assets/favicon-32.png">
 <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<link rel="preload" href="../assets/fonts/plex-sans-400.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="../styles.css">
 <link rel="stylesheet" href="../docs.css">
 </head>
@@ -19,15 +20,15 @@
 
 <header class="site-header">
   <nav class="container nav" aria-label="Main">
-    <a class="nav-logo" href="../" aria-label="Starmole home">
-      <img src="../assets/starmole-logo.webp" alt="Starmole" width="168" height="56">
-    </a>
+    <a class="brand" href="../"><img src="../assets/starmole-mark.png" alt="" width="34" height="34">starmole</a>
     <div class="nav-links">
       <a href="./" aria-current="page">Docs</a>
       <a href="https://github.com/starmole-dev/starmole/releases/latest">Releases</a>
       <a href="https://github.com/starmole-dev/starmole">Source</a>
     </div>
-    <a class="btn btn-primary btn-outlined" href="../#install">Get Starmole</a>
+    <div class="nav-actions">
+      <a class="btn btn-primary" href="../#start">Get started</a>
+    </div>
   </nav>
 </header>
 
@@ -49,12 +50,17 @@ $body$
   </main>
 </div>
 
-<footer class="container site-footer">
-  <span><span class="footer-mark">Starmole</span> · peer-to-peer access, built on <a href="https://iroh.computer">iroh</a></span>
-  <nav class="footer-nav" aria-label="Footer">
-    <a href="./">Docs</a>
-    <a href="https://github.com/starmole-dev/starmole">Source</a>
-  </nav>
+<footer class="site-footer">
+  <div class="container footer-inner">
+    <div class="footer-brand">
+      <a class="brand" href="../"><img src="../assets/starmole-mark.png" alt="" width="26" height="26">starmole</a>
+      <span>Peer-to-peer access between your machines, built on <a href="https://iroh.computer">iroh</a>.</span>
+    </div>
+    <nav class="footer-nav" aria-label="Footer">
+      <div><strong>Product</strong><a href="./">Documentation</a><a href="how-it-works.html">How it works</a><a href="https://github.com/starmole-dev/starmole/releases">Releases</a></div>
+      <div><strong>Project</strong><a href="https://github.com/starmole-dev/starmole">Source</a><a href="https://github.com/starmole-dev/starmole/issues">Issues</a><a href="https://github.com/starmole-dev/starmole/blob/main/LICENSE">License</a></div>
+    </nav>
+  </div>
 </footer>
 </body>
 </html>

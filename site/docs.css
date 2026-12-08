@@ -14,39 +14,41 @@
   padding: 8px 14px; margin-left: -3px; border-left: 3px solid transparent;
   text-decoration: none; font-weight: 500; color: var(--muted);
 }
-.docs-nav a:hover { color: var(--teal); }
-.docs-nav a[aria-current] { color: var(--teal); font-weight: 700; border-left-color: var(--accent); }
+.docs-nav a:hover { color: var(--ink); }
+.docs-nav a[aria-current] { color: var(--ink); font-weight: 700; border-left-color: var(--accent); }
 
 .nav-links a[aria-current] { text-decoration: underline; text-decoration-color: var(--accent); text-underline-offset: 6px; text-decoration-thickness: 3px; }
 
 .doc { max-width: 760px; font-size: 17px; line-height: 1.7; }
 .doc h1 {
-  font-family: var(--font-display); font-weight: 900; font-size: clamp(36px, 5vw, 52px);
+  font-family: var(--font); font-weight: 600; letter-spacing: -0.02em; color: var(--ink); font-size: clamp(36px, 5vw, 52px);
   line-height: 1.1; margin-bottom: 28px;
 }
-.doc h2, .doc h3 { font-family: var(--font-display); font-weight: 700; line-height: 1.25; scroll-margin-top: 16px; }
-.doc h2 { font-size: 28px; margin: 56px 0 16px; padding-top: 24px; border-top: 2px solid rgba(15, 61, 68, .12); }
+.doc h2, .doc h3 { font-family: var(--font); font-weight: 700; line-height: 1.25; scroll-margin-top: 16px; }
+.doc h2 { font-size: 28px; margin: 56px 0 16px; padding-top: 24px; border-top: 1px solid var(--line); }
 .doc h3 { font-size: 21px; margin: 36px 0 12px; }
 .doc h4 { font-size: 17px; margin: 28px 0 8px; }
 .doc :is(h2, h3) a { text-decoration: none; color: inherit; }
 .doc :is(h2, h3) a:hover::after { content: ' #'; color: var(--accent-ink); }
 .doc p, .doc ul, .doc ol, .doc table, .doc pre, .doc blockquote { margin: 0 0 18px; }
 .doc li + li { margin-top: 6px; }
-.doc a { color: var(--teal); text-decoration-color: var(--accent); text-underline-offset: 3px; }
+.doc a { color: var(--ink); text-decoration-color: var(--accent); text-underline-offset: 3px; }
 .doc a:hover { color: var(--accent-ink); }
 
-.doc code { font-family: var(--font-mono); font-size: .86em; }
+.doc code { font-family: var(--mono); font-size: .86em; }
 .doc :not(pre) > code { background: rgba(15, 61, 68, .08); padding: 1px 6px; border-radius: 5px; }
 .doc pre {
-  background: var(--teal-deep); color: var(--cream);
-  border-radius: 14px; padding: 18px 20px; overflow-x: auto;
+  /* Plex Mono has no box-drawing glyphs, and the diagrams need them to line up. */
+  font-family: ui-monospace, "SF Mono", Menlo, "DejaVu Sans Mono", monospace;
+  background: var(--ink); color: var(--cream);
+  border-radius: var(--r-lg); padding: 18px 20px; overflow-x: auto;
   font-size: 14px; line-height: 1.65;
 }
-.doc pre code { font-size: inherit; }
+.doc pre code { font-size: inherit; font-family: inherit; }
 /* pandoc's highlighting classes, in the site's palette */
 .doc pre .co { color: rgba(246, 235, 210, .55); font-style: italic; }
 .doc pre :is(.kw, .cf, .im, .bu) { color: var(--accent); }
-.doc pre :is(.st, .ch, .ss, .vs, .sc) { color: var(--mint); }
+.doc pre :is(.st, .ch, .ss, .vs, .sc) { color: #CFE3D9; }
 .doc pre :is(.dv, .fl, .bn, .cn) { color: #F4B183; }
 .doc pre :is(.dt, .fu, .at) { color: #E9D8A6; }
 .doc pre a { color: inherit; text-decoration: none; }
@@ -59,7 +61,7 @@
 .doc blockquote { border-left: 3px solid var(--accent); padding-left: 18px; color: var(--muted); }
 
 .doc-toc {
-  background: var(--paper); border: 2px solid rgba(15, 61, 68, .12); border-radius: 14px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg);
   padding: 14px 20px; margin-bottom: 32px; font-size: 15px;
 }
 .doc-toc summary { cursor: pointer; font-weight: 700; }
@@ -78,7 +80,7 @@
     border-left: 0; border-bottom: 2px solid rgba(15, 61, 68, .12); padding-bottom: 12px;
   }
   .docs-nav a { margin: 0; border: 0; padding: 6px 10px; border-radius: 999px; }
-  .docs-nav a[aria-current] { background: var(--teal); color: var(--cream); }
+  .docs-nav a[aria-current] { background: var(--ink); color: var(--cream); }
   .doc { font-size: 16px; }
   .doc-toc ul { columns: 1; }
   .doc pre { font-size: 13px; margin-inline: calc(-1 * var(--gutter)); border-radius: 0; }
