@@ -256,3 +256,40 @@ async fn a_session_ends_when_the_rule_that_allowed_it_goes() {
     assert!(ended.is_ok(), "the session outlived its rule");
     assert!(exec_on(&laptop, &server.id()).await.is_err());
 }
+
+#[tokio::test]
+async fn a_session_ends_when_the_machine_running_it_is_revoked() {
+    let net = Net::new();
+    let server = spawn(Setup {
+        config: format!(
+            "[network]\nid = \"{}\"\n[[allow]]\nfrom = [\"tag:admin\"]\ncaps = [\"exec\"]\n",
+            net.id
+        ),
+        cert: Some(&|k| net.sign_named(k, "server", &[], 3_600)),
+        network_key: Some(&net.key),
+        ..Setup::default()
+    })
+    .await;
+    let laptop = start(
+        &net,
+        Some(&|k| net.sign_named(k, "laptop", &["admin"], 3_600)),
+        "",
+    )
+    .await;
+    introduce(&laptop, &server);
+    introduce(&server, &laptop);
+    eventually_exec(&laptop, &server.id()).await;
+
+    let session = tokio::spawn(run_on(
+        laptop.socket.clone(),
+        server.id(),
+        "sleep 60".into(),
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!session.is_finished());
+
+    admin(&server).await.revoke("laptop").await.unwrap();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), session).await;
+    assert!(ended.is_ok(), "the session outlived the revocation");
+    assert!(exec_on(&laptop, &server.id()).await.is_err());
+}
