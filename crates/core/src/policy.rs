@@ -159,7 +159,7 @@ const MAX_RELAYED: usize = 12_000;
 /// Peers' verified credentials, by node.
 pub struct CertCache {
     held: RwLock<HashMap<EndpointId, Held>>,
-    /// Bumped whenever the set of credentials changes.
+    /// Bumped whenever the set of credentials or the signed rules change.
     changed: watch::Sender<u64>,
     /// Set when the network requires sign-in.
     sign_in: RwLock<Option<SignIn>>,
@@ -263,9 +263,16 @@ impl CertCache {
         Some(f(&entry.verified.identity))
     }
 
-    /// Sets the signed rules this machine takes, after its own.
+    /// Sets the signed rules this machine takes, after its own. Counts as a change, so
+    /// connections are checked against them and the next check waits for the next to end.
     pub fn set_signed_rules(&self, rules: Vec<AllowRule>) {
-        *self.signed_rules.write().expect("cert cache lock poisoned") = Arc::new(rules);
+        let mut held = self.signed_rules.write().expect("cert cache lock poisoned");
+        let none_either_way = held.is_empty() && rules.is_empty();
+        *held = Arc::new(rules);
+        drop(held);
+        if !none_either_way {
+            self.bump();
+        }
     }
 
     /// The signed rules this machine takes.
@@ -274,6 +281,23 @@ impl CertCache {
             .read()
             .expect("cert cache lock poisoned")
             .clone()
+    }
+
+    /// The soonest time after `now` that a signed rule ends or a credential runs out, when
+    /// what a peer may do changes without anything new arriving.
+    pub fn next_end(&self, now: u64) -> Option<u64> {
+        let rules = self.signed_rules();
+        let rule_ends = rules.iter().filter_map(|rule| rule.until);
+        let own = self.own();
+        let held = self.read();
+        let credential_ends = held
+            .values()
+            .chain(own.iter().map(|(_, held)| held))
+            .map(|held| held.verified.not_after.saturating_add(MAX_SKEW + 1));
+        rule_ends
+            .chain(credential_ends)
+            .filter(|&end| end > now)
+            .min()
     }
 
     /// Sets what the network requires of people, from its policy.
@@ -512,6 +536,18 @@ impl CertPolicy {
             certs,
         }
     }
+
+    /// This machine's own rules, then the signed ones, less those that have ended.
+    fn in_force<'a>(
+        &'a self,
+        signed: &'a [AllowRule],
+        now: u64,
+    ) -> impl Iterator<Item = &'a AllowRule> {
+        self.rules
+            .iter()
+            .chain(signed)
+            .filter(move |rule| rule.in_force(now))
+    }
 }
 
 impl Policy for CertPolicy {
@@ -523,11 +559,12 @@ impl Policy for CertPolicy {
 
     fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
         let signed = self.certs.signed_rules();
+        let now = cert::now();
         self.certs
-            .with_people(peer, cert::now(), |identity, people, unique_name| {
+            .with_people(peer, now, |identity, people, unique_name| {
                 let allowed = |count: bool| {
                     let has = |test: &dyn Fn(&CapName) -> bool| {
-                        self.rules.iter().chain(signed.iter()).any(|rule| {
+                        self.in_force(&signed, now).any(|rule| {
                             rule.caps.iter().any(test)
                                 && rule
                                     .from
@@ -561,13 +598,12 @@ impl Policy for CertPolicy {
 
     fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String> {
         let signed = self.certs.signed_rules();
+        let now = cert::now();
         self.certs
-            .with_people(peer, cert::now(), |identity, people, unique_name| {
+            .with_people(peer, now, |identity, people, unique_name| {
                 let count = people != People::Ignored;
                 let matching = self
-                    .rules
-                    .iter()
-                    .chain(signed.iter())
+                    .in_force(&signed, now)
                     .filter(|rule| {
                         rule.from
                             .iter()

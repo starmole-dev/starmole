@@ -276,6 +276,12 @@ enum RulesCommand {
         /// Local users their sessions may run as, when the daemon runs as root; never root
         #[arg(long = "as", value_delimiter = ',')]
         users: Vec<String>,
+        /// End the rule after this long (2h, 7d); sessions it allowed end with it
+        #[arg(long = "for", value_parser = starmole_core::config::parse_duration)]
+        lasting: Option<u64>,
+        /// End the rule at this time (2026-12-24, or RFC 3339)
+        #[arg(long, conflicts_with = "lasting")]
+        until: Option<String>,
     },
     /// List the signed rules, numbered
     List,
@@ -465,12 +471,20 @@ async fn cli() -> Result<()> {
                     from,
                     caps,
                     users,
+                    lasting,
+                    until,
                 } => {
+                    let until = match (lasting, until) {
+                        (Some(secs), _) => Some(starmole_core::cert::now() + secs),
+                        (None, Some(when)) => Some(certs::parse_time(&when)?),
+                        (None, None) => None,
+                    };
                     let rule = SignedRule {
                         on,
                         from,
                         caps,
                         users,
+                        until,
                     };
                     let admin = certs::admin(&dir, &socket).await?;
                     Some(admin.add_rule(rule).await?)

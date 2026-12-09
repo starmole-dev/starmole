@@ -653,6 +653,9 @@ impl Issuer {
     pub fn add_rule(&self, rule: SignedRule, now: u64) -> Result<NetworkPolicy> {
         self.need_network_key("signing rules")?;
         rule.parse()?;
+        if rule.ended(now) {
+            bail!("that rule would have ended already");
+        }
         let mut state = self.lock();
         let policy = self.revise_policy(&mut state, now, |body| body.rules.push(rule))?;
         self.save(&state)?;
@@ -686,7 +689,8 @@ impl Issuer {
         Ok(())
     }
 
-    /// Signs the next version of the network policy, as `edit` leaves it.
+    /// Signs the next version of the network policy, as `edit` leaves it, less the rules
+    /// that have ended.
     fn revise_policy(
         &self,
         state: &mut State,
@@ -712,6 +716,8 @@ impl Issuer {
             |policy| policy.body().clone(),
         );
         edit(&mut body);
+        body.rules.retain(|rule| !rule.ended(now));
+        body.needs_format = body.required_format();
         // The clock as a floor, so a policy signed after losing the issuer state still
         // replaces the last one members saw.
         body.version = (body.version + 1).max(now);
@@ -1552,6 +1558,32 @@ mod tests {
         assert_eq!(issuer.policy(), Some(newer));
         let err = issuer.require_sign_in(None, 10).unwrap_err();
         assert!(err.to_string().contains("needs a newer starmole"), "{err}");
+    }
+
+    #[test]
+    fn rules_that_end_raise_the_format_and_are_dropped_once_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let rule = |until| SignedRule {
+            on: vec!["member".into()],
+            from: vec!["tag:admin".into()],
+            caps: vec!["shell".into()],
+            users: Vec::new(),
+            until,
+        };
+        let lasting = issuer.add_rule(rule(None), 10).unwrap();
+        assert_eq!(lasting.body().needs_format, 1);
+        let ending = issuer.add_rule(rule(Some(100)), 20).unwrap();
+        assert_eq!(ending.body().needs_format, 2);
+        assert_eq!(ending.body().rules.len(), 2);
+
+        let err = issuer.add_rule(rule(Some(30)), 30).unwrap_err();
+        assert!(err.to_string().contains("ended already"), "{err}");
+
+        // The next signing after it ended leaves it out, and the format goes back down.
+        let later = issuer.require_sign_in(None, 100).unwrap();
+        assert_eq!(later.body().rules, [rule(None)]);
+        assert_eq!(later.body().needs_format, 1);
     }
 
     #[test]

@@ -490,7 +490,10 @@ pub fn print_rules(policy: Option<NetworkPolicy>) {
         println!("no signed rules");
     }
     for (number, rule) in (1..).zip(&rules) {
-        println!("{number}  {rule}");
+        match rule.until {
+            Some(until) => println!("{number}  {rule}  until {}", local_time(until)),
+            None => println!("{number}  {rule}"),
+        }
     }
 }
 

@@ -133,6 +133,7 @@ async fn signed_rules_apply_only_on_machines_that_take_them() {
         from: vec!["tag:admin".into()],
         caps: vec!["exec".into()],
         users: vec![],
+        until: None,
     };
     let admin = admin(&home).await;
     // A rule for other machines changes nothing here.
@@ -155,6 +156,7 @@ async fn signed_rules_apply_only_on_machines_that_take_them() {
             from: vec!["member".into()],
             caps: vec!["shell".into()],
             users: vec!["root".into()],
+            until: None,
         })
         .await
         .unwrap_err();
@@ -292,4 +294,55 @@ async fn a_session_ends_when_the_machine_running_it_is_revoked() {
     let ended = tokio::time::timeout(std::time::Duration::from_secs(5), session).await;
     assert!(ended.is_ok(), "the session outlived the revocation");
     assert!(exec_on(&laptop, &server.id()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_signed_rule_that_ends_ends_its_sessions_on_time() {
+    let net = Net::new();
+    let home = spawn(Setup {
+        config: format!("[network]\nid = \"{}\"\n", net.id),
+        cert: Some(&|k| net.sign_named(k, "home", &["admin"], 3_600)),
+        network_key: Some(&net.key),
+        ..Setup::default()
+    })
+    .await;
+    let server = spawn(Setup {
+        config: format!(
+            "[network]\nid = \"{}\"\nissuer = \"{}\"\n[policy]\nsigned_rules = true\n",
+            net.id,
+            home.id()
+        ),
+        cert: Some(&|k| net.sign_named(k, "server", &["server"], 3_600)),
+        ..Setup::default()
+    })
+    .await;
+    introduce(&home, &server);
+    introduce(&server, &home);
+    // Let the server settle into its half-minute wait before the rule arrives.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+    let until = starmole_core::cert::now() + 4;
+    let signed = admin(&home)
+        .await
+        .add_rule(SignedRule {
+            on: vec!["tag:server".into()],
+            from: vec!["tag:admin".into()],
+            caps: vec!["exec".into()],
+            users: vec![],
+            until: Some(until),
+        })
+        .await
+        .unwrap();
+    assert_eq!(signed.body().needs_format, 2);
+    wait_for_policy(&server, &signed).await;
+    eventually_exec(&home, &server.id()).await;
+    let session = tokio::spawn(run_on(home.socket.clone(), server.id(), "sleep 60".into()));
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!session.is_finished());
+
+    // Well before the half-minute check would have caught it.
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(8), session).await;
+    assert!(ended.is_ok(), "the session outlived its rule");
+    assert!(starmole_core::cert::now() >= until);
+    assert!(exec_on(&home, &server.id()).await.is_err());
 }

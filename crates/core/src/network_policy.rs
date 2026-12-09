@@ -16,7 +16,11 @@ const POLICY_DOMAIN: &[u8] = b"starmole/policy/v2";
 
 /// The newest policy format this build understands. Raise it with a field that machines
 /// must not ignore, and set `needs_format` to it only in policies that use that field.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
+
+/// The format a policy with a rule that ends (`until`) needs. A machine that ignored `until`
+/// would keep granting what the rule gave forever.
+const FORMAT_UNTIL: u32 = 2;
 
 /// A node that signs certificates for machines that sign in to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +66,10 @@ pub struct SignedRule {
     /// Local users sessions may run as, when the daemon runs as root. Never root itself, or
     /// another account with uid 0.
     pub users: Vec<String>,
+    /// Unix time the rule stops granting anything. `None` for a rule that holds until it's
+    /// removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
 }
 
 impl SignedRule {
@@ -93,8 +101,25 @@ impl SignedRule {
             from,
             caps,
             users: self.users.clone(),
+            until: self.until,
         };
         Ok((on, rule))
+    }
+
+    /// Whether the rule has ended by `now`.
+    pub fn ended(&self, now: u64) -> bool {
+        self.until.is_some_and(|until| until <= now)
+    }
+}
+
+impl PolicyBody {
+    /// The oldest [`FORMAT`] a machine must understand to use this body as it is.
+    pub fn required_format(&self) -> u32 {
+        if self.rules.iter().any(|rule| rule.until.is_some()) {
+            FORMAT_UNTIL
+        } else {
+            1
+        }
     }
 }
 
@@ -384,7 +409,39 @@ mod tests {
             from: strings(&["tag:admin"]),
             caps: strings(caps),
             users: strings(users),
+            until: None,
         }
+    }
+
+    #[test]
+    fn a_rule_that_ends_needs_a_build_that_knows_it_does() {
+        let lasting = rule(&["member"], &["shell"], &[]);
+        let ending = SignedRule {
+            until: Some(1_000),
+            ..lasting.clone()
+        };
+        let body = |rules: Vec<SignedRule>| PolicyBody {
+            network: NetworkId::new(SecretKey::generate().public()),
+            version: 1,
+            needs_format: 1,
+            auth: Vec::new(),
+            require_sign_in: None,
+            rules,
+        };
+        assert_eq!(body(vec![lasting.clone()]).required_format(), 1);
+        assert_eq!(
+            body(vec![lasting.clone(), ending.clone()]).required_format(),
+            2
+        );
+        // A rule without an end reads the same to builds from before `until`.
+        assert!(!serde_json::to_string(&lasting).unwrap().contains("until"));
+
+        let (_, allow) = ending.parse().unwrap();
+        assert!(allow.in_force(999));
+        assert!(!allow.in_force(1_000));
+        assert!(!ending.ended(999));
+        assert!(ending.ended(1_000));
+        assert!(!lasting.ended(u64::MAX));
     }
 
     #[test]

@@ -188,8 +188,9 @@ wait a few seconds for it to ask around when it has none. Serials never go below
 time, so a list signed there replaces the old ones either way, including what they revoked.
 
 Sessions are allowed when they start. So that a right taken away also ends what it opened,
-each machine checks its open connections whenever certificates, rules or the policy change
-and every half minute besides, and closes those whose peer may no longer have them.
+each machine checks its open connections whenever certificates, rules or the policy change,
+when a certificate runs out or a signed rule ends, and every half minute besides, and closes
+those whose peer may no longer have them.
 
 ## From a few machines to many
 
@@ -226,7 +227,9 @@ ignores all of this and keeps to its own rules.
 the network policy, and it spreads with it. A machine takes signed rules only with
 `[policy] signed_rules = true`, and then only those whose `--on` matches its own
 certificate, after its own rules. A signed rule can't run sessions as an account with uid 0,
-and a machine that doesn't know a cap in one skips that rule.
+and a machine that doesn't know a cap in one skips that rule. A rule can end at a set time
+(`--for 2h`, `--until`); a policy with one needs a starmole that knows rules end, and older
+machines keep the last policy they understood rather than take it as lasting.
 
 Until a machine turns on signed rules, what a peer may do there is that machine's own
 `[[allow]]` rules, and the policy and the auth service only decide who a peer is. Turning

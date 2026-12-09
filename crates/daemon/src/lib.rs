@@ -613,10 +613,14 @@ impl Drop for Task {
 const ENTITLED_CHECK: Duration = Duration::from_secs(30);
 
 /// Calls [`Inner::certs_changed`] whenever the certificate cache changes, and checks
-/// connections every [`ENTITLED_CHECK`] besides.
+/// connections every [`ENTITLED_CHECK`] besides, or sooner when a signed rule ends or a
+/// certificate runs out.
 fn watch_certs(inner: Weak<Inner>, mut changes: tokio::sync::watch::Receiver<u64>) -> Task {
     Task(tokio::spawn(async move {
         loop {
+            let Some(wait) = inner.upgrade().map(|inner| inner.next_check()) else {
+                return;
+            };
             let changed = tokio::select! {
                 changed = changes.changed() => {
                     if changed.is_err() {
@@ -624,7 +628,7 @@ fn watch_certs(inner: Weak<Inner>, mut changes: tokio::sync::watch::Receiver<u64
                     }
                     true
                 }
-                () = tokio::time::sleep(ENTITLED_CHECK) => false,
+                () = tokio::time::sleep(wait) => false,
             };
             let Some(inner) = inner.upgrade() else { return };
             if changed {
@@ -1000,6 +1004,18 @@ impl Inner {
             }
         }
         self.close_unentitled();
+    }
+
+    /// How long until connections should be checked again: [`ENTITLED_CHECK`], or until just
+    /// after the next signed rule ends or certificate runs out, if that's sooner.
+    fn next_check(&self) -> Duration {
+        let now = cert::now();
+        self.policy
+            .cache
+            .next_end(now)
+            .map_or(ENTITLED_CHECK, |end| {
+                Duration::from_secs(end - now).min(ENTITLED_CHECK)
+            })
     }
 
     /// Closes the connections peers opened here for something they may no longer do: a

@@ -731,6 +731,17 @@ pub struct AllowRule {
     /// first is the default.
     #[serde(default, rename = "as")]
     pub users: Vec<String>,
+    /// Unix time the rule stops granting anything. Only rules signed into the network
+    /// policy have one.
+    #[serde(skip)]
+    pub until: Option<u64>,
+}
+
+impl AllowRule {
+    /// Whether the rule still grants what it says at `now`.
+    pub fn in_force(&self, now: u64) -> bool {
+        self.until.is_none_or(|until| now < until)
+    }
 }
 
 /// Matches certificate claims: `tag:server`, `group:ops`, `user:alice@corp`,

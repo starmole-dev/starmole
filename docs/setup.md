@@ -867,6 +867,19 @@ only the machine's own config should decide. A signed rule can't run sessions as
 other account with uid 0 on the machine. Users who can become root some other way, through
 `sudo` or the `docker` group, are as good as root, so keep them out of signed rules.
 
+A rule can also end by itself, for access someone needs for an afternoon:
+
+```bash
+starmole net rules add --on name:db --from user:alice --caps shell --for 2h
+starmole net rules add --on tag:server --from group:oncall --caps shell --until 2026-12-24
+```
+
+When it ends, machines stop granting what it gave and close the sessions it allowed, within
+a second or so, without anything new being signed. `starmole net rules list` shows when each
+ends, and the next change to the policy drops the ones that have. Machines running a
+starmole from before rules could end ignore a policy with such a rule and keep the last one
+they understood, so upgrade them before relying on it.
+
 ## Using your own relay and lookup servers
 
 By default machines publish their addresses to n0's public DNS service and use n0's
