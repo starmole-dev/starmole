@@ -410,8 +410,11 @@ A service can also learn who's connecting. With `identity = true`, the program b
 gets one line of JSON before anything else:
 
 ```json
-{"node":"8ef4e52d...","name":"laptop","tags":["admin"],"user":null,"groups":[],"principals":[],"ipv4":null}
+{"v":1,"node":"8ef4e52d...","name":"laptop","tags":["admin"],"user":null,"groups":[],"principals":[],"ipv4":null}
 ```
+
+New fields may appear in later versions, so ignore the ones you don't know. `v` goes up only
+for a change a program has to notice, and it's how to tell.
 
 A machine let in by a `[[peer]]` entry rather than a certificate only gets its `node`. Once the
 network requires sign-in, machines that haven't signed in get no `user`, `groups` or

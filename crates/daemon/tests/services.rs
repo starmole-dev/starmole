@@ -111,7 +111,9 @@ async fn a_service_can_be_told_who_is_connecting() {
     let (backend, _) = listener.accept().await.unwrap();
     let mut first = String::new();
     BufReader::new(backend).read_line(&mut first).await.unwrap();
+    assert!(first.starts_with(r#"{"v":1,"node":"#), "{first}");
     let who: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(who["v"], starmole::services::IDENTITY_LINE_VERSION);
     assert_eq!(who["node"], laptop.id());
     assert_eq!(who["name"], "laptop");
     assert_eq!(who["tags"], serde_json::json!(["laptop"]));

@@ -26,6 +26,10 @@ pub const ALPN: &[u8] = b"starmole/svc/1";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// `v` in the identity line a service gets with `identity = true`. Fields are added without
+/// raising it; it goes up only for a change a program reading the line must not miss.
+pub const IDENTITY_LINE_VERSION: u32 = 1;
+
 #[derive(Debug, Serialize, Deserialize)]
 enum Request {
     Open(String),
@@ -154,12 +158,14 @@ impl ServiceServer {
     fn identity_line(&self, peer: &EndpointId) -> Vec<u8> {
         #[derive(Serialize)]
         struct Line<'a> {
+            v: u32,
             node: String,
             #[serde(flatten)]
             identity: Option<&'a Identity>,
         }
         let identity = self.policy.cache.counted_identity(peer, cert::now());
         let mut line = serde_json::to_vec(&Line {
+            v: IDENTITY_LINE_VERSION,
             node: peer.to_string(),
             identity: identity.as_ref(),
         })
