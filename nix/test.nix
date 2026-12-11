@@ -1,6 +1,7 @@
 # Two VMs on one LAN: `a` runs the daemon as root, `b` as the starmole service user with
 # CAP_NET_ADMIN and a generated config. Checks that both bring up the tun device, that b's
-# socket is open to an operator, and that the tun carries traffic.
+# socket is open to an operator, that the tun carries traffic, and that restarting the daemon
+# leaves what a session started running.
 { self, pkgs }:
 
 let
@@ -30,7 +31,11 @@ let
       {
         name = peer;
         node = ids.${peer};
-        caps = [ "tun" ];
+        caps = [
+          "tun"
+          "exec"
+        ];
+        as = [ "alice" ];
         ipv4 = "100.64.0.${toString (3 - n)}";
         addrs = [ "192.168.1.${toString (3 - n)}:4433" ];
       }
@@ -93,5 +98,12 @@ pkgs.testers.runNixOSTest {
     with subtest("the tun carries traffic"):
         b.wait_until_succeeds("ping -c 1 -W 1 100.64.0.1", timeout=60)
         a.succeed("ping -c 3 100.64.0.2")
+
+    with subtest("restarting the daemon leaves what a session started running"):
+        b.succeed("starmole exec a -- 'setsid sleep 1000 </dev/null >/dev/null 2>&1 &'")
+        pid = a.wait_until_succeeds("pgrep -x -u alice sleep").strip()
+        a.succeed("systemctl restart starmole")
+        a.wait_for_unit("starmole.service")
+        a.succeed(f"kill -0 {pid}")
   '';
 }

@@ -65,6 +65,8 @@ in
         ExecStart = "${cfg.executable} daemon";
         Restart = "on-failure";
         RestartSec = 2;
+        # Stopping the daemon stops only the daemon, leaving what sessions started running.
+        KillMode = "process";
       };
       Install.WantedBy = [ "default.target" ];
     };

@@ -16,6 +16,8 @@ ExecStart=/usr/local/bin/starmole daemon
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 Restart=on-failure
 RestartSec=2
+# Stopping the daemon stops only the daemon, leaving what sessions started running.
+KillMode=process
 
 [Install]
 WantedBy=multi-user.target

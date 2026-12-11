@@ -953,8 +953,9 @@ fi
 
 When you upgrade a machine you're reaching over starmole, run that script with
 `sudo systemd-run --unit starmole-upgrade ./upgrade.sh`. Restarting the daemon ends your
-session, and systemd stops whatever the session started, the script included, unless it
-runs as its own unit.
+session, and the script with it unless it runs as its own unit. What you started to outlive
+the session, like tmux, keeps running: stopping the daemon stops only the daemon, as with
+sshd.
 
 A machine shows its certificate before others let it in. Releases from before December 2026
 only did that for machines they didn't know yet, so until every machine is upgraded, an older
