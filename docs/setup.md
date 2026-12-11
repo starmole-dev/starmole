@@ -391,6 +391,8 @@ there's no such service, the same as for one that doesn't exist.
 
 `--stdio` connects stdin and stdout to the service instead of listening on a port, once,
 like `ssh -W`. That's for programs that run starmole themselves, and for ssh's ProxyCommand.
+It ends when the service closes the stream or the far machine goes away, such as when its
+daemon restarts, even if stdin is still open.
 With sshd offered as a service called `ssh`, plain `ssh`, `scp` and agent forwarding work
 over starmole without the tun device:
 

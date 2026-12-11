@@ -838,11 +838,36 @@ async fn offered_service<'a>(socket: &Path, target: &'a str) -> Result<(&'a str,
 }
 
 /// Opens `target` (`PEER/SERVICE`) once and copies stdin to it and it to stdout, until
-/// both sides are done.
+/// the far end is done.
 async fn open_stdio(socket: &Path, target: &str) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+
     let (peer, service) = offered_service(socket, target).await?;
-    let mut stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-    copy_through_service(socket, peer, service, &mut stdio).await
+    let result = async {
+        let stream = open_service(socket, peer, service).await?;
+        let (mut from, mut to) = stream.into_split();
+        let mut stdout = tokio::io::stdout();
+        let down = async {
+            tokio::io::copy(&mut from, &mut stdout).await?;
+            stdout.flush().await
+        };
+        let up = async {
+            tokio::io::copy(&mut tokio::io::stdin(), &mut to).await?;
+            to.shutdown().await
+        };
+        tokio::pin!(down);
+        // A program reading the service often never closes stdin, so the far end closing,
+        // or going away, ends it. The end of stdin only ends what's sent.
+        tokio::select! {
+            done = &mut down => done?,
+            sent = up => {
+                sent?;
+                down.await?;
+            }
+        }
+        anyhow::Ok(())
+    };
+    explain(socket, peer, result.await).await
 }
 
 /// Listens on `port` and opens `target` (`PEER/SERVICE`) for each connection.
@@ -871,12 +896,18 @@ async fn copy_through_service(
     io: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
 ) -> Result<()> {
     let result = async {
-        let mut stream = open_stream(socket, peer.to_string(), services::ALPN).await?;
-        services::open(&mut stream, service).await?;
+        let mut stream = open_service(socket, peer, service).await?;
         tokio::io::copy_bidirectional(io, &mut stream).await?;
         Ok(())
     };
     explain(socket, peer, result.await).await
+}
+
+/// A stream to `service` on `peer`.
+async fn open_service(socket: &Path, peer: &str, service: &str) -> Result<tokio::net::UnixStream> {
+    let mut stream = open_stream(socket, peer.to_string(), services::ALPN).await?;
+    services::open(&mut stream, service).await?;
+    Ok(stream)
 }
 
 /// Asks the daemon for a stream to `peer` on `alpn`.

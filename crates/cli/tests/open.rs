@@ -26,6 +26,39 @@ async fn start(key: SecretKey, toml: &str, dir: &TempDir) -> Daemon {
     daemon
 }
 
+struct Pair {
+    _a: Daemon,
+    b: Daemon,
+    _b_dir: TempDir,
+    a_dir: TempDir,
+}
+
+/// Starts daemons `a` and `b`, where `b` lets `a` open `service` and has the `[services]`
+/// sections in `services`.
+async fn pair(service: &str, services: &str) -> Pair {
+    let (a_key, b_key) = (SecretKey::generate(), SecretKey::generate());
+    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let b_config = format!(
+        "[[peer]]\nname = \"a\"\nnode = \"{}\"\ncaps = [\"service:{service}\"]\n{services}",
+        a_key.public()
+    );
+    let a_config = format!(
+        "[[peer]]\nname = \"b\"\nnode = \"{}\"\ncaps = []\n",
+        b_key.public()
+    );
+    let b = start(b_key, &b_config, &b_dir).await;
+    let a = start(a_key, &a_config, &a_dir).await;
+    let lookup = MemoryLookup::new();
+    lookup.add_endpoint_info(loopback_addr(b.endpoint()));
+    a.endpoint().address_lookup().unwrap().add(lookup);
+    Pair {
+        a_dir,
+        b,
+        _a: a,
+        _b_dir: b_dir,
+    }
+}
+
 /// Answers each connection with what it read, uppercased, once the other side is done.
 async fn upper_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -74,25 +107,16 @@ fn stderr(out: &Output) -> String {
 
 #[tokio::test]
 async fn a_program_opens_a_service_over_stdio_and_asks_what_a_peer_offers() {
-    let (a_key, b_key) = (SecretKey::generate(), SecretKey::generate());
-    let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let upper = upper_server().await;
-    let b_config = format!(
-        "[[peer]]\nname = \"a\"\nnode = \"{}\"\ncaps = [\"service:upper\"]\n\
-         [services.upper]\nconnect = \"{upper}\"\n\
-         [services.hidden]\nconnect = \"{upper}\"\n",
-        a_key.public()
-    );
-    let a_config = format!(
-        "[[peer]]\nname = \"b\"\nnode = \"{}\"\ncaps = []\n",
-        b_key.public()
-    );
-    let b = start(b_key, &b_config, &b_dir).await;
-    let a = start(a_key, &a_config, &a_dir).await;
-    let lookup = MemoryLookup::new();
-    lookup.add_endpoint_info(loopback_addr(b.endpoint()));
-    a.endpoint().address_lookup().unwrap().add(lookup);
-    let socket = a_dir.path().join("d.sock");
+    let pair = pair(
+        "upper",
+        &format!(
+            "[services.upper]\nconnect = \"{upper}\"\n\
+             [services.hidden]\nconnect = \"{upper}\"\n"
+        ),
+    )
+    .await;
+    let socket = pair.a_dir.path().join("d.sock");
 
     // Only what this machine may open is listed.
     let out = run(&socket, &["services", "b", "--json"], "").await;
@@ -124,4 +148,41 @@ async fn a_program_opens_a_service_over_stdio_and_asks_what_a_peer_offers() {
     )
     .await;
     assert!(!out.status.success());
+}
+
+#[tokio::test]
+async fn a_stdio_stream_ends_when_the_far_daemon_stops() {
+    // A service that answers once and then waits, as an agent following a switch does.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        tcp.write_all(b"started\n").await.unwrap();
+        let mut rest = Vec::new();
+        let _ = tcp.read_to_end(&mut rest).await;
+    });
+    let pair = pair("slow", &format!("[services.slow]\nconnect = \"{addr}\"\n")).await;
+
+    // stdin stays open the whole time, as a program waiting for more output keeps it.
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_starmole"))
+        .arg("--socket")
+        .arg(pair.a_dir.path().join("d.sock"))
+        .args(["open", "--stdio", "b/slow"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let _stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut first = [0u8; 8];
+    stdout.read_exact(&mut first).await.unwrap();
+    assert_eq!(&first, b"started\n");
+
+    pair.b.shutdown().await.unwrap();
+    let exited = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await;
+    assert!(
+        exited.is_ok(),
+        "open --stdio kept running after the far daemon stopped"
+    );
 }
