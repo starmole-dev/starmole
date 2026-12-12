@@ -1,21 +1,21 @@
 //! Accepts peer connections and hands them to protocol handlers by ALPN, like iroh's
-//! `Router`, except that an ALPN can have its own transport config. The server config
-//! (and with it the transport config) is fixed when a connection is accepted, before the
-//! handshake, so the ALPN is read from the ClientHello to pick it.
+//! `Router`, except that an ALPN can have its own congestion control. The controller is
+//! picked once the handshake names the ALPN (see [`Deferred`]).
 
 use std::sync::Arc;
 
 use iroh::Endpoint;
-use iroh::endpoint::{Connection, Incoming, QuicTransportConfig};
+use iroh::endpoint::{Connection, Incoming};
 use iroh::protocol::DynProtocolHandler;
+use starmole_core::congestion::{Congestion, Deferred};
 use tokio::task::{JoinHandle, JoinSet};
 
 pub(crate) type Handlers = Vec<(&'static [u8], Box<dyn DynProtocolHandler>)>;
 
 /// What the owner decides and learns about accepted connections.
 pub(crate) trait Hooks: Send + Sync + 'static {
-    /// The transport config for connections on `alpn`; `None` for the endpoint's default.
-    fn transport_for(&self, alpn: &[u8]) -> Option<QuicTransportConfig>;
+    /// Congestion control for connections on `alpn`; `None` for the QUIC default.
+    fn congestion_for(&self, alpn: &[u8]) -> Option<Congestion>;
 
     /// Called with each connection a handler accepted, before the handler runs.
     fn accepted(&self, conn: &Connection);
@@ -70,18 +70,12 @@ async fn handle(
     handlers: Arc<Handlers>,
     hooks: Arc<dyn Hooks>,
 ) {
-    let transport = offered_alpn(&incoming, &handlers).and_then(|alpn| hooks.transport_for(&alpn));
-    let accepted = match transport {
-        Some(transport) => {
-            let config = endpoint
-                .create_server_config_builder(alpns(&handlers))
-                .set_transport_config(transport)
-                .build();
-            incoming.accept_with(Arc::new(config))
-        }
-        None => incoming.accept(),
-    };
-    let mut accepting = match accepted {
+    let congestion = Deferred::default();
+    let config = endpoint
+        .create_server_config_builder(alpns(&handlers))
+        .set_transport_config(congestion.transport_config())
+        .build();
+    let mut accepting = match incoming.accept_with(Arc::new(config)) {
         Ok(accepting) => accepting,
         Err(e) => {
             tracing::debug!("accepting failed: {e:#}");
@@ -99,6 +93,9 @@ async fn handle(
         tracing::debug!(alpn = %String::from_utf8_lossy(&alpn), "unsupported ALPN");
         return;
     };
+    if let Some(choice) = hooks.congestion_for(&alpn) {
+        congestion.choose(choice);
+    }
     let conn = match handler.on_accepting(accepting).await {
         Ok(conn) => conn,
         Err(e) => {
@@ -114,16 +111,6 @@ async fn handle(
 
 fn alpns(handlers: &Handlers) -> Vec<Vec<u8>> {
     handlers.iter().map(|(alpn, _)| alpn.to_vec()).collect()
-}
-
-/// The first ALPN in the ClientHello that has a handler, if the ClientHello can be read.
-fn offered_alpn(incoming: &Incoming, handlers: &Handlers) -> Option<Vec<u8>> {
-    incoming
-        .decrypt()?
-        .alpns()?
-        .filter_map(Result::ok)
-        .find(|offered| handlers.iter().any(|(alpn, _)| *alpn == offered.as_ref()))
-        .map(|alpn| alpn.to_vec())
 }
 
 #[cfg(test)]
@@ -154,8 +141,8 @@ mod tests {
     struct TestHooks(mpsc::UnboundedSender<Connection>);
 
     impl Hooks for TestHooks {
-        fn transport_for(&self, alpn: &[u8]) -> Option<QuicTransportConfig> {
-            (alpn == FIXED).then(|| Congestion::Fixed.transport_config())
+        fn congestion_for(&self, alpn: &[u8]) -> Option<Congestion> {
+            (alpn == FIXED).then_some(Congestion::Fixed)
         }
 
         fn accepted(&self, conn: &Connection) {
@@ -163,13 +150,19 @@ mod tests {
         }
     }
 
-    fn cwnd(conn: &Connection) -> u64 {
+    /// The window after `conn` has sent and had acknowledged some data, so its controller
+    /// has seen events since the handshake.
+    async fn cwnd(conn: &Connection) -> u64 {
+        let mut send = conn.open_uni().await.unwrap();
+        send.write_all(b"x").await.unwrap();
+        send.finish().unwrap();
+        send.stopped().await.unwrap();
         let paths = conn.paths();
         current_path(&paths).expect("a path").stats().cwnd
     }
 
     #[tokio::test]
-    async fn accepted_connections_use_the_transport_for_their_alpn() {
+    async fn accepted_connections_use_the_congestion_control_for_their_alpn() {
         let server = bind().await;
         let (tx, mut accepted) = mpsc::unbounded_channel();
         let handlers: Handlers = vec![(FIXED, Box::new(Idle)), (DEFAULT, Box::new(Idle))];
@@ -181,12 +174,12 @@ mod tests {
         let conn = accepted.recv().await.unwrap();
         assert_eq!(conn.alpn(), FIXED);
         assert_eq!(conn.remote_id(), client.id());
-        assert_eq!(cwnd(&conn), FIXED_WINDOW);
+        assert_eq!(cwnd(&conn).await, FIXED_WINDOW);
 
         let _default = client.connect(addr, DEFAULT).await.unwrap();
         let conn = accepted.recv().await.unwrap();
         assert_eq!(conn.alpn(), DEFAULT);
-        assert!(cwnd(&conn) < FIXED_WINDOW);
+        assert!(cwnd(&conn).await < FIXED_WINDOW);
 
         acceptor.shutdown().await;
         client.close().await;

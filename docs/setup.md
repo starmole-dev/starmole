@@ -976,6 +976,12 @@ starmole net sign-issuer --any | starmole cert install -
 It then renews the certificates you signed with `starmole net sign` too, so nothing needs
 signing again. Do this before the other machines' certificates come up for renewal.
 
+Since starmole 0.3.0, machines only talk to each other with a post-quantum key exchange
+(X25519MLKEM768), so traffic someone records today can't be decrypted later with a quantum
+computer. Older releases don't offer it, and a machine on 0.3.0 refuses them: the newer one
+logs `refused a connection without post-quantum key exchange`, and the older one can't connect.
+Upgrade every machine to 0.3.0 together, or at least before you need them to reach each other.
+
 Upgrade one machine first and check it still reaches the others before doing the rest.
 
 ## Checking on things

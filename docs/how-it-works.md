@@ -283,6 +283,11 @@ between two ssh hosts. A connection's TLS is bound to node keys, so a relay or a
 answer can't stand in for a machine. The worst they can do is keep machines from finding
 each other, and see who talks to whom.
 
+Connections between machines use a post-quantum key exchange (X25519MLKEM768), and a machine
+refuses a peer that doesn't offer it. So someone recording traffic today can't decrypt it once
+quantum computers can break plain X25519. Node keys and certificates still use Ed25519
+signatures. Breaking those needs a quantum computer at the time of the attack, not later.
+
 When n0's relays and lookup service are unreachable, connections that are up keep going,
 peers with `addrs` in config.toml still connect directly, and certificates, revocations and
 rules all keep working, since every check is local. To depend on nothing outside your own

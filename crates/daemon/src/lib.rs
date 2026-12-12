@@ -26,8 +26,7 @@ use anyhow::{Context, Result, anyhow, bail};
 pub use iroh;
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
-    ConnectOptions, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream,
-    WeakConnectionHandle,
+    ConnectOptions, Connection, ConnectionError, RecvStream, SendStream, WeakConnectionHandle,
 };
 use iroh::protocol::{DynProtocolHandler, ProtocolHandler};
 use iroh::{Endpoint, EndpointId};
@@ -35,6 +34,7 @@ use starmole_core::addr::overlay_addr;
 use starmole_core::cert::{self, CertError, Chain, Claims, Member, Revocations};
 use starmole_core::config::ExchangeConfig;
 pub use starmole_core::config::{Config, ConfigDir};
+use starmole_core::congestion::Congestion;
 use starmole_core::echo::{self, Echo};
 use starmole_core::enroll;
 use starmole_core::framing::{MAX_FRAME, read_frame, write_frame};
@@ -678,8 +678,8 @@ fn watch_config(inner: Weak<Inner>) -> Task {
 struct InnerHooks(Weak<Inner>);
 
 impl Hooks for InnerHooks {
-    fn transport_for(&self, alpn: &[u8]) -> Option<QuicTransportConfig> {
-        self.0.upgrade()?.transport_for(alpn)
+    fn congestion_for(&self, alpn: &[u8]) -> Option<Congestion> {
+        self.0.upgrade()?.congestion_for(alpn)
     }
 
     fn accepted(&self, conn: &Connection) {
@@ -1210,12 +1210,15 @@ impl Inner {
         Ok(tokio::io::join(recv, send))
     }
 
-    /// Transport settings for connections on `alpn`, dialed or accepted, when they differ
-    /// from the endpoint's: tun connections use the configured congestion control.
-    fn transport_for(&self, alpn: &[u8]) -> Option<QuicTransportConfig> {
+    /// Congestion control for connections on `alpn`, dialed or accepted, when it differs
+    /// from QUIC's default: tun connections use the configured one.
+    fn congestion_for(&self, alpn: &[u8]) -> Option<Congestion> {
         (alpn == starmole_proto_tun::ALPN).then(|| {
-            let config = self.config.read().expect("config lock poisoned");
-            config.tun.congestion.transport_config()
+            self.config
+                .read()
+                .expect("config lock poisoned")
+                .tun
+                .congestion
         })
     }
 
@@ -1234,8 +1237,8 @@ impl Inner {
             self.membership.learn_peer(peer).await;
         }
         let mut options = ConnectOptions::new();
-        if let Some(transport) = self.transport_for(alpn) {
-            options = options.with_transport_config(transport);
+        if let Some(congestion) = self.congestion_for(alpn) {
+            options = options.with_transport_config(congestion.transport_config());
         }
         let dial = async {
             anyhow::Ok(

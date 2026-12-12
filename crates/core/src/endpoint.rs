@@ -4,8 +4,10 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::Result;
 use iroh::address_lookup::{DnsAddressLookup, MemoryLookup, PkarrPublisher, PkarrResolver};
-use iroh::endpoint::{Builder, presets};
+use iroh::endpoint::{AfterHandshakeOutcome, Builder, Connection, EndpointHooks, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, SecretKey, TransportAddr};
+use noq_proto::crypto::rustls::HandshakeData;
+use rustls::NamedGroup;
 
 use crate::config::{AddressLookup, Config, NetworkConfig, Relay};
 
@@ -28,8 +30,9 @@ pub fn relay_mode(relays: &[Relay]) -> RelayMode {
     }
 }
 
-/// An endpoint builder with our identity, relays, address lookup and listen port
-/// applied. Callers add ALPNs (or use a `Router`) and bind.
+/// An endpoint builder with our identity, relays, address lookup and listen port, that
+/// only keeps peer connections with a post-quantum key exchange
+/// (see [`PostQuantumOnly`]). Callers add ALPNs (or use a `Router`) and bind.
 pub fn builder(secret: SecretKey, network: &NetworkConfig) -> Result<Builder> {
     let mut builder = match &network.address_lookup {
         AddressLookup::N0 => Endpoint::builder(presets::N0),
@@ -52,8 +55,41 @@ pub fn builder(secret: SecretKey, network: &NetworkConfig) -> Result<Builder> {
     }
     Ok(builder
         .secret_key(secret)
+        .hooks(PostQuantumOnly)
         .relay_mode(relay_mode(&network.relays)))
 }
+
+/// Closes peer connections whose key exchange wasn't the post-quantum hybrid
+/// X25519MLKEM768, so traffic recorded today can't be decrypted by a future quantum
+/// computer. iroh prefers the hybrid but falls back to plain X25519 for peers that lack
+/// it; older starmole versions are refused instead. Relay and DNS connections keep
+/// iroh's default, since what they carry is already end-to-end encrypted.
+#[derive(Debug)]
+struct PostQuantumOnly;
+
+impl EndpointHooks for PostQuantumOnly {
+    async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
+        let group = conn
+            .handshake_data()
+            .and_then(|data| data.downcast::<HandshakeData>().ok())
+            .and_then(|data| data.negotiated_key_exchange_group);
+        if group == Some(NamedGroup::X25519MLKEM768) {
+            return AfterHandshakeOutcome::accept();
+        }
+        tracing::warn!(
+            peer = %conn.remote_id().fmt_short(),
+            ?group,
+            "refused a connection without post-quantum key exchange; the peer needs a newer starmole"
+        );
+        AfterHandshakeOutcome::Reject {
+            error_code: CLASSICAL_KEY_EXCHANGE,
+            reason: b"post-quantum key exchange required".to_vec(),
+        }
+    }
+}
+
+/// Close code for [`PostQuantumOnly`].
+const CLASSICAL_KEY_EXCHANGE: VarInt = VarInt::from_u32(0x5051);
 
 /// Adds a lookup service to `ep` holding the `addrs` of peers in `config`. Keep the
 /// returned handle to update it with [`update_static_addrs`].

@@ -17,6 +17,7 @@ iroh.workspace = true
 libc.workspace = true
 noq-proto.workspace = true
 portmapper.workspace = true
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 ipnet.workspace = true
 postcard.workspace = true
 serde.workspace = true
@@ -32,6 +33,7 @@ url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 starmole-core = { workspace = true, features = ["test-support"] }
 
 [features]
