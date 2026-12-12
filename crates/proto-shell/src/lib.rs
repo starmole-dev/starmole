@@ -15,10 +15,13 @@ pub mod server;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
+use anyhow::{Context, Result, anyhow};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use starmole_core::audit;
+use starmole_core::framing::read_frame;
 use starmole_core::policy::{Capability, Policy};
 
 use crate::account::{Account, Runner};
@@ -117,6 +120,27 @@ fn runner(
     Ok((runner, name))
 }
 
+/// How long a client waits for the server's [`ShellReply`]. The server answers as soon as
+/// the process has started, so a longer silence means the request or the reply got lost.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Reads the server's answer to a request, giving up after `limit`.
+async fn read_reply<R>(recv: &mut R, limit: Duration) -> Result<ShellReply>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    tokio::time::timeout(limit, read_frame(recv))
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "connected, but the other machine didn't answer within {}s. Try again; if it \
+                 keeps happening, the daemon logs on both machines may say why",
+                limit.as_secs()
+            )
+        })??
+        .context("server closed the stream before replying")
+}
+
 /// Decodes frames on a separate task, since `read_frame` isn't cancel-safe and can't sit
 /// directly in a `select!`. The channel closes when the stream ends or a frame is bad.
 fn spawn_frame_reader<R, T>(mut recv: R) -> tokio::sync::mpsc::Receiver<T>
@@ -191,8 +215,25 @@ pub enum ServerFrame {
 #[cfg(test)]
 mod tests {
     use iroh::SecretKey;
+    use starmole_core::framing::write_frame;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_silent_server_is_given_up_on() {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        let limit = Duration::from_millis(50);
+        let err = read_reply(&mut client, limit).await.unwrap_err();
+        assert!(err.to_string().contains("didn't answer"), "{err}");
+
+        write_frame(&mut server, &ShellReply::Ok).await.unwrap();
+        let reply = read_reply(&mut client, limit).await.unwrap();
+        assert_eq!(reply, ShellReply::Ok);
+
+        drop(server);
+        let err = read_reply(&mut client, limit).await.unwrap_err();
+        assert!(err.to_string().contains("closed the stream"), "{err}");
+    }
 
     #[test]
     fn a_peer_gets_a_limited_number_of_sessions_and_others_are_unaffected() {

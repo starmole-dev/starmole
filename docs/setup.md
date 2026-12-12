@@ -1076,6 +1076,9 @@ trust.
 
 - `starmole status` on both machines: is the peer connected, and over which path?
 - `starmole ping vega` shows the round trip and whether it's direct or relayed.
+- `starmole shell` and `exec` give up when the other machine is connected but says nothing for
+  15 seconds. Your own daemon's log then has a `no answer on a new stream` line with the path
+  and its packet loss. It also logs connections that were `slow to connect`.
 - `starmole netcheck` reports the NAT type, public addresses and relay latency.
 - A pair of machines that stays on `relay` usually has a hard NAT on one side and no port
   mapping on the other. It still works, only slower; turning on UPnP, PCP or NAT-PMP on

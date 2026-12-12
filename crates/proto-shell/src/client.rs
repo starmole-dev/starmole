@@ -6,7 +6,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::channels::{ChannelMsg, Channels, ClientForwards, Forward};
-use crate::{ClientFrame, ServerFrame, ShellReply, ShellRequest, forwarded_env};
+use crate::{
+    ClientFrame, REPLY_TIMEOUT, ServerFrame, ShellReply, ShellRequest, forwarded_env, read_reply,
+};
 
 /// Runs a session against the server on `recv`/`send`, copying `input` to the remote
 /// PTY and remote output to `output`. `resizes` delivers terminal size changes, and
@@ -29,10 +31,7 @@ where
 {
     debug_assert_eq!(request.forwards, forwards.forwards());
     write_frame(&mut send, request).await?;
-    let reply: ShellReply = read_frame(&mut recv)
-        .await?
-        .context("server closed the stream before replying")?;
-    match reply {
+    match read_reply(&mut recv, REPLY_TIMEOUT).await? {
         ShellReply::Ok => {}
         ShellReply::Denied => bail!("shell access denied"),
         ShellReply::Error(e) => bail!("server failed to start shell: {e}"),

@@ -24,7 +24,10 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::channels::{ChannelMsg, Channels, ClientForwards, Forward, ServerForwards};
-use crate::{ShellReply, Slot, forwarded_env, is_forwarded_env, runner, spawn_frame_reader};
+use crate::{
+    REPLY_TIMEOUT, ShellReply, Slot, forwarded_env, is_forwarded_env, read_reply, runner,
+    spawn_frame_reader,
+};
 
 pub const ALPN: &[u8] = b"starmole/exec/1";
 
@@ -323,10 +326,7 @@ where
 {
     debug_assert_eq!(request.forwards, forwards.forwards());
     write_frame(&mut send, request).await?;
-    let reply: ShellReply = read_frame(&mut recv)
-        .await?
-        .context("server closed the stream before replying")?;
-    match reply {
+    match read_reply(&mut recv, REPLY_TIMEOUT).await? {
         ShellReply::Ok => {}
         ShellReply::Denied => bail!("exec denied"),
         ShellReply::Error(e) => bail!("server failed to run command: {e}"),

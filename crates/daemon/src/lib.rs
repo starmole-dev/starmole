@@ -20,7 +20,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 pub use iroh;
@@ -66,6 +66,11 @@ use crate::services::{ServiceServer, Services};
 use crate::tun::Tun;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// A connection that takes this long to open is logged.
+const SLOW_DIAL: Duration = Duration::from_secs(3);
+/// How long the far end of a local client's stream may say nothing before that's logged.
+/// Shorter than shell and exec clients wait, so the log has it when they give up.
+const SILENCE: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a network key command waits for this node to hear from other members first,
 /// when it has no revocation list or policy to build on.
@@ -743,15 +748,20 @@ impl Inner {
                 return server.serve(self.endpoint.id(), stream).await;
             }
             let opened = self.open_stream(&peer, &alpn).await;
-            let (send, recv) = match opened {
-                Ok(pair) => pair,
+            let (conn, send, recv) = match opened {
+                Ok(opened) => opened,
                 Err(e) => {
+                    tracing::warn!(
+                        %peer,
+                        alpn = %String::from_utf8_lossy(&alpn),
+                        "couldn't open a stream: {e:#}"
+                    );
                     write_frame(&mut stream, &Response::Error(format!("{e:#}"))).await?;
                     return Ok(());
                 }
             };
             write_frame(&mut stream, &Response::StreamOpened).await?;
-            return splice(stream, send, recv).await;
+            return splice(stream, &conn, send, recv).await;
         }
 
         match request {
@@ -1141,9 +1151,10 @@ impl Inner {
         &self,
         peer: &str,
         alpn: &[u8],
-    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+    ) -> Result<(Connection, SendStream, RecvStream)> {
         let conn = self.connection(self.resolve(peer)?, alpn).await?;
-        Ok(conn.open_bi().await?)
+        let (send, recv) = conn.open_bi().await?;
+        Ok((conn, send, recv))
     }
 
     /// Whether `peer` closed a connection from this node because it isn't let in. Tun
@@ -1233,9 +1244,11 @@ impl Inner {
         // The dialing side presents its certificate first. Peers never send theirs to a
         // machine they don't know, and only let this one in once they have its certificate.
         // Again after being turned away, in case the peer lost it.
+        let started = Instant::now();
         if !self.membership.introduced(&peer) || self.turned_away(peer) {
             self.membership.learn_peer(peer).await;
         }
+        let introduced = started.elapsed();
         let mut options = ConnectOptions::new();
         if let Some(congestion) = self.congestion_for(alpn) {
             options = options.with_transport_config(congestion.transport_config());
@@ -1252,6 +1265,17 @@ impl Inner {
             .await
             .map_err(|_| anyhow!("timed out connecting to {}", peer.fmt_short()))?
             .with_context(|| format!("connecting to {}", peer.fmt_short()))?;
+        let took = started.elapsed();
+        if took >= SLOW_DIAL {
+            tracing::warn!(
+                peer = %peer.fmt_short(),
+                alpn = %String::from_utf8_lossy(alpn),
+                path = %echo::selected_path(&conn),
+                ?took,
+                swapping_certificates = ?introduced,
+                "slow to connect"
+            );
+        }
         self.conns
             .lock()
             .expect("conns lock poisoned")
@@ -1391,11 +1415,33 @@ impl Inner {
     }
 }
 
-/// Copies bytes between the Unix socket and the QUIC stream until both directions end.
+/// Logs the state of `conn` when a stream on it got no answer, to tell a lost request from a
+/// dead path.
+fn log_silence(conn: &Connection) {
+    let paths = conn.paths();
+    let stats = echo::current_path(&paths).map(|path| path.stats());
+    tracing::warn!(
+        peer = %conn.remote_id().fmt_short(),
+        alpn = %String::from_utf8_lossy(conn.alpn()),
+        path = %echo::selected_path(conn),
+        rtt = ?stats.map(|s| s.rtt),
+        sent = stats.map(|s| s.sent_packets),
+        lost = stats.map(|s| s.lost_packets),
+        black_holes = stats.map(|s| s.black_holes_detected),
+        handshake_confirmed = conn.stats().frame_rx.handshake_done > 0,
+        closed = ?conn.close_reason(),
+        "no answer on a new stream after {}s",
+        SILENCE.as_secs()
+    );
+}
+
+/// Copies bytes between the Unix socket and a QUIC stream on `conn` until both directions
+/// end. Logs it when the peer has sent nothing for [`SILENCE`].
 async fn splice(
     stream: UnixStream,
-    mut send: iroh::endpoint::SendStream,
-    mut recv: iroh::endpoint::RecvStream,
+    conn: &Connection,
+    mut send: SendStream,
+    mut recv: RecvStream,
 ) -> Result<()> {
     let (mut unix_read, mut unix_write) = stream.into_split();
     let outbound = async {
@@ -1404,6 +1450,16 @@ async fn splice(
         anyhow::Ok(())
     };
     let inbound = async {
+        let mut first = [0; 1024];
+        let read = AsyncReadExt::read(&mut recv, &mut first);
+        let n = match tokio::time::timeout(SILENCE, read).await {
+            Ok(read) => read?,
+            Err(_) => {
+                log_silence(conn);
+                AsyncReadExt::read(&mut recv, &mut first).await?
+            }
+        };
+        unix_write.write_all(&first[..n]).await?;
         tokio::io::copy(&mut recv, &mut unix_write).await?;
         unix_write.shutdown().await?;
         anyhow::Ok(())
