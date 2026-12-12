@@ -21,6 +21,7 @@ use crate::cert::{
     RevocationList, Revocations, Revoked,
 };
 use crate::framing::{read_frame, read_frame_or, write_frame};
+use crate::identity::Identity;
 use crate::membership::Membership;
 use crate::naming;
 use crate::network::NetworkId;
@@ -290,6 +291,46 @@ impl State {
             .find(|(name, issued)| *name == name_or_node || issued.node.to_string() == name_or_node)
     }
 
+    /// The name `node` has on record.
+    fn name_of(&self, node: EndpointId) -> Option<&str> {
+        self.issued
+            .iter()
+            .find(|(_, issued)| issued.node == node)
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// Fails when a machine not called `name`, and that isn't `node`, has `member`'s IPv4
+    /// address: nobody routes an address two machines claim. `members` are the valid
+    /// certificates known here. They count before this issuer's own records, since another
+    /// issuer may have certified the machine again.
+    fn check_address(
+        &self,
+        member: &Member,
+        node: Option<EndpointId>,
+        members: &[(EndpointId, Identity)],
+        now: u64,
+    ) -> Result<()> {
+        let Some(ipv4) = member.ipv4 else {
+            return Ok(());
+        };
+        let known = members
+            .iter()
+            .map(|(holder, identity)| (*holder, identity.name.as_str(), identity.ipv4));
+        let on_record = self
+            .issued
+            .iter()
+            .filter(|(_, issued)| issued.not_after >= now)
+            .filter(|(_, issued)| members.iter().all(|(holder, _)| *holder != issued.node))
+            .map(|(name, issued)| (issued.node, name.as_str(), issued.member.ipv4));
+        let holder = known.chain(on_record).find(|(holder, name, theirs)| {
+            *theirs == Some(ipv4) && Some(*holder) != node && *name != member.name
+        });
+        if let Some((_, name, _)) = holder {
+            bail!("{name} has {ipv4} already; pick another address, or revoke {name} if it's gone");
+        }
+        Ok(())
+    }
+
     /// The current list, for checking certs against.
     fn revoked(&self, network: NetworkId) -> Revocations {
         let mut revocations = Revocations::new(network);
@@ -346,7 +387,15 @@ impl Issuer {
 
     /// Creates an invite for `spec`, to be redeemed at `addr` (this node). An empty name leaves
     /// it to the joining machine, which proposes its host name; see [`Issuer::redeem`].
-    pub fn invite(&self, spec: InviteSpec, addr: EndpointAddr, now: u64) -> Result<Invite> {
+    /// `members` are the machines known to hold valid certificates, whose IPv4 addresses
+    /// aren't given out again.
+    pub fn invite(
+        &self,
+        spec: InviteSpec,
+        addr: EndpointAddr,
+        members: &[(EndpointId, Identity)],
+        now: u64,
+    ) -> Result<Invite> {
         let name = &spec.member.name;
         if name.is_empty() && spec.replace {
             bail!("replacing a machine needs the name it has");
@@ -365,11 +414,18 @@ impl Issuer {
         state.prune(now);
         if !name.is_empty() {
             if !spec.replace && state.issued.contains_key(name) {
-                bail!("{name} is taken; pass --replace to give the name to the new node");
+                bail!(
+                    "{name} is taken. To give that same machine a new certificate, leave --name \
+                     out: it keeps its name. To give the name to another machine, pass --replace, \
+                     which cuts off the one that has it"
+                );
             }
             if state.invites.values().any(|p| p.member.name == *name) {
                 bail!("an invite for {name} is already open");
             }
+            // Without a name this waits for redeem: the machine that has the address may be
+            // the one that joins.
+            state.check_address(&spec.member, None, members, now)?;
         }
         let mut secret = [0; 32];
         getrandom::fill(&mut secret).map_err(|e| anyhow!("no randomness: {e}"))?;
@@ -397,33 +453,41 @@ impl Issuer {
         self.lock().peers()
     }
 
-    /// Signs the certificate an invite promised. An invite that left the name open gives the
-    /// one `proposed`, or the node's short id without one, with `-2`, `-3` and so on added
-    /// when another machine has it or an open invite is for it.
+    /// Signs the certificate an invite promised. An invite that left the name open keeps the
+    /// one `node` has on record, or gives the one `proposed`, or the node's short id without
+    /// one, with `-2`, `-3` and so on added when another machine has it or an open invite is
+    /// for it. An address another of `members` has is refused, and the invite stays open for
+    /// the machine it was meant for.
     fn redeem(
         &self,
         node: EndpointId,
         secret: &[u8; 32],
         proposed: Option<&str>,
+        members: &[(EndpointId, Identity)],
         now: u64,
     ) -> Result<Chain> {
         let mut state = self.lock();
         state.prune(now);
-        let mut pending = state
+        let hash = *blake3::hash(secret).as_bytes();
+        let pending = state
             .invites
-            .remove(blake3::hash(secret).as_bytes())
+            .get(&hash)
             .context("unknown, used or expired invite")?;
+        state.check_address(&pending.member, Some(node), members, now)?;
+        let mut pending = state.invites.remove(&hash).expect("found above");
         if pending.member.name.is_empty() {
-            let base = proposed
-                .and_then(naming::label)
-                .unwrap_or_else(|| node.fmt_short().to_string());
-            pending.member.name = naming::unused(&base, |name| {
-                state
-                    .issued
-                    .get(name)
-                    .is_some_and(|holder| holder.node != node)
-                    || state.invites.values().any(|p| p.member.name == name)
-            });
+            pending.member.name = match state.name_of(node) {
+                Some(name) => name.to_owned(),
+                None => {
+                    let base = proposed
+                        .and_then(naming::label)
+                        .unwrap_or_else(|| node.fmt_short().to_string());
+                    naming::unused(&base, |name| {
+                        state.issued.contains_key(name)
+                            || state.invites.values().any(|p| p.member.name == name)
+                    })
+                }
+            };
         }
         let name = &pending.member.name;
         if let Some(holder) = state.issued.get(name)
@@ -858,16 +922,21 @@ impl Issuer {
         self.state.lock().expect("issuer lock poisoned")
     }
 
-    /// `held` says whether a machine other than `node` holds a name, as far as this node
-    /// knows, so a name a joining machine proposes is made unique across issuers too.
+    /// `members` are the machines this node knows to hold valid certificates, so names and
+    /// addresses stay unique across issuers too.
     fn answer(
         &self,
         node: EndpointId,
         request: Request,
         network_list: Option<RevocationList>,
-        held: impl Fn(&str) -> bool,
+        members: &[(EndpointId, Identity)],
     ) -> Result<Chain> {
         let now = cert::now();
+        let held = |name: &str| {
+            members
+                .iter()
+                .any(|(holder, identity)| *holder != node && identity.name == name)
+        };
         match request {
             Request::Join { network, .. } | Request::Renew { network, .. }
                 if network != self.network =>
@@ -878,8 +947,8 @@ impl Issuer {
                 let name = name
                     .as_deref()
                     .and_then(naming::label)
-                    .map(|name| naming::unused(&name, &held));
-                self.redeem(node, &secret, name.as_deref(), now)
+                    .map(|name| naming::unused(&name, held));
+                self.redeem(node, &secret, name.as_deref(), members, now)
             }
             Request::Renew { chain, .. } => self.renew(node, &chain, network_list, now),
         }
@@ -963,8 +1032,8 @@ impl Service {
                 .context("peer closed without a request")?;
         let result = match self.get() {
             Some(issuer) => {
-                let held = |name: &str| self.membership.holds_name(name, node);
-                let result = issuer.answer(node, request, self.membership.revocations(), held);
+                let members = self.membership.identities();
+                let result = issuer.answer(node, request, self.membership.revocations(), &members);
                 self.publish(&issuer);
                 result
             }
@@ -1101,23 +1170,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
         let vega = node();
-        let invite = issuer.invite(spec(""), addr(), 0).unwrap();
+        let invite = issuer.invite(spec(""), addr(), &[], 0).unwrap();
         let chain = issuer
-            .redeem(vega, &invite.secret, Some("Vega"), 0)
+            .redeem(vega, &invite.secret, Some("Vega"), &[], 0)
             .unwrap();
         assert_eq!(member(&chain).name, "vega");
 
         // Another machine proposing the same name gets the next free one.
-        let invite = issuer.invite(spec(""), addr(), 0).unwrap();
+        let invite = issuer.invite(spec(""), addr(), &[], 0).unwrap();
         let chain = issuer
-            .redeem(node(), &invite.secret, Some("vega"), 0)
+            .redeem(node(), &invite.secret, Some("vega"), &[], 0)
             .unwrap();
         assert_eq!(member(&chain).name, "vega-2");
 
         // The machine that has the name keeps it when it joins again.
-        let invite = issuer.invite(spec(""), addr(), 0).unwrap();
+        let invite = issuer.invite(spec(""), addr(), &[], 0).unwrap();
         let chain = issuer
-            .redeem(vega, &invite.secret, Some("vega"), 0)
+            .redeem(vega, &invite.secret, Some("vega"), &[], 0)
             .unwrap();
         assert_eq!(member(&chain).name, "vega");
     }
@@ -1126,9 +1195,11 @@ mod tests {
     fn an_invite_without_a_name_skips_names_taken_or_promised() {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
-        issuer.invite(spec("mac"), addr(), 0).unwrap();
-        let open = issuer.invite(spec(""), addr(), 0).unwrap();
-        let chain = issuer.redeem(node(), &open.secret, Some("mac"), 0).unwrap();
+        issuer.invite(spec("mac"), addr(), &[], 0).unwrap();
+        let open = issuer.invite(spec(""), addr(), &[], 0).unwrap();
+        let chain = issuer
+            .redeem(node(), &open.secret, Some("mac"), &[], 0)
+            .unwrap();
         assert_eq!(member(&chain).name, "mac-2");
     }
 
@@ -1136,16 +1207,111 @@ mod tests {
     fn a_proposed_name_another_machine_holds_gets_a_number() {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
-        let invite = issuer.invite(spec(""), addr(), cert::now()).unwrap();
+        let invite = issuer.invite(spec(""), addr(), &[], cert::now()).unwrap();
         let join = Request::Join {
             network: issuer.network(),
             secret: invite.secret,
             name: Some("Home".into()),
         };
+        let home = Identity::from(&spec("home").member);
         let chain = issuer
-            .answer(node(), join, None, |name| name == "home")
+            .answer(node(), join, None, &[(node(), home)])
             .unwrap();
         assert_eq!(member(&chain).name, "home-2");
+    }
+
+    fn spec_at(name: &str, ipv4: [u8; 4]) -> InviteSpec {
+        let mut spec = spec(name);
+        spec.member.ipv4 = Some(ipv4.into());
+        spec
+    }
+
+    #[test]
+    fn a_machine_gets_a_new_address_and_keeps_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let vega = node();
+        let invite = issuer
+            .invite(spec_at("vega", [100, 64, 0, 2]), addr(), &[], 0)
+            .unwrap();
+        issuer.redeem(vega, &invite.secret, None, &[], 0).unwrap();
+
+        let invite = issuer
+            .invite(spec_at("", [100, 64, 0, 3]), addr(), &[], 0)
+            .unwrap();
+        // Its host name isn't what it's called in the network.
+        let chain = issuer
+            .redeem(vega, &invite.secret, Some("localhost"), &[], 0)
+            .unwrap();
+        assert_eq!(member(&chain).name, "vega");
+        let renewed = issuer.renew(vega, &chain, None, 20 * DAY).unwrap();
+        assert_eq!(member(&renewed).ipv4, Some([100, 64, 0, 3].into()));
+        assert!(issuer.revocations().is_none());
+
+        // The old address is free again.
+        issuer
+            .invite(spec_at("mac", [100, 64, 0, 2]), addr(), &[], 0)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_address_another_machine_has_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let ip = [100, 64, 0, 2];
+        let vega = node();
+        let invite = issuer.invite(spec_at("vega", ip), addr(), &[], 0).unwrap();
+        issuer.redeem(vega, &invite.secret, None, &[], 0).unwrap();
+        let err = issuer
+            .invite(spec_at("mac", ip), addr(), &[], 0)
+            .unwrap_err();
+        assert!(err.to_string().contains("vega has 100.64.0.2"), "{err}");
+
+        // Nobody knows who joins with an open name, so it's refused then, and the invite
+        // still works for the machine that has the address.
+        let invite = issuer.invite(spec_at("", ip), addr(), &[], 0).unwrap();
+        let err = issuer
+            .redeem(node(), &invite.secret, Some("mac"), &[], 0)
+            .unwrap_err();
+        assert!(err.to_string().contains("vega has 100.64.0.2"), "{err}");
+        issuer
+            .redeem(vega, &invite.secret, Some("vega"), &[], 0)
+            .unwrap();
+
+        // Moving the name moves the address with it.
+        let replace = InviteSpec {
+            replace: true,
+            ..spec_at("vega", ip)
+        };
+        let invite = issuer.invite(replace, addr(), &[], 0).unwrap();
+        issuer.redeem(node(), &invite.secret, None, &[], 0).unwrap();
+
+        // A certificate that ran out holds nothing.
+        issuer
+            .invite(spec_at("mac", ip), addr(), &[], 31 * DAY)
+            .unwrap();
+    }
+
+    #[test]
+    fn addresses_from_other_issuers_count_before_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let vega = node();
+        let invite = issuer
+            .invite(spec_at("vega", [100, 64, 0, 2]), addr(), &[], 0)
+            .unwrap();
+        issuer.redeem(vega, &invite.secret, None, &[], 0).unwrap();
+
+        // Another issuer moved vega.
+        let moved = Identity::from(&spec_at("vega", [100, 64, 0, 3]).member);
+        let members = [(vega, moved)];
+        let err = issuer
+            .invite(spec_at("mac", [100, 64, 0, 3]), addr(), &members, 0)
+            .unwrap_err();
+        assert!(err.to_string().contains("vega has 100.64.0.3"), "{err}");
+        issuer
+            .invite(spec_at("mac", [100, 64, 0, 2]), addr(), &members, 0)
+            .unwrap();
     }
 
     #[test]
@@ -1153,12 +1319,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
         let n = node();
-        let invite = issuer.invite(spec(""), addr(), 0).unwrap();
-        let chain = issuer.redeem(n, &invite.secret, None, 0).unwrap();
+        let invite = issuer.invite(spec(""), addr(), &[], 0).unwrap();
+        let chain = issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
         assert_eq!(member(&chain).name, n.fmt_short().to_string());
-        let invite = issuer.invite(spec(""), addr(), 0).unwrap();
+        let invite = issuer.invite(spec(""), addr(), &[], 0).unwrap();
         let chain = issuer
-            .redeem(node(), &invite.secret, Some("..."), 0)
+            .redeem(node(), &invite.secret, Some("..."), &[], 0)
             .unwrap();
         assert_ne!(member(&chain).name, "");
     }
@@ -1171,7 +1337,7 @@ mod tests {
             replace: true,
             ..spec("")
         };
-        assert!(issuer.invite(open, addr(), 0).is_err());
+        assert!(issuer.invite(open, addr(), &[], 0).is_err());
     }
 
     #[test]
@@ -1213,11 +1379,11 @@ mod tests {
     fn redeem_signs_the_invited_claims_once() {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
-        let invite = issuer.invite(spec("build-01"), addr(), 1_000).unwrap();
+        let invite = issuer.invite(spec("build-01"), addr(), &[], 1_000).unwrap();
         assert_eq!(invite.expires, 1_000 + 3_600);
 
         let n = node();
-        let chain = issuer.redeem(n, &invite.secret, None, 1_100).unwrap();
+        let chain = issuer.redeem(n, &invite.secret, None, &[], 1_100).unwrap();
         let body = &chain.member.body;
         assert_eq!(body.subject, n);
         assert_eq!(body.not_after - body.not_before, 30 * DAY);
@@ -1232,7 +1398,7 @@ mod tests {
             .unwrap();
 
         let again = issuer
-            .redeem(node(), &invite.secret, None, 1_200)
+            .redeem(node(), &invite.secret, None, &[], 1_200)
             .unwrap_err();
         assert!(again.to_string().contains("unknown"), "{again}");
     }
@@ -1241,9 +1407,9 @@ mod tests {
     fn retagging_changes_the_record_and_signs_a_new_certificate() {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
-        let invite = issuer.invite(spec("web1"), addr(), 0).unwrap();
+        let invite = issuer.invite(spec("web1"), addr(), &[], 0).unwrap();
         let n = node();
-        let first = issuer.redeem(n, &invite.secret, None, 0).unwrap();
+        let first = issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
 
         let retagged = issuer
             .retag("web1", vec!["storage".into(), "prod".into()], 100)
@@ -1275,8 +1441,8 @@ mod tests {
         let err = issuer.retag("nobody", vec![], 0).unwrap_err();
         assert!(err.to_string().contains("isn't on record"), "{err}");
 
-        let invite = issuer.invite(spec("web1"), addr(), 0).unwrap();
-        issuer.redeem(node(), &invite.secret, None, 0).unwrap();
+        let invite = issuer.invite(spec("web1"), addr(), &[], 0).unwrap();
+        issuer.redeem(node(), &invite.secret, None, &[], 0).unwrap();
         let err = issuer.retag("web1", vec!["admin".into()], 0).unwrap_err();
         assert!(format!("{err:#}").contains("limits"), "{err:#}");
         // A refused retag leaves the record alone.
@@ -1290,33 +1456,33 @@ mod tests {
     fn expired_or_unknown_invites_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
-        let invite = issuer.invite(spec("a"), addr(), 1_000).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), &[], 1_000).unwrap();
         assert!(
             issuer
-                .redeem(node(), &invite.secret, None, 1_000 + 3_601)
+                .redeem(node(), &invite.secret, None, &[], 1_000 + 3_601)
                 .is_err()
         );
-        assert!(issuer.redeem(node(), &[0; 32], None, 1_000).is_err());
+        assert!(issuer.redeem(node(), &[0; 32], None, &[], 1_000).is_err());
     }
 
     #[test]
     fn names_are_unique_unless_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
-        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), &[], 0).unwrap();
         // A second open invite for the same name.
-        assert!(issuer.invite(spec("a"), addr(), 0).is_err());
+        assert!(issuer.invite(spec("a"), addr(), &[], 0).is_err());
         let first = node();
-        issuer.redeem(first, &invite.secret, None, 0).unwrap();
+        issuer.redeem(first, &invite.secret, None, &[], 0).unwrap();
         // The name is now taken.
-        let err = issuer.invite(spec("a"), addr(), 0).unwrap_err();
+        let err = issuer.invite(spec("a"), addr(), &[], 0).unwrap_err();
         assert!(err.to_string().contains("--replace"), "{err}");
 
         let mut replace = spec("a");
         replace.replace = true;
-        let invite = issuer.invite(replace, addr(), 0).unwrap();
+        let invite = issuer.invite(replace, addr(), &[], 0).unwrap();
         let second = node();
-        issuer.redeem(second, &invite.secret, None, 0).unwrap();
+        issuer.redeem(second, &invite.secret, None, &[], 0).unwrap();
         assert_eq!(issuer.peers(), [peer("a", second)]);
     }
 
@@ -1325,10 +1491,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
         let n = node();
-        let invite = issuer.invite(spec("old"), addr(), 0).unwrap();
-        issuer.redeem(n, &invite.secret, None, 0).unwrap();
-        let invite = issuer.invite(spec("new"), addr(), 0).unwrap();
-        issuer.redeem(n, &invite.secret, None, 0).unwrap();
+        let invite = issuer.invite(spec("old"), addr(), &[], 0).unwrap();
+        issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
+        let invite = issuer.invite(spec("new"), addr(), &[], 0).unwrap();
+        issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
         assert_eq!(issuer.peers(), [peer("new", n)]);
     }
 
@@ -1337,8 +1503,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
         let n = node();
-        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
-        let first = issuer.redeem(n, &invite.secret, None, 0).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), &[], 0).unwrap();
+        let first = issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
 
         let renewed = issuer.renew(n, &first, None, 20 * DAY).unwrap();
         let body = &renewed.member.body;
@@ -1352,8 +1518,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
         let n = node();
-        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
-        let first = issuer.redeem(n, &invite.secret, None, 0).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), &[], 0).unwrap();
+        let first = issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
 
         let expired = issuer.renew(n, &first, None, 31 * DAY).unwrap_err();
         assert!(expired.to_string().contains("expired"), "{expired}");
@@ -1362,8 +1528,10 @@ mod tests {
 
         let mut replace = spec("a");
         replace.replace = true;
-        let invite = issuer.invite(replace, addr(), DAY).unwrap();
-        issuer.redeem(node(), &invite.secret, None, DAY).unwrap();
+        let invite = issuer.invite(replace, addr(), &[], DAY).unwrap();
+        issuer
+            .redeem(node(), &invite.secret, None, &[], DAY)
+            .unwrap();
         let replaced = issuer.renew(n, &first, None, 2 * DAY).unwrap_err();
         assert!(replaced.to_string().contains("revoked"), "{replaced}");
         let list = issuer.revocations().unwrap();
@@ -1375,8 +1543,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
         let n = node();
-        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
-        let first = issuer.redeem(n, &invite.secret, None, 0).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), &[], 0).unwrap();
+        let first = issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
         assert!(issuer.revocations().is_none());
 
         assert_eq!(issuer.revoke("a", DAY).unwrap(), n);
@@ -1393,7 +1561,7 @@ mod tests {
         assert!(issuer.peers().is_empty());
         assert!(issuer.revoke("a", DAY).is_err());
         // The name is free again.
-        issuer.invite(spec("a"), addr(), DAY).unwrap();
+        issuer.invite(spec("a"), addr(), &[], DAY).unwrap();
     }
 
     #[test]
@@ -1402,8 +1570,8 @@ mod tests {
         let key = SecretKey::generate();
         let (n, m) = (node(), node());
         let before = Issuer::open(key.clone(), dir.path().join("issuer")).unwrap();
-        let invite = before.invite(spec("a"), addr(), 0).unwrap();
-        before.redeem(n, &invite.secret, None, 0).unwrap();
+        let invite = before.invite(spec("a"), addr(), &[], 0).unwrap();
+        before.redeem(n, &invite.secret, None, &[], 0).unwrap();
         before.revoke("a", DAY).unwrap();
         let mut held = Revocations::new(before.network());
         held.update(before.revocations().unwrap()).unwrap();
@@ -1436,8 +1604,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
         let n = node();
-        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
-        issuer.redeem(n, &invite.secret, None, 0).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), &[], 0).unwrap();
+        issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
         assert_eq!(issuer.revoke(&n.to_string(), 0).unwrap(), n);
     }
 
@@ -1446,19 +1614,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
         let (n, m) = (node(), node());
-        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
-        issuer.redeem(n, &invite.secret, None, 0).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), &[], 0).unwrap();
+        issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
         issuer.revoke("a", 0).unwrap();
-        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
-        issuer.redeem(n, &invite.secret, None, 0).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), &[], 0).unwrap();
+        issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
         let list = issuer.revocations().unwrap();
         assert_eq!(list.body.serial, 2);
         assert!(list.body.entries.is_empty());
 
         // A revoked key stays on the list however long ago it was: another issuer's
         // certificate for it, like a ten year issuer certificate, may still be around.
-        let invite = issuer.invite(spec("b"), addr(), 0).unwrap();
-        issuer.redeem(m, &invite.secret, None, 0).unwrap();
+        let invite = issuer.invite(spec("b"), addr(), &[], 0).unwrap();
+        issuer.redeem(m, &invite.secret, None, &[], 0).unwrap();
         issuer.revoke("b", 0).unwrap();
         let c = node();
         issuer.revoke(&c.to_string(), 5 * 365 * DAY).unwrap();
@@ -1504,8 +1672,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let issuer = delegated(&dir);
         let n = node();
-        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
-        let chain = issuer.redeem(n, &invite.secret, None, 0).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), &[], 0).unwrap();
+        let chain = issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
         assert!(chain.issuer.is_some());
         assert_eq!(lifetime(&chain), 7 * DAY, "capped at the issuer's limit");
         let network = issuer.network();
@@ -1521,8 +1689,8 @@ mod tests {
         let (dir, root) = (tempfile::tempdir().unwrap(), SecretKey::generate());
         let issuer = delegated_by(&dir, &root);
         let n = node();
-        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
-        let chain = issuer.redeem(n, &invite.secret, None, 0).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), &[], 0).unwrap();
+        let chain = issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
         let body = RevocationBody {
             network: issuer.network(),
             serial: 1,
@@ -1539,7 +1707,7 @@ mod tests {
         let issuer = delegated(&dir);
         let mut admin = spec("a");
         admin.member.tags = vec!["admin".into()];
-        let err = issuer.invite(admin, addr(), 0).unwrap_err();
+        let err = issuer.invite(admin, addr(), &[], 0).unwrap_err();
         assert!(format!("{err:#}").contains("tag admin"), "{err:#}");
     }
 
@@ -1712,8 +1880,8 @@ mod tests {
         let other = Issuer::delegated(key, cert, delegated_dir.path().join("issuer"), 0).unwrap();
 
         let n = node();
-        let invite = other.invite(spec("a"), addr(), 0).unwrap();
-        let chain = other.redeem(n, &invite.secret, None, 0).unwrap();
+        let invite = other.invite(spec("a"), addr(), &[], 0).unwrap();
+        let chain = other.redeem(n, &invite.secret, None, &[], 0).unwrap();
         let err = root.renew(n, &chain, None, 60).unwrap_err();
         assert!(
             err.to_string().contains("only renews certificates it"),
@@ -1754,8 +1922,11 @@ mod tests {
             let mut spec = spec(name);
             spec.member.tags = tags.iter().map(|t| t.to_string()).collect();
             let node = node();
-            let invite = root.invite(spec, addr(), 0).unwrap();
-            (node, root.redeem(node, &invite.secret, None, 0).unwrap())
+            let invite = root.invite(spec, addr(), &[], 0).unwrap();
+            (
+                node,
+                root.redeem(node, &invite.secret, None, &[], 0).unwrap(),
+            )
         };
 
         let (server, chain) = signed_by_root("a", &["server"]);
@@ -1792,17 +1963,17 @@ mod tests {
     fn delegated_issuer_moves_names_but_cannot_revoke() {
         let dir = tempfile::tempdir().unwrap();
         let issuer = delegated(&dir);
-        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), &[], 0).unwrap();
         let old = node();
-        issuer.redeem(old, &invite.secret, None, 0).unwrap();
+        issuer.redeem(old, &invite.secret, None, &[], 0).unwrap();
         let err = issuer.revoke("a", 0).unwrap_err();
         assert!(err.to_string().contains("network key"), "{err}");
 
         let mut replace = spec("a");
         replace.replace = true;
-        let invite = issuer.invite(replace, addr(), 0).unwrap();
+        let invite = issuer.invite(replace, addr(), &[], 0).unwrap();
         let new = node();
-        issuer.redeem(new, &invite.secret, None, 0).unwrap();
+        issuer.redeem(new, &invite.secret, None, &[], 0).unwrap();
         assert_eq!(issuer.peers(), [peer("a", new)]);
         assert!(issuer.revocations().is_none());
     }
@@ -1842,10 +2013,10 @@ mod tests {
         let path = dir.path().join("issuer");
         let invite = {
             let issuer = Issuer::open(key.clone(), path.clone()).unwrap();
-            issuer.invite(spec("a"), addr(), 0).unwrap()
+            issuer.invite(spec("a"), addr(), &[], 0).unwrap()
         };
         let issuer = Issuer::open(key, path).unwrap();
-        issuer.redeem(node(), &invite.secret, None, 0).unwrap();
+        issuer.redeem(node(), &invite.secret, None, &[], 0).unwrap();
         assert_eq!(issuer.peers().len(), 1);
     }
 
@@ -1853,8 +2024,10 @@ mod tests {
     fn renew_at_is_two_thirds_in() {
         let dir = tempfile::tempdir().unwrap();
         let issuer = issuer(&dir);
-        let invite = issuer.invite(spec("a"), addr(), 0).unwrap();
-        let chain = issuer.redeem(node(), &invite.secret, None, 300).unwrap();
+        let invite = issuer.invite(spec("a"), addr(), &[], 0).unwrap();
+        let chain = issuer
+            .redeem(node(), &invite.secret, None, &[], 300)
+            .unwrap();
         assert_eq!(renew_at(&chain), 300 + 20 * DAY);
     }
 
@@ -1875,7 +2048,7 @@ mod tests {
         let invite = service
             .get()
             .unwrap()
-            .invite(spec("a"), loopback_addr(&server), cert::now())
+            .invite(spec("a"), loopback_addr(&server), &[], cert::now())
             .unwrap();
 
         let client = bind().await;

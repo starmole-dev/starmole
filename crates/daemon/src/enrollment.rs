@@ -80,7 +80,8 @@ impl Inner {
             .issuer
             .get()
             .context("this node isn't an issuer: it needs [network] id and issuer.cert")?;
-        issuer.invite(spec, self.endpoint.addr(), cert::now())
+        let members = self.membership.identities();
+        issuer.invite(spec, self.endpoint.addr(), &members, cert::now())
     }
 
     /// Retags a member through this node's issuer. Its new certificate goes to the others

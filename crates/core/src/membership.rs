@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use crate::cert::{self, CertError, RevocationList, Revocations};
 use crate::config::AllowRule;
 use crate::framing::{read_frame, write_frame};
-use crate::identity::{Credential, Source, Trust};
+use crate::identity::{Credential, Identity, Source, Trust};
 use crate::keyfile;
 use crate::network::NetworkId;
 use crate::network_policy::NetworkPolicy;
@@ -456,10 +456,9 @@ impl Membership {
         Some((state.network, state.own.clone()?))
     }
 
-    /// Whether a machine other than `but` holds a valid certificate named `name`, this one
-    /// included.
-    pub fn holds_name(&self, name: &str, but: EndpointId) -> bool {
-        self.0.certs.name_taken(name, but, crate::cert::now())
+    /// Machines with a valid certificate, this one included, and what it says about them.
+    pub fn identities(&self) -> Vec<(EndpointId, Identity)> {
+        self.0.certs.members_and_own(cert::now())
     }
 
     /// The newest revocation list this node has.

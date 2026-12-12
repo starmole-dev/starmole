@@ -393,6 +393,16 @@ impl CertCache {
             .collect()
     }
 
+    /// [`CertCache::members`], and this node when its own credential is valid.
+    pub fn members_and_own(&self, now: u64) -> Vec<(EndpointId, Identity)> {
+        let own = self
+            .own()
+            .as_ref()
+            .filter(|(_, h)| h.valid_at(now))
+            .map(|(node, h)| (*node, h.verified.identity.clone()));
+        self.members(now).into_iter().chain(own).collect()
+    }
+
     /// Notified with a new version whenever credentials are added, replaced or dropped.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()

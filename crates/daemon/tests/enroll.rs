@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use common::{Net, Node, Setup, admin, exec_on, introduce, restart, spawn, why_refused};
 use starmole::ipc::{Request, Response};
-use starmole_core::cert::{Chain, Member};
+use starmole_core::cert::{Chain, Claims, Member};
 use starmole_core::config::Config;
 use starmole_core::enroll::InviteSpec;
 
@@ -366,4 +366,53 @@ async fn an_invite_without_a_name_takes_the_host_name_and_a_number_when_it_is_ta
     let token = invite(&home, spec("", 86_400)).await;
     let name = joined(join(&second, &token).await.unwrap());
     assert_eq!(name, format!("{host}-2"));
+}
+
+#[tokio::test]
+async fn a_member_is_invited_again_with_a_new_address() {
+    let net = Net::new();
+    let home = home(&net, 3_600).await;
+    let at = |name: &str, host: u8| {
+        let mut spec = spec(name, 86_400);
+        spec.member.ipv4 = Some([100, 64, 0, host].into());
+        spec
+    };
+    let (vega, mac) = (spawn(Setup::default()).await, spawn(Setup::default()).await);
+    let token = invite(&home, at("vega", 2)).await;
+    join(&vega, &token).await.unwrap();
+
+    let err = home
+        .request(&Request::Invite(at("vega", 3)))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("leave --name out"), "{err}");
+    let err = home
+        .request(&Request::Invite(at("mac", 2)))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("vega has 100.64.0.2"), "{err}");
+
+    let token = invite(&home, at("", 3)).await;
+    assert_eq!(
+        join(&vega, &token).await.unwrap(),
+        Response::Joined {
+            network: net.id,
+            name: "vega".into()
+        }
+    );
+    let chain = Chain::from_text(cert_text(&vega).trim()).unwrap();
+    let Claims::Member(member) = chain.member.body.claims else {
+        panic!("not a member cert");
+    };
+    assert_eq!(member.ipv4, Some([100, 64, 0, 3].into()));
+
+    // Home knows of the move, so the old address can go to another machine.
+    let token = eventually("the old address to be free", async || {
+        match home.request(&Request::Invite(at("mac", 2))).await {
+            Ok(Response::Invite(token)) => Some(token),
+            _ => None,
+        }
+    })
+    .await;
+    join(&mac, &token).await.unwrap();
 }

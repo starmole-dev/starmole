@@ -282,7 +282,8 @@ Machines only know each other's IPv4 addresses from their certificates, so for I
 two machines, both need `--ipv4` in their certificates (or `ipv4` in `[tun]` plus a
 `[[peer]]` entry on the other side). IPv6 works without it.
 Give each machine its own address: one that two machines claim, or that is this machine's own,
-isn't routed to anyone until only one holds it, and the daemon logs `ipv4 claimed twice`.
+isn't routed to anyone until only one holds it, and the daemon logs `ipv4 claimed twice`. To
+change one, see [Giving a machine a new address](#giving-a-machine-a-new-address).
 
 To reach a LAN behind a machine, list it in that machine's `[expose] routes`, put it in its
 certificate with `--route 192.168.1.0/24` (on `starmole net sign` or `invite`), and turn on
@@ -528,6 +529,54 @@ once someone has looked at it.
 
 A laptop that signed in at an auth service loses its sign-in when retagged, since the new
 certificate replaces that one. Its user signs in again.
+
+## Giving a machine a new address
+
+To change a machine's IPv4 address on the tun device, invite it again with the new one. First
+see what its certificate says now, on vega:
+
+```bash
+starmole cert show
+```
+
+The new certificate replaces all of it, so repeat the tags, user, groups and routes you want
+to keep. On the machine that invited it:
+
+```bash
+starmole invite --tags server --ipv4 100.64.0.7
+```
+
+And on vega, with the token that printed:
+
+```console
+$ starmole join starmole1:7c19e0b3d2...
+joined network 9a41c7f2b0... as vega
+```
+
+There's no `--name` in that invite. A machine is its key, and vega joins with the key it
+already has, so home sees which machine it is and lets it keep its name. The name, the
+IPv6 address and every rule that matches them stay as they were. With `--name vega` home
+refuses, since it can't tell whether you mean the same machine or a new one. Don't add
+`--replace` to get past that: it's for giving the name to a different machine, and it
+revokes the key of the one that has it.
+
+Vega's daemon installs the certificate and brings the tun device up again with the new
+address, which interrupts connections through it for a moment. The other machines learn the
+new certificate within seconds and change their routes. Home notes the new address too, so
+renewals keep it. Signing a certificate by hand with `starmole net sign` doesn't change what
+home has on record, so the next renewal would bring the old address back.
+
+If `[tun] ipv4` is set in vega's `config.toml`, that's the address vega uses, whatever its
+certificate says. Remove it first.
+
+The same steps change a machine's user, groups or routes. For tags alone, `starmole retag`
+is quicker.
+
+Home won't give out an address another machine has. An invite with a name is refused right
+away. One without a name is refused when a machine joins with it, unless it's the machine
+that has the address, and the invite can still be used after that. The address is free again
+once the machine that had it moves, is revoked, or its certificate runs out. Certificates
+signed with `starmole net sign` aren't checked.
 
 ## Removing a machine
 

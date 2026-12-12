@@ -160,6 +160,10 @@ an expiry. The issuer keeps the secret's hash together with the name and tags it
 checks it, signs a certificate for the key that connected, and forgets the secret. The private key
 of the new machine never moves, and the token can't be edited to ask for more.
 
+A machine that's already in the network can join again, for example to [change its
+address](setup.md#giving-a-machine-a-new-address). The issuer recognizes its key, keeps its
+name if the invite doesn't give one, and puts the new claims on record in place of the old.
+
 Renewal uses the same protocol: a machine with a valid certificate asks its issuer for a
 new one at two thirds of the lifetime, and gets the claims on record for its name. An
 expired certificate can't be renewed; that machine needs a new invite. An issuer only
