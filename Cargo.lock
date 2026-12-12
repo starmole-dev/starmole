@@ -3703,7 +3703,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "starmole"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3725,7 +3725,7 @@ dependencies = [
 
 [[package]]
 name = "starmole-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3746,7 +3746,7 @@ dependencies = [
 
 [[package]]
 name = "starmole-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3776,7 +3776,7 @@ dependencies = [
 
 [[package]]
 name = "starmole-oidc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3791,7 +3791,7 @@ dependencies = [
 
 [[package]]
 name = "starmole-proto-fwd"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "iroh",
@@ -3804,7 +3804,7 @@ dependencies = [
 
 [[package]]
 name = "starmole-proto-shell"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -3820,7 +3820,7 @@ dependencies = [
 
 [[package]]
 name = "starmole-proto-tun"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3838,7 +3838,7 @@ dependencies = [
 
 [[package]]
 name = "starmole-verify-ssh"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "serde",
