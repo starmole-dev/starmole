@@ -58,7 +58,7 @@
     </div>
     <ul class="trust">
       <li><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0F3D44" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>No ports to open</li>
-      <li><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0F3D44" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>Encrypted end to end</li>
+      <li><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0F3D44" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>Post-quantum encryption, end to end</li>
       <li><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0F3D44" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>Relays you can run yourself</li>
       <li><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0F3D44" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>Apache-2.0</li>
     </ul>
@@ -193,7 +193,7 @@ joined network 9a41c7f2b0... as vega</pre>
       </div>
       <dl class="spec">
         <dt>Transport</dt><dd>QUIC via iroh, with hole punching and relay fallback</dd>
-        <dt>Encryption</dt><dd>TLS 1.3 bound to node keys, X25519 key exchange; hybrid post-quantum key exchange once iroh ships it</dd>
+        <dt>Encryption</dt><dd>TLS 1.3 bound to node keys, with the hybrid post-quantum key exchange X25519MLKEM768; peers without it are refused</dd>
         <dt>Identity</dt><dd>An Ed25519 key per machine; the public key is its address</dd>
         <dt>Membership</dt><dd>Certificates signed by your network key or an issuer it limits, or OpenSSH certificates from your CA</dd>
         <dt>Sign-in</dt><dd>An auth service with verifiers for SSH certificates, OpenID Connect (device flow) or a program of your own</dd>

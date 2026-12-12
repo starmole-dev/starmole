@@ -286,7 +286,8 @@ each other, and see who talks to whom.
 Connections between machines use a post-quantum key exchange (X25519MLKEM768), and a machine
 refuses a peer that doesn't offer it. So someone recording traffic today can't decrypt it once
 quantum computers can break plain X25519. Node keys and certificates still use Ed25519
-signatures. Breaking those needs a quantum computer at the time of the attack, not later.
+signatures, as ssh and TLS do today. A quantum computer that breaks those could pose as a
+machine or forge a certificate while it runs, but it can't reach back into traffic already sent.
 
 When n0's relays and lookup service are unreachable, connections that are up keep going,
 peers with `addrs` in config.toml still connect directly, and certificates, revocations and
