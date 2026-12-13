@@ -783,7 +783,9 @@ signing in on a laptop called vega makes it `vega.alice`, so two people's `mac` 
 The part of the user before any `@` is used. When another machine has the name it gets a
 number (`vega.alice-2`), and when `--names` doesn't allow it, or the machine sent no host
 name, it's named by its short id instead.
-A certificate from a sign-in isn't renewed. When it runs out, `starmole login` again.
+A certificate from a sign-in isn't renewed, so run `starmole login` again before it runs out. Once
+it has, the auth service no longer goes by what it said: the machine is named as a new one, and
+loses the tags, IPv4 address and routes it had.
 
 Running `net auth add` again for the same machine, to change its limits or extend it, revokes
 its old issuer certificate. Certificates signed under that one stop working, and people sign
@@ -1030,6 +1032,11 @@ Since starmole 0.3.0, machines only talk to each other with a post-quantum key e
 computer. Older releases don't offer it, and a machine on 0.3.0 refuses them: the newer one
 logs `refused a connection without post-quantum key exchange`, and the older one can't connect.
 Upgrade every machine to 0.3.0 together, or at least before you need them to reach each other.
+
+After upgrading to 0.3.1, restart the daemon before using `starmole` on that machine: the two only
+talk to each other when they're from the same side of this release. Machines on 0.3.0 and 0.3.1
+reach each other, but a revocation or a new machine can take minutes to get around until all of
+them are on 0.3.1.
 
 Upgrade one machine first and check it still reaches the others before doing the rest.
 
