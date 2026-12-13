@@ -116,8 +116,9 @@ to, and turn away connections from machines whose certificate they haven't seen,
 stranger learns nothing.
 
 Members also keep each other up to date over `starmole/certsync/6`: every few minutes each
-daemon syncs with a few other members. It first sends a hash of everything it knows (all
-certificates and the revocation list). If the other side has the same hash, that's it,
+daemon syncs with the next member that's up, in the order of their node ids, and with two
+random ones. It first sends a hash of everything it knows (all certificates and the
+revocation list). If the other side has the same hash, that's it,
 which is what happens most rounds. Otherwise each side sends its revocation list first, so
 a revocation spreads even when the rest doesn't get through, then a short fingerprint of
 every certificate it holds, and then only the certificates the other side lacks, up to
@@ -126,9 +127,10 @@ talked to, and keeps knowing them across restarts, since it saves what it learne
 `~/.config/starmole/peers`. A machine that knows no other members yet, such as a fresh one
 or one that lost that file, syncs with its issuer (`[network] issuer`) first. Every member
 does the same, so the issuer soon knows everyone. Whenever a machine learns about a new
-member it syncs again right away, so a new machine reaches everyone in seconds. If nobody
-answers, as when a laptop starts before its network is up, it tries again after a second,
-then two, and so on up to a minute.
+member or a revocation it syncs again right away, so news gets around to everyone in seconds, or
+a bit slower when many machines are off. If nobody answers, as when a laptop
+starts before its network is up, it tries again after a second, then two, and so on up to a
+minute.
 
 When a sync brings a newer certificate for a machine, it replaces the one held only if the
 same issuer or the network key signed it. Otherwise a delegated issuer could sign a fresh

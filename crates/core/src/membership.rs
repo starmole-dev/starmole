@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use iroh::{Endpoint, EndpointId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::cert::{self, CertError, RevocationList, Revocations};
 use crate::config::AllowRule;
@@ -60,8 +60,10 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(300);
 /// Wait before the first retry when nobody could be synced with, as on a machine that
 /// started before its network was up. Doubles on each failure, up to [`BACKOFF`].
 const FIRST_RETRY: Duration = Duration::from_secs(1);
-/// Members synced with per round.
-const SYNC_FANOUT: usize = 3;
+/// Members picked at random per round, besides the next one, see [`Membership::sync_round`].
+const SYNC_RANDOM: usize = 2;
+/// Members tried per round to find the next one that's up.
+const MAX_NEXT: usize = 31;
 /// Credentials taken from one sync, or loaded from disk; a peer sending more is cut off.
 const MAX_CREDENTIALS: usize = 16_384;
 /// Limit for a whole sync once both sides know they differ.
@@ -245,8 +247,6 @@ struct Inner {
     introduced: Mutex<HashSet<EndpointId>>,
     /// Cert cache version last saved.
     saved: AtomicU64,
-    /// Where the next sync round starts in the sorted member list.
-    next: AtomicUsize,
     /// The node that renews this one's certificate, from `[network] issuer`. It knows every
     /// member, so rounds include it until its own certificate is known.
     issuer: Mutex<Option<EndpointId>>,
@@ -327,7 +327,6 @@ impl Membership {
             failed: Mutex::default(),
             introduced: Mutex::default(),
             saved: AtomicU64::new(0),
-            next: AtomicUsize::new(0),
             issuer: Mutex::default(),
             sync_now: Arc::default(),
             follow: AtomicBool::new(true),
@@ -722,6 +721,10 @@ impl Membership {
         let _ = tokio::time::timeout(limit, self.sync_round()).await;
     }
 
+    /// Syncs with the next member that's up, in the order of their ids and starting over
+    /// after the last, and with a few random ones. Everyone who learns something does, so
+    /// news gets to most machines fast through the random ones, and to the rest in order.
+    ///
     /// Returns whether to try again soon: there was someone to sync with, but nobody
     /// could be reached.
     async fn sync_round(&self) -> bool {
@@ -742,19 +745,49 @@ impl Membership {
             .collect();
         let issuer = *self.0.issuer.lock().expect("membership lock poisoned");
         let issuer = issuer.filter(|i| *i != me && !members.contains(i));
-        members.sort();
-        let start = self.0.next.fetch_add(SYNC_FANOUT, Ordering::Relaxed);
-        let picked =
-            (0..SYNC_FANOUT.min(members.len())).map(|i| members[(start + i) % members.len()]);
-        let mut reached = false;
-        for peer in issuer.into_iter().chain(picked) {
-            match self.sync_with(peer).await {
-                Ok(_) => reached = true,
-                Err(e) => tracing::debug!(peer = %peer.fmt_short(), "sync failed: {e:#}"),
-            }
-        }
+        members.sort_unstable();
+        let after_me = members.partition_point(|peer| *peer < me);
+        members.rotate_left(after_me);
+
+        let issuer_reached = self.sync_with_any(issuer.as_slice()).await;
+        let random = pick_random(members.get(1..).unwrap_or_default(), SYNC_RANDOM);
+        let (next, others) =
+            tokio::join!(self.sync_with_next(&members), self.sync_with_any(&random));
+        let reached = issuer_reached || next || others;
         let tried = issuer.is_some() || !members.is_empty();
         tried && !reached
+    }
+
+    /// Syncs with the first of `members` that's up. Tries twice as many at once each time
+    /// nobody answers, as many machines may be off. Returns whether anyone did.
+    async fn sync_with_next(&self, members: &[EndpointId]) -> bool {
+        let mut rest = &members[..members.len().min(MAX_NEXT)];
+        let mut at_once = 1;
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(at_once.min(rest.len()));
+            if self.sync_with_any(now).await {
+                return true;
+            }
+            rest = later;
+            at_once *= 2;
+        }
+        false
+    }
+
+    /// Syncs with all of `peers` at once. Returns whether that worked with any.
+    async fn sync_with_any(&self, peers: &[EndpointId]) -> bool {
+        let mut syncs = JoinSet::new();
+        for &peer in peers {
+            let membership = self.clone();
+            syncs.spawn(async move {
+                let synced = membership.sync_with(peer).await;
+                if let Err(e) = &synced {
+                    tracing::debug!(peer = %peer.fmt_short(), "sync failed: {e:#}");
+                }
+                synced.is_ok()
+            });
+        }
+        syncs.join_all().await.contains(&true)
     }
 
     /// Everything this node knows, own credential included, if it may share it.
@@ -910,6 +943,27 @@ impl Membership {
             .clear();
     }
 
+    /// Takes the credential `peer` showed for itself, and passes it on now if it's news.
+    fn take_shown(
+        &self,
+        state: &State,
+        peer: &EndpointId,
+        credential: Credential,
+    ) -> Result<(), CertError> {
+        let before = self.certs_version();
+        self.0.certs.insert(
+            credential,
+            Source::Subject,
+            &state.trust(),
+            peer,
+            cert::now(),
+        )?;
+        if self.certs_version() != before {
+            self.sync_soon();
+        }
+        Ok(())
+    }
+
     async fn exchange(&self, peer: EndpointId) -> Result<()> {
         let hello = {
             let state = self.0.state.read().expect("membership lock poisoned");
@@ -937,13 +991,7 @@ impl Membership {
             .as_ref()
             .filter(|s| s.network == network)
             .context("network changed meanwhile")?;
-        self.0.certs.insert(
-            credential,
-            Source::Subject,
-            &state.trust(),
-            &peer,
-            cert::now(),
-        )?;
+        self.take_shown(state, &peer, credential)?;
         // Unless this node got another one meanwhile, which the peer hasn't seen.
         if state.own.as_ref() == Some(&hello.credential) {
             self.lock_introduced().insert(peer);
@@ -977,14 +1025,8 @@ impl Membership {
         if hello.network != state.network {
             return Reply::Refused(refusal(&CertError::WrongNetwork));
         }
-        match self.0.certs.insert(
-            hello.credential,
-            Source::Subject,
-            &state.trust(),
-            &peer,
-            cert::now(),
-        ) {
-            Ok(_) => Reply::Credential(Box::new(own.clone())),
+        match self.take_shown(state, &peer, hello.credential) {
+            Ok(()) => Reply::Credential(Box::new(own.clone())),
             Err(e) => Reply::Refused(refusal(&e)),
         }
     }
@@ -1024,8 +1066,26 @@ impl Membership {
         };
         tokio::time::timeout(SYNC_TIMEOUT, swap)
             .await
-            .context("timed out waiting for sync")?
+            .context("timed out waiting for sync")??;
+        // The asker closes once it knows everything arrived. Returning closes the connection
+        // too, which it would take for a failure if it came first.
+        let _ = tokio::time::timeout(TIMEOUT, conn.closed()).await;
+        Ok(())
     }
+}
+
+/// Up to `count` of `peers`, picked at random.
+fn pick_random(peers: &[EndpointId], count: usize) -> Vec<EndpointId> {
+    let mut peers = peers.to_vec();
+    let count = count.min(peers.len());
+    for i in 0..count {
+        // Without randomness, the order of the ids has to do.
+        let random = getrandom::u64().unwrap_or_default() as usize;
+        let picked = i + random % (peers.len() - i);
+        peers.swap(i, picked);
+    }
+    peers.truncate(count);
+    peers
 }
 
 /// Whether `credential`, passed on by a peer, should replace the certificate this node
