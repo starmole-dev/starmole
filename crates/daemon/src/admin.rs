@@ -2,27 +2,29 @@
 //! sign-in and sign rules. It's signed here, with `network.key` read from disk, and handed to
 //! the daemon on the socket, which spreads it. The daemon never holds the key.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use starmole_core::cert::{self, IssuerLimits};
+use starmole_core::cert::{self, IssuerLimits, RevocationList};
 use starmole_core::config::ConfigDir;
 use starmole_core::enroll::Issuer;
 use starmole_core::network_policy::{NetworkPolicy, SignedRule};
-use starmole_core::{EndpointId, keyfile};
+use starmole_core::{EndpointId, SecretKey, keyfile, membership};
 
 use crate::ipc::{self, Request, Response};
 
 /// Signs with the network key in a config directory, building on the newest revocation list
 /// and policy the daemon at `socket` has.
 pub struct Admin {
-    issuer: Issuer,
+    key: SecretKey,
+    dir: ConfigDir,
     socket: PathBuf,
 }
 
 impl Admin {
-    /// Reads the network key from `dir` and catches up with the daemon at `socket`. For a
-    /// key with a passphrase, use [`Admin::open_with`].
+    /// Reads the network key from `dir`, to sign for the daemon at `socket`. For a key with a
+    /// passphrase, use [`Admin::open_with`].
     pub async fn open(dir: &ConfigDir, socket: &Path) -> Result<Self> {
         Self::open_with(dir, socket, || {
             bail!("the network key needs its passphrase")
@@ -44,17 +46,9 @@ impl Admin {
             )
         })?;
         let key = keyfile::read_with(&path, passphrase)?;
-        let issuer = Issuer::open(key, dir.network_state())?;
-        let Response::Signed {
-            revocations,
-            policy,
-        } = ipc::request(socket, &Request::Signed).await?
-        else {
-            bail!("unexpected response from the daemon");
-        };
-        issuer.catch_up(revocations, policy)?;
         Ok(Self {
-            issuer,
+            key,
+            dir: dir.clone(),
             socket: socket.to_path_buf(),
         })
     }
@@ -63,16 +57,16 @@ impl Admin {
     /// list spreads. Returns its node id.
     pub async fn revoke(&self, peer: &str) -> Result<EndpointId> {
         let node = self.resolve(peer).await?;
-        self.issuer.revoke(&node.to_string(), cert::now())?;
-        self.publish().await?;
-        Ok(node)
+        let revoke = |issuer: &Issuer| issuer.revoke(&node.to_string(), cert::now());
+        // Revoking twice is the same as once, so it can start over on a newer list.
+        self.sign(5, revoke).await
     }
 
     /// Takes a key off the revocation list, by node id: a name means nothing for a machine
     /// that's out. See [`Issuer::unrevoke`].
     pub async fn unrevoke(&self, node: EndpointId) -> Result<()> {
-        self.issuer.unrevoke(node, cert::now())?;
-        self.publish().await
+        self.sign(1, |issuer| issuer.unrevoke(node, cert::now()))
+            .await
     }
 
     /// Makes `peer` an auth service. See [`Issuer::add_auth`].
@@ -84,55 +78,105 @@ impl Admin {
         ttl: u64,
     ) -> Result<NetworkPolicy> {
         let node = self.resolve(peer).await?;
-        let policy = self
-            .issuer
-            .add_auth(node, kinds, limits, ttl, cert::now())?;
-        self.publish().await?;
-        Ok(policy)
+        self.sign(1, |issuer| {
+            issuer.add_auth(node, kinds.clone(), limits.clone(), ttl, cert::now())
+        })
+        .await
     }
 
     /// Stops `peer` being an auth service. See [`Issuer::remove_auth`].
     pub async fn remove_auth(&self, peer: &str) -> Result<NetworkPolicy> {
         let node = self.resolve(peer).await?;
-        let policy = self.issuer.remove_auth(node, cert::now())?;
-        self.publish().await?;
-        Ok(policy)
+        self.sign(1, |issuer| issuer.remove_auth(node, cert::now()))
+            .await
     }
 
     /// Requires sign-in from `from`, or stops. See [`Issuer::require_sign_in`].
     pub async fn require_sign_in(&self, from: Option<u64>) -> Result<NetworkPolicy> {
-        let policy = self.issuer.require_sign_in(from, cert::now())?;
-        self.publish().await?;
-        Ok(policy)
+        self.sign(1, |issuer| issuer.require_sign_in(from, cert::now()))
+            .await
     }
 
     /// Adds a signed rule. See [`Issuer::add_rule`].
     pub async fn add_rule(&self, rule: SignedRule) -> Result<NetworkPolicy> {
-        let policy = self.issuer.add_rule(rule, cert::now())?;
-        self.publish().await?;
-        Ok(policy)
+        self.sign(1, |issuer| issuer.add_rule(rule.clone(), cert::now()))
+            .await
     }
 
     /// Removes the `number`th signed rule. See [`Issuer::remove_rule`].
     pub async fn remove_rule(&self, number: usize) -> Result<NetworkPolicy> {
-        let policy = self.issuer.remove_rule(number, cert::now())?;
-        self.publish().await?;
-        Ok(policy)
+        self.sign(1, |issuer| issuer.remove_rule(number, cert::now()))
+            .await
     }
 
     async fn resolve(&self, peer: &str) -> Result<EndpointId> {
         resolve(&self.socket, peer).await
     }
 
-    async fn publish(&self) -> Result<()> {
-        let request = Request::Publish {
-            revocations: self.issuer.revocations(),
-            policy: self.issuer.policy(),
-        };
-        ipc::request(&self.socket, &request)
-            .await
-            .context("the daemon didn't take what was signed")?;
-        Ok(())
+    /// Runs `sign` on the newest list and policy there are and hands the result to the daemon.
+    /// When the daemon took something newer meanwhile, signed on another machine, starts over
+    /// with that, up to `tries` times in all.
+    async fn sign<T>(&self, tries: usize, sign: impl Fn(&Issuer) -> Result<T>) -> Result<T> {
+        let _lock = self.lock().await?;
+        let issuer = Issuer::open(self.key.clone(), self.dir.network_state())?;
+        let mut newest = self.newest().await?;
+        for _ in 0..tries {
+            let (revocations, policy) = newest.clone();
+            let on = Box::new(membership::signed_digest(
+                revocations.as_ref(),
+                policy.as_ref(),
+            ));
+            issuer.catch_up(revocations, policy)?;
+            let before = issuer.snapshot();
+            let signed = sign(&issuer)?;
+            let request = Request::Publish {
+                on,
+                revocations: issuer.revocations(),
+                policy: issuer.policy(),
+            };
+            let Err(e) = ipc::request(&self.socket, &request).await else {
+                return Ok(signed);
+            };
+            issuer.restore(before)?;
+            let now = self.newest().await?;
+            if now == newest {
+                return Err(e.context("the daemon didn't take what was signed"));
+            }
+            newest = now;
+        }
+        bail!(
+            "another machine signed with the network key at the same time, and what it signed \
+             counts. Check that and run this again"
+        )
+    }
+
+    /// The newest revocation list and policy the daemon has.
+    async fn newest(&self) -> Result<(Option<RevocationList>, Option<NetworkPolicy>)> {
+        match ipc::request(&self.socket, &Request::Signed).await? {
+            Response::Signed {
+                revocations,
+                policy,
+            } => Ok((revocations, policy)),
+            other => bail!("unexpected response: {other:?}"),
+        }
+    }
+
+    /// Waits for other commands signing with this directory, each of which builds on what the
+    /// one before signed. Held until the file returned is dropped.
+    async fn lock(&self) -> Result<File> {
+        let dir = self.dir.path().to_path_buf();
+        let locked = tokio::task::spawn_blocking(move || {
+            let file = File::open(&dir).with_context(|| format!("opening {}", dir.display()))?;
+            // Some network filesystems can't lock. Signing matters more there.
+            if let Err(e) = file.lock() {
+                tracing::warn!(
+                    "can't lock {}: {e}; sign one thing at a time",
+                    dir.display()
+                );
+            }
+            anyhow::Ok(file)
+        });
+        locked.await?
     }
 }
 

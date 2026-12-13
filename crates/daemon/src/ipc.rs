@@ -64,8 +64,13 @@ pub enum Request {
     Policy,
     /// The newest revocation list and network policy this node has, for signing the next.
     Signed,
-    /// Spread a revocation list or network policy signed with the network key.
+    /// Spread a revocation list or network policy signed with the network key. Refused when
+    /// this node no longer holds what `on` names, the [`signed_digest`] of what it answered
+    /// to [`Request::Signed`].
+    ///
+    /// [`signed_digest`]: starmole_core::membership::signed_digest
     Publish {
+        on: Box<[u8; 32]>,
         revocations: Option<RevocationList>,
         policy: Option<NetworkPolicy>,
     },
@@ -274,7 +279,7 @@ pub async fn call(socket: &Path, request: &Request) -> Result<(Response, UnixStr
 /// Which messages this build speaks. Each [`Request`] and [`Response`] is postcard, which is
 /// positional, so a changed message reads as garbage on the other side; a test fails when they
 /// change, to say this needs bumping.
-pub const IPC_VERSION: u32 = 1;
+pub const IPC_VERSION: u32 = 2;
 
 /// What each side sends first on a socket connection, the client before its [`Request`] and
 /// the daemon before its [`Response`]. Its shape never changes, so two builds can always read
@@ -436,6 +441,7 @@ mod tests {
             Request::Policy,
             Request::Signed,
             Request::Publish {
+                on: Box::new([4; 32]),
                 revocations: None,
                 policy: None,
             },
@@ -583,8 +589,8 @@ mod tests {
     /// The messages' bytes, as of [`IPC_VERSION`]. When this fails, the other side of an older
     /// build would misread them: bump [`IPC_VERSION`] and put the new digest here.
     const WIRE: (u32, &str) = (
-        1,
-        "8ffe250a941e3506ea031edc2cf942b25efd28b605898773b85b22badbbecb05",
+        2,
+        "66525220b67878ce502391039ed09a8001de50465e6a7ffdc19c6866dc56b920",
     );
 
     #[test]

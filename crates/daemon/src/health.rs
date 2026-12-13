@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use starmole_core::EndpointId;
 use starmole_core::cert::{self, Cert, Chain, human};
 use starmole_core::config::Config;
+use starmole_core::enroll;
 use starmole_core::identity::Credential;
 use starmole_core::policy::{Capability, Policy};
 
@@ -31,6 +32,7 @@ impl Inner {
             warnings.extend(self.own_certificate_warning(now));
         }
         warnings.extend(self.issuer_warning(now));
+        warnings.extend(self.lost_revocations());
 
         let mut holders: BTreeMap<String, Vec<EndpointId>> = BTreeMap::new();
         for (node, identity) in self.policy.cache.members(now) {
@@ -120,6 +122,24 @@ impl Inner {
             "this machine's certificate runs out in {} and getting a new one failed: {error}",
             human(not_after.saturating_sub(now))
         ))
+    }
+
+    /// One for each machine revoked with the network key here that a newer list, signed on
+    /// another machine, lets in again.
+    fn lost_revocations(&self) -> Vec<String> {
+        let (Some(ours), Some(newest)) = (
+            enroll::last_signed(&self.dir.network_state()),
+            self.membership.revocations(),
+        ) else {
+            return Vec::new();
+        };
+        if ours.body.network != newest.body.network {
+            return Vec::new();
+        }
+        enroll::let_back_in(&ours, &newest)
+            .into_iter()
+            .map(enroll::let_back_in_warning)
+            .collect()
     }
 
     fn issuer_warning(&self, now: u64) -> Option<String> {

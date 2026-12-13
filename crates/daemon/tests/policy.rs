@@ -183,6 +183,7 @@ async fn the_daemon_takes_only_what_the_network_key_signed() {
     };
     let forged = NetworkPolicy::sign(body, &other.key).unwrap();
     let publish = Request::Publish {
+        on: Box::new(starmole_core::membership::signed_digest(None, None)),
         revocations: None,
         policy: Some(forged),
     };

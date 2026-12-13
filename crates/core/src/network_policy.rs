@@ -268,7 +268,8 @@ impl NetworkPolicy {
     }
 
     /// Whether this is a policy for `network` that should replace `held`: signed by the
-    /// network key and a newer version.
+    /// network key and a newer version. Of two with the same version, signed on two machines
+    /// at once, every node keeps the same one.
     pub fn replaces(&self, network: &NetworkId, held: Option<&Self>) -> Result<bool, CertError> {
         if self.body.network != *network {
             return Err(CertError::WrongNetwork);
@@ -277,7 +278,11 @@ impl NetworkPolicy {
             .public_key()
             .verify(&signed_message(&self.bytes), &self.signature)
             .map_err(|_| CertError::BadSignature)?;
-        Ok(held.is_none_or(|held| self.body.version > held.body.version))
+        Ok(held.is_none_or(|held| self.order() > held.order()))
+    }
+
+    fn order(&self) -> (u64, [u8; 64]) {
+        (self.body.version, self.signature.to_bytes())
     }
 }
 

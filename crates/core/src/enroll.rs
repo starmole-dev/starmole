@@ -215,6 +215,31 @@ fn load_state(path: &Path) -> Result<State> {
     .with_context(|| format!("reading {}", path.display()))
 }
 
+/// The revocation list last signed with the network key on this machine, whose state is in
+/// the file at `path`.
+pub fn last_signed(path: &Path) -> Option<RevocationList> {
+    load_state(path).ok()?.revocations
+}
+
+/// The keys `ours` revokes and `newer` doesn't. Either somebody unrevoked them where `newer`
+/// was signed, or that machine hadn't heard of `ours` and the revocation is lost.
+pub fn let_back_in(ours: &RevocationList, newer: &RevocationList) -> Vec<EndpointId> {
+    if ours.body.serial >= newer.body.serial {
+        return Vec::new();
+    }
+    let still: HashSet<EndpointId> = newer.keys().collect();
+    ours.keys().filter(|key| !still.contains(key)).collect()
+}
+
+/// What to tell whoever holds the network key about one of those.
+pub fn let_back_in_warning(key: EndpointId) -> String {
+    format!(
+        "{} was revoked here, but a newer revocation list signed on another machine lets it \
+         in. Unless somebody took it back there, run: starmole revoke {key}",
+        key.fmt_short()
+    )
+}
+
 /// Signs certificates for invites and renewals as an issuer the network key delegated to, as
 /// daemons do, or with the network key itself, as the CLI does to sign revocation lists and
 /// the network policy. Its state (open invites, the name each
@@ -230,7 +255,7 @@ pub struct Issuer {
     state: Mutex<State>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct State {
     /// By BLAKE3 hash of the secret.
     invites: HashMap<[u8; 32], Pending>,
@@ -242,7 +267,11 @@ struct State {
     policy: Option<NetworkPolicy>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// An [`Issuer`]'s records at some point.
+#[derive(Debug)]
+pub struct Snapshot(State);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Pending {
     member: Member,
     cert_ttl: u64,
@@ -250,7 +279,7 @@ struct Pending {
     replace: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Issued {
     node: EndpointId,
     member: Member,
@@ -794,15 +823,7 @@ impl Issuer {
     /// Drops the records of machines whose keys `list` revokes, so their names can be given
     /// out again.
     pub fn forget_revoked(&self, list: &RevocationList) -> Result<()> {
-        let revoked: HashSet<EndpointId> = list
-            .body
-            .entries
-            .iter()
-            .filter_map(|(revoked, _)| match revoked {
-                Revoked::Key(node) => Some(*node),
-                Revoked::Cert(_) => None,
-            })
-            .collect();
+        let revoked: HashSet<EndpointId> = list.keys().collect();
         let mut state = self.lock();
         let before = state.issued.len();
         state
@@ -821,7 +842,9 @@ impl Issuer {
 
     /// Takes a revocation list or policy the network key signed that is newer than this
     /// issuer's own, so the next one it signs builds on it instead of starting over. That
-    /// matters when the issuer state was lost, or the key moved to another machine.
+    /// matters when the issuer state was lost, or the key moved to another machine. Two lists
+    /// signed at the same time on two machines, neither of which builds on the other, are
+    /// joined.
     pub fn catch_up(
         &self,
         list: Option<RevocationList>,
@@ -833,10 +856,27 @@ impl Issuer {
         let mut state = self.lock();
         let mut changed = false;
         if let Some(list) = list {
+            let ours = state.revocations.clone();
             let mut held = state.revoked(self.network);
             if held.update(list.clone())? {
-                state.revocations = Some(list);
+                state.revocations = Some(list.clone());
                 changed = true;
+            }
+            if let Some(ours) = ours.filter(|ours| *ours != list) {
+                if ours.body.serial == list.body.serial {
+                    self.revise(&mut state, cert::now(), |entries| {
+                        for entry in ours.body.entries.into_iter().chain(list.body.entries) {
+                            if !entries.contains(&entry) {
+                                entries.push(entry);
+                            }
+                        }
+                    })?;
+                    changed = true;
+                } else {
+                    for key in let_back_in(&ours, &list) {
+                        tracing::warn!("{}", let_back_in_warning(key));
+                    }
+                }
             }
         }
         if let Some(policy) = policy
@@ -848,6 +888,20 @@ impl Issuer {
         if changed {
             self.save(&state)?;
         }
+        Ok(())
+    }
+
+    /// What this issuer has on record now, for [`Self::restore`].
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot(self.lock().clone())
+    }
+
+    /// Goes back to `snapshot`, when nobody took what was signed since. Left in place, it would
+    /// count as newer than what the others hold, and the next one signed would undo theirs.
+    pub fn restore(&self, snapshot: Snapshot) -> Result<()> {
+        let mut state = self.lock();
+        self.save(&snapshot.0)?;
+        *state = snapshot.0;
         Ok(())
     }
 
@@ -992,20 +1046,22 @@ impl Service {
 
     /// Takes a revocation list and policy the network key signed elsewhere, as `starmole
     /// revoke` and `starmole net` do, and spreads them. The issuer drops its records of
-    /// machines the list revokes.
+    /// machines the list revokes. `on` is the [`signed_digest`] of what they were signed on
+    /// top of: when this node holds something else by now it fails, since taking them would
+    /// undo that.
+    ///
+    /// [`signed_digest`]: crate::membership::signed_digest
     pub fn take_signed(
         &self,
+        on: &[u8; 32],
         list: Option<RevocationList>,
         policy: Option<NetworkPolicy>,
     ) -> Result<()> {
-        if let Some(list) = list {
-            self.membership.update_revocations(list.clone())?;
-            if let Some(issuer) = self.get() {
-                issuer.forget_revoked(&list)?;
-            }
-        }
-        if let Some(policy) = policy {
-            self.membership.update_policy(policy)?;
+        self.membership.take_signed(on, list.clone(), policy)?;
+        if let Some(list) = list
+            && let Some(issuer) = self.get()
+        {
+            issuer.forget_revoked(&list)?;
         }
         Ok(())
     }
@@ -1539,6 +1595,25 @@ mod tests {
         assert!(replaced.to_string().contains("revoked"), "{replaced}");
         let list = issuer.revocations().unwrap();
         assert_eq!(list.body.entries, [(Revoked::Key(n), NEVER)]);
+    }
+
+    #[test]
+    fn lists_signed_at_once_on_two_machines_are_joined() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SecretKey::generate();
+        let at = |name: &str| Issuer::open(key.clone(), dir.path().join(name)).unwrap();
+        let (home, office) = (at("home"), at("office"));
+        let (a, b) = (node(), node());
+        home.revoke(&a.to_string(), DAY).unwrap();
+        office.revoke(&b.to_string(), DAY).unwrap();
+        home.catch_up(office.revocations(), None).unwrap();
+        let list = home.revocations().unwrap();
+        assert!(list.body.serial > DAY);
+        assert_eq!(
+            list.keys().collect::<HashSet<_>>(),
+            HashSet::from([a, b]),
+            "neither was signed on top of the other"
+        );
     }
 
     #[test]

@@ -72,8 +72,8 @@ const SLOW_DIAL: Duration = Duration::from_secs(3);
 /// Shorter than shell and exec clients wait, so the log has it when they give up.
 const SILENCE: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a network key command waits for this node to hear from other members first,
-/// when it has no revocation list or policy to build on.
+/// How long a network key command waits for this node to hear from other members first. Less
+/// when it has a revocation list or policy to build on.
 const CATCH_UP: Duration = Duration::from_secs(5);
 /// Wait before accepting on the socket again after it failed.
 const ACCEPT_RETRY: Duration = Duration::from_millis(200);
@@ -887,10 +887,11 @@ impl Inner {
                 })
             }
             Request::Publish {
+                on,
                 revocations,
                 policy,
             } => {
-                self.issuer.take_signed(revocations, policy)?;
+                self.issuer.take_signed(&on, revocations, policy)?;
                 Ok(Response::Done)
             }
             Request::Access => Ok(Response::Access(self.access())),

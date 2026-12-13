@@ -186,10 +186,17 @@ net rules` for the network policy. The daemon never reads the key: a bug in it, 
 anything it runs, can't leak it or sign with it. It issues with an issuer certificate like
 any other issuer.
 
+Several of these commands at once on one machine wait for each other, so each signs on top of
+what the one before did.
+
 If you restore `network.key` on a new machine, let its daemon reach the others before
 revoking anything: the commands start from the newest list and policy that daemon has, and
 wait a few seconds for it to ask around when it has none. Serials never go below the current
 time, so a list signed there replaces the old ones either way, including what they revoked.
+
+With the key on two machines, sign on one that can reach the other. If both revoke while they
+can't, the later list wins and the other's revocations are lost. `starmole status` on the
+machine that lost one says so, and which `starmole revoke` to run again.
 
 Sessions are allowed when they start. So that a right taken away also ends what it opened,
 each machine checks its open connections whenever certificates, rules or the policy change,

@@ -51,6 +51,8 @@ pub struct Refused(pub String);
 
 /// Limit for a whole exchange, dial included.
 const TIMEOUT: Duration = Duration::from_secs(3);
+/// Longest wait for the others before signing on top of a list or policy held already.
+const CATCH_UP: Duration = Duration::from_secs(1);
 /// How long to leave a peer alone after an exchange with it failed.
 const BACKOFF: Duration = Duration::from_secs(60);
 /// Time between sync rounds.
@@ -135,6 +137,15 @@ impl Known {
 struct Head {
     revocations: Option<RevocationList>,
     policy: Option<NetworkPolicy>,
+}
+
+/// Names a revocation list and policy together, to tell whether a node still holds the ones
+/// something was signed on top of.
+pub fn signed_digest(
+    revocations: Option<&RevocationList>,
+    policy: Option<&NetworkPolicy>,
+) -> [u8; 32] {
+    *blake3::hash(&encode(&(revocations, policy))).as_bytes()
 }
 
 /// Names a credential in a sync, to tell which ones the other side lacks.
@@ -512,6 +523,34 @@ impl Membership {
         Ok(taken)
     }
 
+    /// Takes a list and policy signed on top of the ones held, whose [`signed_digest`] is
+    /// `on`, and tells other members soon. Fails when others came in since.
+    pub(crate) fn take_signed(
+        &self,
+        on: &[u8; 32],
+        list: Option<RevocationList>,
+        policy: Option<NetworkPolicy>,
+    ) -> Result<()> {
+        let taken = {
+            let mut state = self.0.state.write().expect("membership lock poisoned");
+            let state = state.as_mut().context("no network configured")?;
+            let held = signed_digest(state.revocations.list(), state.policy.as_ref());
+            if held != *on {
+                bail!("this machine has a newer revocation list or network policy by now");
+            }
+            let list = list.map(|list| state.revocations.update(list)).transpose();
+            let policy = policy.map(|policy| state.take_policy(policy)).transpose();
+            list.and(policy)
+        };
+        // Also when only the list was any good, since it's in use now.
+        self.revalidate();
+        self.apply_policy();
+        self.save();
+        self.sync_soon();
+        taken?;
+        Ok(())
+    }
+
     /// Swaps credentials with `peer` unless that failed recently. Failures are logged; the
     /// caller asks its policy afterwards either way.
     pub async fn learn_peer(&self, peer: EndpointId) {
@@ -666,13 +705,14 @@ impl Membership {
         });
     }
 
-    /// Syncs with a few members now, for at most `limit`, when this node holds neither a
-    /// revocation list nor a policy: before the network key signs new ones, which would
-    /// replace what the others hold. A machine the key was restored to starts out like that.
+    /// Syncs with a few members now, before the network key signs a new revocation list or
+    /// policy, which replaces what the others hold. For at most `limit` when this node holds
+    /// neither, as on a machine the key was restored to, and else for [`CATCH_UP`]: another
+    /// machine with the key may have signed one while this one slept.
     pub async fn catch_up(&self, limit: Duration) {
-        if self.revocations().is_none() && self.newest_policy().is_none() {
-            let _ = tokio::time::timeout(limit, self.sync_round()).await;
-        }
+        let has_some = self.revocations().is_some() || self.newest_policy().is_some();
+        let limit = if has_some { limit.min(CATCH_UP) } else { limit };
+        let _ = tokio::time::timeout(limit, self.sync_round()).await;
     }
 
     /// Returns whether to try again soon: there was someone to sync with, but nobody

@@ -453,6 +453,22 @@ impl RevocationList {
         Ok(Self { body, signature })
     }
 
+    /// The keys it revokes.
+    pub fn keys(&self) -> impl Iterator<Item = PublicKey> + '_ {
+        self.body
+            .entries
+            .iter()
+            .filter_map(|(revoked, _)| match revoked {
+                Revoked::Key(key) => Some(*key),
+                Revoked::Cert(_) => None,
+            })
+    }
+
+    /// What decides which of two lists is the newer.
+    fn order(&self) -> (u64, [u8; 64]) {
+        (self.body.serial, self.signature.to_bytes())
+    }
+
     fn verify(&self, network: &NetworkId) -> Result<(), CertError> {
         if self.body.network != *network {
             return Err(CertError::WrongNetwork);
@@ -482,14 +498,15 @@ impl Revocations {
         }
     }
 
-    /// Takes `list` if it is signed by the network key and newer than the one held.
-    /// Returns whether it was taken.
+    /// Takes `list` if it is signed by the network key and newer than the one held. Returns
+    /// whether it was taken. Of two with the same serial, signed on two machines at once,
+    /// every node keeps the same one.
     pub fn update(&mut self, list: RevocationList) -> Result<bool, CertError> {
         list.verify(&self.network)?;
         if self
             .list
             .as_ref()
-            .is_some_and(|held| held.body.serial >= list.body.serial)
+            .is_some_and(|held| held.order() >= list.order())
         {
             return Ok(false);
         }
@@ -922,6 +939,18 @@ mod tests {
         assert!(!r.update(revocations(&net, 2, vec![])).unwrap());
         assert!(r.update(revocations(&net, 3, vec![])).unwrap());
         assert_eq!(r.list().unwrap().body.serial, 3);
+
+        // Two signed at once on two machines: every node settles on the same one.
+        let key = || vec![Revoked::Key(SecretKey::generate().public())];
+        let (a, b) = (revocations(&net, 4, key()), revocations(&net, 4, key()));
+        let settle = |lists: [&RevocationList; 2]| {
+            let mut r = Revocations::new(net.id);
+            for list in lists {
+                r.update(list.clone()).unwrap();
+            }
+            r.list().unwrap().clone()
+        };
+        assert_eq!(settle([&a, &b]), settle([&b, &a]));
 
         let other = self::net();
         assert_eq!(
