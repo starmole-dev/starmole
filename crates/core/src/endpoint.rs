@@ -10,6 +10,7 @@ use noq_proto::crypto::rustls::HandshakeData;
 use rustls::NamedGroup;
 
 use crate::config::{AddressLookup, Config, NetworkConfig, Relay};
+use crate::congestion::Congestion;
 
 /// Maps configured relays to an iroh [`RelayMode`]. `"default"` expands to n0's
 /// production relays.
@@ -55,6 +56,7 @@ pub fn builder(secret: SecretKey, network: &NetworkConfig) -> Result<Builder> {
     }
     Ok(builder
         .secret_key(secret)
+        .transport_config(Congestion::Cubic.transport_config())
         .hooks(PostQuantumOnly)
         .relay_mode(relay_mode(&network.relays)))
 }

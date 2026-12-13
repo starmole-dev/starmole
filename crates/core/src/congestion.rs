@@ -20,7 +20,7 @@ pub enum Congestion {
     /// datagrams are never retransmitted.
     #[default]
     Fixed,
-    /// Loss-based, the QUIC default.
+    /// Loss-based, the QUIC default, see [`Forgiving`].
     Cubic,
     /// Model-based; doesn't back off on random loss.
     Bbr,
@@ -33,7 +33,7 @@ impl Congestion {
     pub fn factory(self) -> Arc<dyn ControllerFactory + Send + Sync> {
         match self {
             Congestion::Fixed => Arc::new(Fixed(FIXED_WINDOW)),
-            Congestion::Cubic => Arc::new(CubicConfig::default()),
+            Congestion::Cubic => Arc::new(ForgivingConfig),
             Congestion::Bbr => Arc::new(Bbr3Config::default()),
         }
     }
@@ -79,6 +79,125 @@ impl Controller for Fixed {
 
     fn initial_window(&self) -> u64 {
         self.0
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+/// Cubic, except that losing a few control packets while little else is sent doesn't count
+/// as congestion. A download's acknowledgements and window updates go out from the side that
+/// barely sends, and one lost update would end slow start there, at a window of 10 packets. The
+/// next upload on the connection then takes 10 seconds and more to get up to speed.
+#[derive(Debug)]
+struct Forgiving {
+    cubic: Box<dyn Controller>,
+    /// Since when more than half of the window has been in use.
+    filled_since: Option<Instant>,
+    /// The last loss was let pass, so there's nothing to take back if it wasn't one.
+    forgave: bool,
+}
+
+#[derive(Debug)]
+struct ForgivingConfig;
+
+/// A path probe, which is padded to 1200 bytes, and a few updates. Less than a full packet
+/// of data on most paths.
+const CONTROL_BYTES: u64 = 1300;
+
+impl ControllerFactory for ForgivingConfig {
+    fn build(self: Arc<Self>, now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Forgiving {
+            cubic: Arc::new(CubicConfig::default()).build(now, current_mtu),
+            filled_since: None,
+            forgave: false,
+        })
+    }
+}
+
+impl Controller for Forgiving {
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        pn: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.cubic.on_ack(now, sent, bytes, pn, app_limited, rtt);
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        app_limited: bool,
+        largest_packet_num_acked: Option<u64>,
+    ) {
+        self.cubic
+            .on_end_acks(now, in_flight, app_limited, largest_packet_num_acked);
+        if in_flight > self.cubic.window() / 2 {
+            self.filled_since.get_or_insert(now);
+        } else {
+            self.filled_since = None;
+        }
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        is_ecn: bool,
+        lost_bytes: u64,
+        largest_lost_pn: u64,
+    ) {
+        let idle = self.filled_since.is_none_or(|since| sent < since);
+        if idle && lost_bytes <= CONTROL_BYTES && !is_persistent_congestion && !is_ecn {
+            self.forgave = true;
+            return;
+        }
+        self.forgave = false;
+        self.cubic.on_congestion_event(
+            now,
+            sent,
+            is_persistent_congestion,
+            is_ecn,
+            lost_bytes,
+            largest_lost_pn,
+        );
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        if !std::mem::take(&mut self.forgave) {
+            self.cubic.on_spurious_congestion_event();
+        }
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.cubic.on_mtu_update(new_mtu);
+    }
+
+    fn window(&self) -> u64 {
+        self.cubic.window()
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        self.cubic.metrics()
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            cubic: self.cubic.clone_box(),
+            filled_since: self.filled_since,
+            forgave: self.forgave,
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.cubic.initial_window()
     }
 
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
@@ -265,6 +384,44 @@ mod tests {
         controller.on_congestion_event(now, now, true, false, 1_000_000, 10);
         controller.on_mtu_update(1400);
         assert_eq!(controller.window(), FIXED_WINDOW);
+    }
+
+    fn cubic() -> (Box<dyn Controller>, Instant) {
+        let now = Instant::now();
+        (Congestion::Cubic.factory().build(now, 1452), now)
+    }
+
+    #[test]
+    fn a_lost_window_update_leaves_cubic_alone() {
+        let (mut controller, start) = cubic();
+        let state = |c: &dyn Controller| (c.window(), c.metrics().ssthresh);
+        let before = state(&*controller);
+        let later = start + Duration::from_millis(100);
+        controller.on_end_acks(later, 200, true, Some(5));
+        controller.on_congestion_event(later, start, false, false, 46, 2);
+        controller.on_congestion_event(later, start, false, false, 1200, 3);
+        // Also when an upload has just filled the window.
+        controller.on_end_acks(later, before.0, false, Some(6));
+        controller.on_congestion_event(later, start, false, false, 135, 4);
+        assert_eq!(state(&*controller), before);
+        controller.on_spurious_congestion_event();
+        assert_eq!(state(&*controller), before);
+    }
+
+    #[test]
+    fn cubic_backs_off_when_it_should() {
+        let lose = |in_flight, lost_bytes, persistent, ecn| {
+            let (mut controller, start) = cubic();
+            let before = controller.window();
+            controller.on_end_acks(start, in_flight, false, Some(5));
+            let later = start + Duration::from_millis(100);
+            controller.on_congestion_event(later, start, persistent, ecn, lost_bytes, 2);
+            controller.window() < before
+        };
+        assert!(lose(200, 1452, false, false), "a full packet");
+        assert!(lose(12_000, 46, false, false), "window in use");
+        assert!(lose(200, 46, true, false), "nothing gets through");
+        assert!(lose(200, 0, false, true), "marked by the network");
     }
 
     #[test]
