@@ -9,7 +9,8 @@ use common::{Net, Node, Setup, admin, exec_on, introduce, restart, spawn, why_re
 use starmole::ipc::{Request, Response};
 use starmole_core::cert::{Chain, Claims, Member};
 use starmole_core::config::Config;
-use starmole_core::enroll::InviteSpec;
+use starmole_core::enroll::{self, Invite, InviteSpec};
+use starmole_core::testing::{bind, loopback_addr};
 
 /// The issuer: holds the network key and a cert of its own named `home`, tagged admin.
 async fn home(net: &Net, ttl: u64) -> Node {
@@ -105,6 +106,22 @@ async fn invited_node_joins_and_is_reachable_by_name() {
         work.request(&ping).await.ok()
     })
     .await;
+}
+
+/// The machine gets its certificate but never introduces itself.
+#[tokio::test]
+async fn the_issuer_knows_a_machine_before_it_shows_itself() {
+    let net = Net::new();
+    let home = home(&net, 3_600).await;
+    let token = invite(&home, spec("vega", 3_600)).await;
+    let mut invite = Invite::from_text(&token).unwrap();
+    invite.issuer = loopback_addr(home.daemon.endpoint());
+    let vega = bind().await;
+    enroll::join(&vega, &invite).await.unwrap();
+    let Response::Status(status) = home.request(&Request::Status).await.unwrap() else {
+        panic!("no status");
+    };
+    assert!(status.peers.iter().any(|peer| peer.node == vega.id()));
 }
 
 #[tokio::test]

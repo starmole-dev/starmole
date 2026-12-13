@@ -1147,6 +1147,10 @@ impl Service {
                     name = chain.name(),
                     "issued certificate"
                 );
+                // It counts as a member from here on, not first when it shows itself.
+                if let Err(e) = self.membership.spread(Credential::Chain(chain.clone())) {
+                    tracing::debug!("not passing on a new certificate: {e:#}");
+                }
                 Reply::Enrolled(Box::new(chain))
             }
             Err(e) => {

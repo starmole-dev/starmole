@@ -72,13 +72,15 @@ struct Strangers(Mutex<HashMap<&'static [u8], VecDeque<WeakConnectionHandle>>>);
 
 impl Strangers {
     /// Counts `conn`, closing the oldest when there are too many. Refusing the new one
-    /// instead would let whoever came first keep everyone else out.
-    fn add(&self, alpn: &'static [u8], conn: &Connection) {
+    /// instead would let whoever came first keep everyone else out. Peers that became members
+    /// since don't count: a machine that just joined still has to get its certificate.
+    fn add(&self, alpn: &'static [u8], conn: &Connection, hooks: &dyn Hooks) {
         let mut open = self.0.lock().expect("strangers lock poisoned");
         let open = open.entry(alpn).or_default();
         open.retain(|weak| {
-            weak.upgrade()
-                .is_some_and(|conn| conn.close_reason().is_none())
+            weak.upgrade().is_some_and(|conn| {
+                conn.close_reason().is_none() && !hooks.is_member(&conn.remote_id())
+            })
         });
         open.push_back(conn.weak_handle());
         if open.len() > MAX_STRANGERS
@@ -130,7 +132,7 @@ async fn handle(
     if hooks.is_member(&conn.remote_id()) {
         limits::allow_member(&conn);
     } else if open {
-        strangers.add(alpn, &conn);
+        strangers.add(alpn, &conn, hooks.as_ref());
         // The others read one stream.
         if alpn == exchange::ALPN {
             limits::allow_streams(&conn);
@@ -195,6 +197,8 @@ fn alpns(handlers: &Handlers) -> Vec<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use iroh::endpoint::Connection;
     use iroh::protocol::{AcceptError, ProtocolHandler};
     use starmole_core::congestion::{Congestion, FIXED_WINDOW};
@@ -232,6 +236,59 @@ mod tests {
         fn accepted(&self, conn: &Connection) {
             let _ = self.0.send(conn.clone());
         }
+    }
+
+    /// Nobody is a member but the peer joining, once it has.
+    struct Joining(EndpointId, AtomicBool);
+
+    impl Hooks for Joining {
+        fn congestion_for(&self, _alpn: &[u8]) -> Option<Congestion> {
+            None
+        }
+
+        fn is_member(&self, peer: &EndpointId) -> bool {
+            *peer == self.0 && self.1.load(Ordering::Relaxed)
+        }
+
+        fn accepted(&self, _conn: &Connection) {}
+    }
+
+    /// Keeps connections until the peer closes them.
+    #[derive(Debug)]
+    struct Hold;
+
+    impl ProtocolHandler for Hold {
+        async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+            conn.closed().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_just_joined_isnt_closed_to_make_room_for_strangers() {
+        let (server, joining, stranger) = (bind().await, bind().await, bind().await);
+        let hooks = Arc::new(Joining(joining.id(), AtomicBool::new(false)));
+        let handlers: Handlers = vec![(enroll::ALPN, Box::new(Hold))];
+        let acceptor = Acceptor::spawn(server.clone(), handlers, hooks.clone());
+        let addr = loopback_addr(&server);
+
+        let joined = joining.connect(addr.clone(), enroll::ALPN).await.unwrap();
+        // The server only counts it once its side of the handshake is done too.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        hooks.1.store(true, Ordering::Relaxed);
+        let mut held = Vec::new();
+        for _ in 0..MAX_STRANGERS + 10 {
+            held.push(stranger.connect(addr.clone(), enroll::ALPN).await.unwrap());
+        }
+        tokio::time::timeout(Duration::from_secs(5), held[0].closed())
+            .await
+            .expect("strangers are still limited");
+        assert!(
+            joined.close_reason().is_none(),
+            "{:?}",
+            joined.close_reason()
+        );
+        acceptor.shutdown().await;
     }
 
     /// The window after `conn` has sent and had acknowledged some data, so its controller
