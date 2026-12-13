@@ -67,10 +67,22 @@ pub struct SshClaims {
     pub not_after: u64,
 }
 
+/// How every certificate for an ed25519 key starts: the type, and base64 of the same type with
+/// its length.
+const ED25519_CERT: &str =
+    "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29t";
+
 impl SshCert {
-    /// The one-line OpenSSH form, as in an `id_ed25519-cert.pub` file.
+    /// The one-line OpenSSH form, as in an `id_ed25519-cert.pub` file. Only for ed25519 keys,
+    /// which all nodes have: ssh-key panics on some made-up types.
     pub fn from_openssh(text: &str) -> Result<Self, CertError> {
-        Certificate::from_openssh(text.trim())
+        let text = text.trim();
+        if !text.starts_with(ED25519_CERT) {
+            return Err(CertError::Malformed(
+                "SSH certificate: not for an ed25519 key".into(),
+            ));
+        }
+        Certificate::from_openssh(text)
             .map(Self)
             .map_err(|e| CertError::Malformed(format!("SSH certificate: {e}")))
     }
@@ -229,6 +241,29 @@ mod tests {
         assert_eq!(claims.key_id, "alice@example.com");
         assert_eq!(claims.principals, ["dev", "deploy"]);
         assert_eq!(claims.not_after, NOW + 3_600);
+    }
+
+    /// Anyone may send one, and ssh-key panics on a type without a name.
+    #[test]
+    fn certificates_for_other_keys_dont_parse() {
+        let ((key, _), node) = (ca(1), node());
+        let good = issue(&key, &node, |_| {}).to_openssh();
+        assert!(SshCert::from_openssh(&format!("{good}\n")).is_ok());
+        let (kind, rest) = good.split_once(' ').unwrap();
+        let data = rest.split(' ').next().unwrap();
+        // The type is in there too, with its length: 36 bytes, 48 digits. This one says
+        // "-cert-v01@a" instead.
+        let nameless = "AAAACy1jZXJ0LXYwMUBh";
+        for text in [
+            format!("{kind} {nameless}{}", &data[48..]),
+            format!("-cert-v01@a {nameless}{}", &data[48..]),
+            format!("-cert-v01@openssh.com {data}"),
+            "ssh-ed25519-cert-v01@openssh.com".into(),
+            String::new(),
+        ] {
+            let parsed = SshCert::from_openssh(&text);
+            assert!(matches!(parsed, Err(CertError::Malformed(_))), "{text}");
+        }
     }
 
     #[test]
