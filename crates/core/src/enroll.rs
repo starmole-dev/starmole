@@ -215,6 +215,12 @@ fn load_state(path: &Path) -> Result<State> {
     .with_context(|| format!("reading {}", path.display()))
 }
 
+fn verify_issuer(cert: &Cert, key: &SecretKey, network: &NetworkId, now: u64) -> Result<()> {
+    cert.verify_issuer(network, &key.public(), now)
+        .context("the issuer certificate isn't valid for this node")?;
+    Ok(())
+}
+
 /// The revocation list last signed with the network key on this machine, whose state is in
 /// the file at `path`.
 pub fn last_signed(path: &Path) -> Option<RevocationList> {
@@ -248,8 +254,8 @@ pub fn let_back_in_warning(key: EndpointId) -> String {
 pub struct Issuer {
     /// Signs certificates: the network key, or this node's key when delegated.
     key: SecretKey,
-    /// The network key's cert for `key`, when delegated.
-    issuer_cert: Option<Cert>,
+    /// The network key's cert for `key`, when delegated. A new one can take its place.
+    issuer_cert: Option<RwLock<Cert>>,
     network: NetworkId,
     path: PathBuf,
     state: Mutex<State>,
@@ -400,15 +406,36 @@ impl Issuer {
     /// network key.
     pub fn delegated(key: SecretKey, cert: Cert, path: PathBuf, now: u64) -> Result<Self> {
         let network = cert.body.network;
-        cert.verify_issuer(&network, &key.public(), now)
-            .context("the issuer certificate isn't valid for this node")?;
+        verify_issuer(&cert, &key, &network, now)?;
         Ok(Self {
             network,
             key,
-            issuer_cert: Some(cert),
+            issuer_cert: Some(RwLock::new(cert)),
             state: Mutex::new(load_state(&path)?),
             path,
         })
+    }
+
+    /// Signs under `cert` from now on, when it's another one than before. Open invites and
+    /// records stay. For an issuer the network key delegated to.
+    pub fn set_cert(&self, cert: Cert, now: u64) -> Result<()> {
+        let current = self
+            .issuer_cert
+            .as_ref()
+            .context("this issuer signs with the network key itself")?;
+        let mut current = current.write().expect("issuer lock poisoned");
+        if *current != cert {
+            verify_issuer(&cert, &self.key, &self.network, now)?;
+            *current = cert;
+            tracing::info!("using the new issuer certificate");
+        }
+        Ok(())
+    }
+
+    /// The network key's cert for this issuer, when delegated.
+    fn cert(&self) -> Option<Cert> {
+        let cert = self.issuer_cert.as_ref()?;
+        Some(cert.read().expect("issuer lock poisoned").clone())
     }
 
     pub fn network(&self) -> NetworkId {
@@ -937,17 +964,14 @@ impl Issuer {
         Ok(())
     }
 
-    fn limits(&self) -> Option<&IssuerLimits> {
-        match &self.issuer_cert.as_ref()?.body.claims {
-            Claims::Issuer(limits) => Some(limits),
-            Claims::Member(_) => None,
-        }
-    }
-
     /// Signs a member cert for `node`. A delegated issuer caps the lifetime at its limit
     /// and refuses claims beyond its other limits.
     fn sign(&self, node: EndpointId, member: &Member, ttl: u64, now: u64) -> Result<Chain> {
-        let ttl = self.limits().map_or(ttl, |limits| ttl.min(limits.max_ttl));
+        let issuer = self.cert();
+        let ttl = match issuer.as_ref().map(|cert| &cert.body.claims) {
+            Some(Claims::Issuer(limits)) => ttl.min(limits.max_ttl),
+            _ => ttl,
+        };
         let body = CertBody::new(
             self.network,
             self.key.public(),
@@ -958,9 +982,9 @@ impl Issuer {
         );
         let chain = Chain {
             member: Cert::sign(body, &self.key)?,
-            issuer: self.issuer_cert.clone(),
+            issuer,
         };
-        if self.issuer_cert.is_some() {
+        if chain.issuer.is_some() {
             chain
                 .verify(&self.network, &node, now, &Revocations::new(self.network))
                 .context("not within this issuer's limits")?;

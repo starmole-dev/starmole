@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use starmole_core::SecretKey;
 use starmole_core::cert::{self, Cert, Chain};
-use starmole_core::config::{Config, ConfigDir};
+use starmole_core::config::ConfigDir;
 use starmole_core::enroll::{self, Invite, InviteSpec, Issuer};
 use starmole_core::exchange::{self, Hello};
 use starmole_core::identity::Credential;
@@ -25,8 +25,19 @@ const CLOCK_POLL: Duration = Duration::from_secs(5);
 
 /// The issuer for the configured network, from `issuer.cert` signing with this node's
 /// `key`. The daemon never reads `network.key`: what needs it, the CLI signs.
-pub(crate) fn load_issuer(dir: &ConfigDir, config: &Config, key: &SecretKey) -> Option<Issuer> {
-    let network = config.network.id?;
+pub(crate) fn load_issuer(
+    dir: &ConfigDir,
+    network: Option<NetworkId>,
+    key: &SecretKey,
+) -> Option<Issuer> {
+    let cert = read_issuer_cert(dir, network?)?;
+    Issuer::delegated(key.clone(), cert, dir.issuer_state(), cert::now())
+        .inspect_err(|e| tracing::warn!("not issuing certificates: {e:#}"))
+        .ok()
+}
+
+/// The certificate in `issuer.cert`, if there is one for `network`.
+fn read_issuer_cert(dir: &ConfigDir, network: NetworkId) -> Option<Cert> {
     let issuer_cert = dir.issuer_cert();
     if !issuer_cert.exists() {
         if dir.network_key().exists() {
@@ -45,7 +56,7 @@ pub(crate) fn load_issuer(dir: &ConfigDir, config: &Config, key: &SecretKey) -> 
             if cert.body.network != network {
                 bail!("{} is for another network", issuer_cert.display());
             }
-            Issuer::delegated(key.clone(), cert, dir.issuer_state(), cert::now())
+            Ok(cert)
         })
         .inspect_err(|e| tracing::warn!("not issuing certificates: {e:#}"))
         .ok()
@@ -82,6 +93,20 @@ impl Inner {
             .context("this node isn't an issuer: it needs [network] id and issuer.cert")?;
         let members = self.membership.identities();
         issuer.invite(spec, self.endpoint.addr(), &members, cert::now())
+    }
+
+    /// Issues under what `issuer.cert` holds now, or stops when that's gone or no good.
+    pub(crate) fn use_issuer_cert(&self, network: Option<NetworkId>) {
+        let running = self.issuer.get().filter(|i| Some(i.network()) == network);
+        // The same issuer goes on, so an invite being made or redeemed now isn't lost.
+        if let Some(issuer) = running
+            && let Some(cert) = read_issuer_cert(&self.dir, issuer.network())
+            && issuer.set_cert(cert, cert::now()).is_ok()
+        {
+            return;
+        }
+        let issuer = load_issuer(&self.dir, network, self.endpoint.secret_key());
+        self.issuer.set(issuer);
     }
 
     /// Retags a member through this node's issuer. Its new certificate goes to the others

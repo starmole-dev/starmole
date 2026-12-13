@@ -406,7 +406,7 @@ impl Builder {
         let issuer = enroll::Service::new(membership.clone());
         issuer.set(enrollment::load_issuer(
             &dir,
-            &config,
+            config.network.id,
             endpoint.secret_key(),
         ));
 
@@ -645,14 +645,21 @@ fn watch_certs(inner: Weak<Inner>, mut changes: tokio::sync::watch::Receiver<u64
     }))
 }
 
-/// How often `config.toml`, `cert` and `ssh.cert` are checked for changes.
+/// How often `config.toml` and the certificates are checked for changes.
 const CONFIG_POLL: Duration = Duration::from_secs(2);
 
-/// Takes up changes to `config.toml`, `cert` and `ssh.cert`. See [`Inner::refresh`].
+/// Takes up changes to `config.toml`, `cert`, `ssh.cert` and `issuer.cert`. See
+/// [`Inner::refresh`].
 fn watch_config(inner: Weak<Inner>) -> Task {
     Task(tokio::spawn(async move {
         let stamp = |dir: &ConfigDir| {
-            [dir.config_file(), dir.cert_file(), dir.ssh_cert_file()].map(|path| {
+            let files = [
+                dir.config_file(),
+                dir.cert_file(),
+                dir.ssh_cert_file(),
+                dir.issuer_cert(),
+            ];
+            files.map(|path| {
                 // The inode too: in the Nix store every file is from 1970.
                 let meta = std::fs::metadata(path).ok()?;
                 Some((meta.modified().ok()?, meta.len(), meta.ino()))
@@ -933,6 +940,7 @@ impl Inner {
             (config.network.id, config.network.ssh_ca.clone())
         };
         self.use_certificate(network, ssh_cas);
+        self.use_issuer_cert(network);
         self.certs_changed();
         if self.tun.is_up() {
             self.tun_up().await?;
@@ -964,13 +972,7 @@ impl Inner {
         self.membership.set_issuer(config.network.issuer);
         self.membership.set_follow(config.policy.follow);
         self.membership.set_signed_rules(config.policy.signed_rules);
-        if self.issuer.get().map(|issuer| issuer.network()) != config.network.id {
-            self.issuer.set(enrollment::load_issuer(
-                &self.dir,
-                &config,
-                self.endpoint.secret_key(),
-            ));
-        }
+        self.use_issuer_cert(config.network.id);
         self.forwards.apply(Forwards::wanted(&config), &self.this);
         *self.services.write().expect("services lock poisoned") = config.services.clone();
         *self
