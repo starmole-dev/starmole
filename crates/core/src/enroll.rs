@@ -129,9 +129,12 @@ enum Reply {
     Refused(String),
 }
 
-/// When `chain` is due for renewal: two thirds into the member cert's lifetime.
+/// When `chain` is due for renewal: two thirds into the time it counts.
 pub fn renew_at(chain: &Chain) -> u64 {
-    chain.member.body.not_before + lifetime(chain) * 2 / 3
+    let start = chain.member.body.not_before;
+    let counts = chain.ends().saturating_sub(start);
+    // Rounded up: with a second left it would be due right away, over and over.
+    start + (counts - counts / 3)
 }
 
 fn lifetime(chain: &Chain) -> u64 {
@@ -964,12 +967,24 @@ impl Issuer {
         Ok(())
     }
 
-    /// Signs a member cert for `node`. A delegated issuer caps the lifetime at its limit
-    /// and refuses claims beyond its other limits.
+    /// Signs a member cert for `node`. A delegated issuer caps the lifetime at its limit and
+    /// at what its own certificate has left, and refuses claims beyond its other limits.
     fn sign(&self, node: EndpointId, member: &Member, ttl: u64, now: u64) -> Result<Chain> {
         let issuer = self.cert();
-        let ttl = match issuer.as_ref().map(|cert| &cert.body.claims) {
-            Some(Claims::Issuer(limits)) => ttl.min(limits.max_ttl),
+        let ttl = match issuer.as_ref().map(|cert| &cert.body) {
+            Some(CertBody {
+                claims: Claims::Issuer(limits),
+                not_after,
+                ..
+            }) => {
+                if *not_after <= now {
+                    bail!(
+                        "the issuer's own certificate has run out; whoever holds the network key \
+                         can sign it a new one with `starmole net sign-issuer`"
+                    );
+                }
+                ttl.min(limits.max_ttl).min(not_after - now)
+            }
             _ => ttl,
         };
         let body = CertBody::new(
@@ -1619,6 +1634,77 @@ mod tests {
         assert!(replaced.to_string().contains("revoked"), "{replaced}");
         let list = issuer.revocations().unwrap();
         assert_eq!(list.body.entries, [(Revoked::Key(n), NEVER)]);
+    }
+
+    /// `issuer`'s certificate, replaced by one lasting until `until`.
+    fn extend(issuer: &Issuer, root: &SecretKey, now: u64, until: u64) {
+        let mut body = issuer.cert().unwrap().body;
+        (body.not_before, body.not_after) = (now, until);
+        issuer
+            .set_cert(Cert::sign(body, root).unwrap(), now)
+            .unwrap();
+    }
+
+    /// Renews whenever it's due, as a member's daemon does, from `now` on. Fails if the
+    /// certificate had stopped counting by then.
+    fn renew_through(issuer: &Issuer, node: EndpointId, chain: Chain, until: u64) -> (Chain, u32) {
+        let (mut chain, mut renewals) = (chain, 0);
+        while renew_at(&chain) < until {
+            let due = renew_at(&chain);
+            chain
+                .verify(
+                    &issuer.network(),
+                    &node,
+                    due,
+                    &Revocations::new(issuer.network()),
+                )
+                .unwrap_or_else(|e| panic!("on day {}, after {renewals}: {e}", due / DAY));
+            chain = issuer.renew(node, &chain, None, due).unwrap();
+            renewals += 1;
+            assert!(renewals < 1_000, "renewing over and over");
+        }
+        (chain, renewals)
+    }
+
+    #[test]
+    fn members_outlive_their_issuers_certificate_when_its_replaced_in_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SecretKey::generate();
+        let issuer = delegated_by(&dir, &root);
+        let end = 365 * DAY;
+        // Joined at every point of the last week: some renew right before it ends.
+        let members: Vec<(EndpointId, Chain)> = (0..7 * 24)
+            .map(|hour| {
+                let at = end - 8 * DAY + hour * 3_600;
+                let n = node();
+                let invite = issuer.invite(spec(""), addr(), &[], at).unwrap();
+                let chain = issuer.redeem(n, &invite.secret, None, &[], at).unwrap();
+                (n, chain)
+            })
+            .collect();
+        let replaced = end - DAY / 2;
+        let members: Vec<_> = members
+            .into_iter()
+            .map(|(n, chain)| (n, renew_through(&issuer, n, chain, replaced).0))
+            .collect();
+        extend(&issuer, &root, replaced, 2 * end);
+        for (n, chain) in members {
+            let (chain, _) = renew_through(&issuer, n, chain, end + 10 * DAY);
+            assert!(chain.ends() > end + 10 * DAY);
+        }
+    }
+
+    #[test]
+    fn nothing_is_signed_past_the_issuers_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = delegated(&dir);
+        let (n, at) = (node(), 363 * DAY);
+        let invite = issuer.invite(spec("a"), addr(), &[], at).unwrap();
+        let chain = issuer.redeem(n, &invite.secret, None, &[], at).unwrap();
+        assert_eq!(chain.member.body.not_after, 365 * DAY);
+        // Left to run out, renewals get closer together, though not without end.
+        let (_, renewals) = renew_through(&issuer, n, chain, 365 * DAY - 1);
+        assert!(renewals < 20, "{renewals} renewals in two days");
     }
 
     #[test]

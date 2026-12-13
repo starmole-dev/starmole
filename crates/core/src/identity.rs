@@ -86,14 +86,9 @@ impl Credential {
         match self {
             Self::Chain(chain) => {
                 let member = chain.verify(trust.network, peer, now, trust.revocations)?;
-                let not_after = chain
-                    .issuer
-                    .iter()
-                    .map(|issuer| issuer.body.not_after)
-                    .fold(chain.member.body.not_after, u64::min);
                 Ok(Verified {
                     identity: Identity::from(member),
-                    not_after,
+                    not_after: chain.ends(),
                     issued_under: chain.issuer.as_ref().map(Cert::id),
                 })
             }

@@ -291,6 +291,12 @@ pub struct Chain {
 }
 
 impl Chain {
+    /// Unix time it stops counting: when the first of its certificates runs out.
+    pub fn ends(&self) -> u64 {
+        let issuer = self.issuer.iter().map(|issuer| issuer.body.not_after);
+        issuer.fold(self.member.body.not_after, u64::min)
+    }
+
     /// The chain as one line of text, for files and pasting.
     pub fn to_text(&self) -> String {
         to_text(TEXT_PREFIX, &self.to_bytes())

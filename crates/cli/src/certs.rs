@@ -820,7 +820,7 @@ fn describe(chain: &Chain) -> String {
         Some(issuer) => format!("issuer {} ({})", body.issuer.fmt_short(), issuer.id()),
     };
     line("signed by", signer);
-    line("expires", expiry(body.not_after));
+    line("expires", expiry(chain.ends()));
     out
 }
 

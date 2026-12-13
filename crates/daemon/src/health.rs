@@ -115,7 +115,7 @@ impl Inner {
         let failed = self.renewal_error.lock().expect("renewal lock poisoned");
         let error = failed.as_ref()?;
         let not_after = match &credential {
-            Credential::Chain(chain) => chain.member.body.not_after,
+            Credential::Chain(chain) => chain.ends(),
             Credential::Ssh(ssh) => ssh.valid_before(),
         };
         Some(format!(
