@@ -312,8 +312,8 @@ impl CertCache {
     pub fn next_end(&self, now: u64) -> Option<u64> {
         let rules = self.signed_rules();
         let rule_ends = rules.iter().filter_map(|rule| rule.until);
-        let own = self.own();
         let held = self.read();
+        let own = self.own();
         let credential_ends = held
             .values()
             .chain(own.iter().map(|(_, held)| held))
@@ -390,10 +390,10 @@ impl CertCache {
     /// Whether a machine other than `but` has a valid certificate named `name`, this one
     /// included.
     pub fn name_taken(&self, name: &str, but: EndpointId, now: u64) -> bool {
+        let held = self.read();
         let own = self.own();
         let own = own.iter().map(|(node, held)| (node, held));
-        self.read()
-            .iter()
+        held.iter()
             .chain(own)
             .any(|(node, h)| *node != but && h.verified.identity.name == name && h.valid_at(now))
     }
@@ -512,6 +512,7 @@ impl CertCache {
         *self.own.write().expect("cert cache lock poisoned") = None;
     }
 
+    /// Taken after [`CertCache::read`] where both are needed: in two orders they can lock up.
     fn own(&self) -> RwLockReadGuard<'_, Option<(EndpointId, Held)>> {
         self.own.read().expect("cert cache lock poisoned")
     }
