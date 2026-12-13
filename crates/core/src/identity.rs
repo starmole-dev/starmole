@@ -112,6 +112,11 @@ impl Credential {
         }
     }
 
+    /// Its size in bytes, as it's sent and saved.
+    pub fn size(&self) -> usize {
+        postcard::to_stdvec(self).map_or(usize::MAX, |bytes| bytes.len())
+    }
+
     /// The node it's for.
     pub fn subject(&self) -> Option<EndpointId> {
         match self {

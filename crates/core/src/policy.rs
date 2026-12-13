@@ -140,6 +140,8 @@ impl Policy for AllowlistPolicy {
 struct Held {
     credential: Credential,
     verified: Verified,
+    /// Of the credential, in bytes.
+    size: usize,
 }
 
 impl Held {
@@ -155,6 +157,13 @@ const MAX_HELD: usize = 16_000;
 /// How many of those may come from other members passing them on. The rest is kept for
 /// machines that connect and show theirs, which a flood passed on can't then keep out.
 const MAX_RELAYED: usize = 12_000;
+/// The biggest one taken, in bytes. Real ones are well under 1 KB, or a few with hundreds of
+/// groups in them.
+pub(crate) const MAX_CREDENTIAL: usize = 16 * 1024;
+/// Bytes of credentials held at most, and how many of those passed on by others. Plenty for as
+/// many as may be held of the usual size.
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RELAYED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Peers' verified credentials, by node.
 pub struct CertCache {
@@ -221,6 +230,10 @@ impl CertCache {
         peer: &EndpointId,
         now: u64,
     ) -> Result<Identity, CertError> {
+        let size = credential.size();
+        if size > MAX_CREDENTIAL {
+            return Err(CertError::TooLarge(size));
+        }
         let verified = credential.verify(trust, peer, now)?;
         let identity = verified.identity.clone();
         let mut held = self.write();
@@ -228,13 +241,23 @@ impl CertCache {
             old.valid_at(now) && !credential.replaces(&old.credential, source, trust.network)
         });
         if !keep_held {
-            let limit = match source {
-                Source::Relayed => MAX_RELAYED,
-                Source::Subject => MAX_HELD,
+            let (count, bytes) = match source {
+                Source::Relayed => (MAX_RELAYED, MAX_RELAYED_BYTES),
+                Source::Subject => (MAX_HELD, MAX_BYTES),
             };
-            if held.len() >= limit && !held.contains_key(peer) {
+            let full = |held: &HashMap<EndpointId, Held>| {
+                let old = held.get(peer).map(|old| old.size);
+                // One that takes the place of another as big always fits.
+                if old.is_some_and(|old| old >= size) {
+                    return false;
+                }
+                let sum: usize = held.values().map(|h| h.size).sum();
+                let too_many = old.is_none() && held.len() >= count;
+                too_many || sum - old.unwrap_or(0) + size > bytes
+            };
+            if full(&held) {
                 held.retain(|_, old| old.valid_at(now));
-                if held.len() >= limit {
+                if full(&held) {
                     return Err(CertError::TooMany);
                 }
             }
@@ -243,6 +266,7 @@ impl CertCache {
                 Held {
                     credential,
                     verified,
+                    size,
                 },
             );
             self.bump();
@@ -470,11 +494,13 @@ impl CertCache {
         *own = None;
         if let Some(credential) = credential {
             let verified = credential.verify(trust, me, now)?;
+            let size = credential.size();
             *own = Some((
                 *me,
                 Held {
                     credential,
                     verified,
+                    size,
                 },
             ));
         }

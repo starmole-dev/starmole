@@ -17,16 +17,17 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
 use crate::cert::{
-    self, Cert, CertBody, Chain, Claims, IssuerLimits, MAX_SKEW, Member, RevocationBody,
+    self, Cert, CertBody, CertError, Chain, Claims, IssuerLimits, MAX_SKEW, Member, RevocationBody,
     RevocationList, Revocations, Revoked,
 };
 use crate::framing::{read_frame, read_frame_or, write_frame};
-use crate::identity::Identity;
+use crate::identity::{Credential, Identity};
 use crate::limits::STRANGER_FRAME;
 use crate::membership::Membership;
 use crate::naming;
 use crate::network::NetworkId;
 use crate::network_policy::{AuthService, NetworkPolicy, PolicyBody, SignedRule};
+use crate::policy::MAX_CREDENTIAL;
 use crate::{hex, keyfile};
 
 pub const ALPN: &[u8] = b"starmole/enroll/1";
@@ -1003,6 +1004,10 @@ impl Issuer {
             chain
                 .verify(&self.network, &node, now, &Revocations::new(self.network))
                 .context("not within this issuer's limits")?;
+        }
+        let size = Credential::Chain(chain.clone()).size();
+        if size > MAX_CREDENTIAL {
+            return Err(CertError::TooLarge(size).into());
         }
         Ok(chain)
     }

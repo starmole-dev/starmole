@@ -190,6 +190,10 @@ pub enum CertError {
     Malformed(String),
     #[error("this node holds as many certificates as it can")]
     TooMany,
+    #[error(
+        "certificate is {0} bytes, more than members take; give the machine fewer groups or tags"
+    )]
+    TooLarge(usize),
 }
 
 fn to_text(prefix: &str, bytes: &[u8]) -> String {
