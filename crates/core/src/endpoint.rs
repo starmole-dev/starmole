@@ -1,6 +1,7 @@
 //! Building an iroh [`Endpoint`] from our identity and config.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::Path;
 
 use anyhow::Result;
 use iroh::address_lookup::{DnsAddressLookup, MemoryLookup, PkarrPublisher, PkarrResolver};
@@ -59,6 +60,45 @@ pub fn builder(secret: SecretKey, network: &NetworkConfig) -> Result<Builder> {
         .transport_config(Congestion::Cubic.transport_config())
         .hooks(PostQuantumOnly)
         .relay_mode(relay_mode(&network.relays)))
+}
+
+/// Binds an endpoint like [`builder`]'s on the addresses in `file`, where the last one listened,
+/// and saves where this one does. Peers that still have a connection to a daemon that was
+/// killed send new ones to its old port, and reach this one there. Where config names a port,
+/// or others took the old ones, it's as without the file.
+pub async fn bind_again(
+    secret: SecretKey,
+    network: &NetworkConfig,
+    file: &Path,
+) -> Result<Endpoint> {
+    if network.port.is_some() {
+        return Ok(builder(secret, network)?.bind().await?);
+    }
+    let last: Vec<SocketAddr> = std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.parse().ok())
+        .collect();
+    let mut again = builder(secret.clone(), network)?;
+    for addr in &last {
+        again = again.bind_addr(*addr)?;
+    }
+    let endpoint = match again.bind().await {
+        Ok(endpoint) => endpoint,
+        Err(e) if !last.is_empty() => {
+            tracing::info!("listening on new ports, the last ones aren't free: {e:#}");
+            builder(secret, network)?.bind().await?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let now = endpoint.bound_sockets();
+    if now != last {
+        let text: String = now.iter().map(|addr| format!("{addr}\n")).collect();
+        if let Err(e) = std::fs::write(file, text) {
+            tracing::warn!("couldn't save the ports to {}: {e}", file.display());
+        }
+    }
+    Ok(endpoint)
 }
 
 /// Closes peer connections whose key exchange wasn't the post-quantum hybrid
@@ -163,6 +203,40 @@ mod tests {
         for u in n0.urls::<Vec<_>>() {
             assert!(map.contains(&u));
         }
+    }
+
+    #[tokio::test]
+    async fn listens_on_the_same_ports_again() {
+        let (dir, key) = (tempfile::tempdir().unwrap(), SecretKey::generate());
+        let file = dir.path().join("listen");
+        let network = crate::testing::local_only();
+        let bind = async || bind_again(key.clone(), &network, &file).await.unwrap();
+
+        // On loopback from here on, as the addresses come from the file.
+        std::fs::write(&file, "127.0.0.1:0\n[::1]:0\n").unwrap();
+        let first = bind().await;
+        let ports = first.bound_sockets();
+        assert!(ports.iter().all(|addr| addr.port() != 0), "{ports:?}");
+        first.close().await;
+        drop(first);
+        while std::net::UdpSocket::bind(ports[0]).is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let second = bind().await;
+        assert_eq!(second.bound_sockets(), ports);
+        second.close().await;
+        drop(second);
+
+        let taken = loop {
+            match std::net::UdpSocket::bind(ports[0]) {
+                Ok(taken) => break taken,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        };
+        let third = bind().await;
+        assert!(!third.bound_sockets().contains(&ports[0]));
+        third.close().await;
+        drop(taken);
     }
 
     #[tokio::test]

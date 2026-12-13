@@ -66,6 +66,14 @@ use crate::services::{ServiceServer, Services};
 use crate::tun::Tun;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a connection may go unheard before a new one is dialed next to it.
+const QUIET: Duration = Duration::from_secs(1);
+/// How long a connection that answered counts as working.
+const HEARD_FOR: Duration = Duration::from_secs(1);
+/// How long the first dial gets after a connection to the same peer timed out.
+const REDIAL: Duration = Duration::from_secs(3);
+/// Longest wait between looks at whether an answer arrived.
+const ANSWER_POLL: Duration = Duration::from_millis(20);
 /// A connection that takes this long to open is logged.
 const SLOW_DIAL: Duration = Duration::from_secs(3);
 /// How long the far end of a local client's stream may say nothing before that's logged.
@@ -226,6 +234,8 @@ struct Inner {
     cert_changed: Arc<Notify>,
     /// Outbound connections, one per peer and ALPN.
     conns: Mutex<HashMap<(EndpointId, Vec<u8>), Connection>>,
+    /// When those that answered in the last [`HEARD_FOR`] did, by stable id.
+    heard: Mutex<HashMap<usize, Instant>>,
     /// Inbound connections, for status. Weak, so they close when their handler is done.
     accepted: Mutex<Vec<WeakConnectionHandle>>,
     /// The accepted connections, by stable id, whose peer was allowed what they're for when
@@ -373,7 +383,8 @@ impl Builder {
     pub async fn start(self) -> Result<Daemon> {
         let credentials = std::env::var_os("CREDENTIALS_DIRECTORY");
         let key = keyfile::read(&identity_key(&self.dir, credentials.as_deref()))?;
-        let endpoint = endpoint::builder(key, &self.config.network)?.bind().await?;
+        let listen = self.dir.listen_addrs();
+        let endpoint = endpoint::bind_again(key, &self.config.network, &listen).await?;
         Ok(self.spawn(endpoint))
     }
 
@@ -483,6 +494,7 @@ impl Builder {
             issuer,
             cert_changed: Arc::default(),
             conns: Mutex::default(),
+            heard: Mutex::default(),
             accepted: Mutex::default(),
             entitled: Mutex::default(),
             last_seen: Arc::default(),
@@ -1295,13 +1307,69 @@ impl Inner {
     }
 
     /// Returns the open connection to `peer` on `alpn`, dialing if there is none.
+    ///
+    /// A peer that was killed or lost power leaves a connection that looks open for another 30
+    /// seconds. So one that has been quiet has to show the peer is there, and after [`QUIET`] a
+    /// new one is dialed next to it: whichever works first is used. The old one is never closed
+    /// here, as the peer may only be slow or asleep, and sessions on it go on when it's back.
     async fn connection(&self, peer: EndpointId, alpn: &[u8]) -> Result<Connection> {
         let key = (peer, alpn.to_vec());
-        if let Some(conn) = self.conns.lock().expect("conns lock poisoned").get(&key)
-            && conn.close_reason().is_none()
-        {
-            return Ok(conn.clone());
+        let open = self
+            .conns
+            .lock()
+            .expect("conns lock poisoned")
+            .get(&key)
+            .filter(|conn| conn.close_reason().is_none())
+            .cloned();
+        let Some(open) = open else {
+            return self.dial(peer, alpn).await;
+        };
+        if self.heard_lately(&open) {
+            return Ok(open);
         }
+        let answers = answers(&open);
+        tokio::pin!(answers);
+        let started = Instant::now();
+        let answered = match tokio::time::timeout(QUIET, &mut answers).await {
+            Ok(answered) => answered,
+            Err(_) => tokio::select! {
+                answered = &mut answers => answered,
+                dialed = self.dial(peer, alpn) => match dialed {
+                    Ok(dialed) => return Ok(dialed),
+                    // Something else may be at the old address by now.
+                    Err(_) => answers.as_mut().await,
+                },
+            },
+        };
+        if answered {
+            let mut heard = self.heard.lock().expect("heard lock poisoned");
+            heard.retain(|_, at| at.elapsed() < HEARD_FOR);
+            heard.insert(open.stable_id(), Instant::now());
+            return Ok(open.clone());
+        }
+        // iroh may not have noticed yet, and then sends to the old address without looking for a
+        // new one. Dialing again makes it look.
+        if let Ok(Ok(dialed)) = tokio::time::timeout(REDIAL, self.dial(peer, alpn)).await {
+            return Ok(dialed);
+        }
+        let left = (DIAL_TIMEOUT + 2 * REDIAL).saturating_sub(started.elapsed());
+        tokio::time::timeout(left.max(REDIAL), self.dial(peer, alpn))
+            .await
+            .map_err(|_| anyhow!("timed out connecting to {}", peer.fmt_short()))?
+    }
+
+    /// Whether `conn` answered in the last [`HEARD_FOR`].
+    fn heard_lately(&self, conn: &Connection) -> bool {
+        self.heard
+            .lock()
+            .expect("heard lock poisoned")
+            .get(&conn.stable_id())
+            .is_some_and(|at| at.elapsed() < HEARD_FOR)
+    }
+
+    /// Connects to `peer` on `alpn`, and keeps the connection for later calls.
+    async fn dial(&self, peer: EndpointId, alpn: &[u8]) -> Result<Connection> {
+        let key = (peer, alpn.to_vec());
         // The dialing side presents its certificate first. Peers never send theirs to a
         // machine they don't know, and only let this one in once they have its certificate.
         // Again after being turned away, in case the peer lost it.
@@ -1476,6 +1544,28 @@ impl Inner {
             Credential::Ssh(_) => false,
         };
         (!signed_in).then_some(from)
+    }
+}
+
+/// Asks the peer for a sign of life on `conn` and waits until anything arrives. False when the
+/// connection closes first.
+async fn answers(conn: &Connection) -> bool {
+    let arrived = || conn.stats().udp_rx.datagrams;
+    let before = arrived();
+    // Two packets, as the answer to a single one is held back for a while.
+    let _ = conn.send_datagram(Default::default());
+    let mut wait = Duration::from_millis(1);
+    tokio::time::sleep(wait).await;
+    let _ = conn.send_datagram(Default::default());
+    loop {
+        if conn.close_reason().is_some() {
+            return false;
+        }
+        if arrived() != before {
+            return true;
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(ANSWER_POLL);
     }
 }
 

@@ -41,6 +41,8 @@ use crate::routes::RouteTable;
 pub const CLOSE_NOT_ALLOWED: u32 = 0x403;
 /// QUIC close code for the second of two connections between the same peers.
 pub const CLOSE_DUPLICATE: u32 = 0x409;
+/// How far apart the connections of two peers that dialed each other at once can come up.
+const BOTH_DIALED: Duration = Duration::from_secs(10);
 /// Packets held per peer while its connection is being dialed.
 const MAX_QUEUED: usize = 32;
 /// Most packets handled in one go, each way.
@@ -168,13 +170,19 @@ impl Link {
     }
 }
 
+/// The connection in use with a peer.
+struct Current {
+    conn: Connection,
+    since: Instant,
+}
+
 pub struct Engine {
     config: EngineConfig,
     table: RwLock<RouteTable>,
     peers: Mutex<Vec<Peer>>,
     /// Host routes to peers in `table`: overlay and IPv4 addresses.
     hosts: Mutex<Vec<(IpNet, EndpointId)>>,
-    conns: Mutex<HashMap<EndpointId, Connection>>,
+    conns: Mutex<HashMap<EndpointId, Current>>,
     queued: Mutex<HashMap<EndpointId, Vec<Packet>>>,
     fragmenter: Mutex<Fragmenter>,
     to_device: mpsc::Sender<Bytes>,
@@ -266,7 +274,7 @@ impl Engine {
 
     /// Sends `packets` to `peer`, or queues them and dials it.
     fn send_to(self: &Arc<Self>, peer: EndpointId, packets: &mut Vec<Packet>) {
-        let conn = self.lock_conns().get(&peer).cloned();
+        let conn = self.lock_conns().get(&peer).map(|c| c.conn.clone());
         match conn {
             Some(conn) => self.send(&conn, packets.drain(..)),
             None => {
@@ -407,7 +415,7 @@ impl Engine {
             *old = hosts;
             *held_peers = peers;
         }
-        for (peer, conn) in self.lock_conns().iter() {
+        for (peer, Current { conn, .. }) in self.lock_conns().iter() {
             if !policy.authorize(peer, &Capability::Tun) {
                 tracing::info!(peer = %peer.fmt_short(), "tun no longer allowed");
                 conn.close(CLOSE_NOT_ALLOWED.into(), b"tun not allowed");
@@ -460,7 +468,7 @@ impl Engine {
                 Ok(conn) => {
                     engine.register(conn);
                     // The peer may have dialed too, and its connection won the tie.
-                    let Some(conn) = engine.lock_conns().get(&peer).cloned() else {
+                    let Some(conn) = engine.lock_conns().get(&peer).map(|c| c.conn.clone()) else {
                         return;
                     };
                     engine.send(&conn, queued.unwrap_or_default().into_iter());
@@ -473,8 +481,10 @@ impl Engine {
     /// Starts using a connection to a peer, dialed or accepted: reads its datagrams and
     /// exchanges route adverts. Closes it if the peer lacks the `tun` cap.
     ///
-    /// When both peers dialed, both keep the connection dialed by the peer with the
-    /// smaller id and close the other, so they agree without talking about it.
+    /// When both peers dialed at once, both keep the connection dialed by the peer with the
+    /// smaller id and close the other, so they agree without talking about it. Later than
+    /// that, the new one replaces the old: a peer only dials when it has no connection, as
+    /// after it was killed, which leaves one here that looks open.
     pub fn register(self: &Arc<Self>, conn: Connection) {
         let peer = conn.remote_id();
         if !self.config.policy.authorize(&peer, &Capability::Tun) {
@@ -484,8 +494,14 @@ impl Engine {
         }
         {
             let mut conns = self.lock_conns();
-            if let Some(existing) = conns.get(&peer).filter(|c| c.close_reason().is_none()) {
-                let duplicate = if self.preferred(existing) && !self.preferred(&conn) {
+            if let Some(Current {
+                conn: existing,
+                since,
+            }) = conns.get(&peer).filter(|c| c.conn.close_reason().is_none())
+            {
+                let both_dialed = since.elapsed() < BOTH_DIALED;
+                let duplicate = if both_dialed && self.preferred(existing) && !self.preferred(&conn)
+                {
                     &conn
                 } else {
                     existing
@@ -495,7 +511,11 @@ impl Engine {
                     return;
                 }
             }
-            conns.insert(peer, conn.clone());
+            let current = Current {
+                conn: conn.clone(),
+                since: Instant::now(),
+            };
+            conns.insert(peer, current);
         }
 
         let engine = self.clone();
@@ -506,7 +526,7 @@ impl Engine {
                 let mut conns = engine.lock_conns();
                 let current = conns
                     .get(&peer)
-                    .is_some_and(|c| c.stable_id() == conn.stable_id());
+                    .is_some_and(|c| c.conn.stable_id() == conn.stable_id());
                 if current {
                     conns.remove(&peer);
                 }
@@ -697,15 +717,15 @@ impl Engine {
     pub fn links(&self) -> Vec<Link> {
         self.lock_conns()
             .iter()
-            .filter(|(_, c)| c.close_reason().is_none())
-            .map(|(peer, conn)| Link::of(*peer, conn))
+            .filter(|(_, c)| c.conn.close_reason().is_none())
+            .map(|(peer, c)| Link::of(*peer, &c.conn))
             .collect()
     }
 
     /// Closes all connections and stops all tasks. Every route reported as added is
     /// reported as removed.
     pub fn shutdown(&self) {
-        for conn in self.lock_conns().drain().map(|(_, c)| c) {
+        for conn in self.lock_conns().drain().map(|(_, c)| c.conn) {
             conn.close(0u32.into(), b"tun down");
         }
         for task in self.lock_tasks().drain(..) {
@@ -721,7 +741,7 @@ impl Engine {
         }
     }
 
-    fn lock_conns(&self) -> std::sync::MutexGuard<'_, HashMap<EndpointId, Connection>> {
+    fn lock_conns(&self) -> std::sync::MutexGuard<'_, HashMap<EndpointId, Current>> {
         self.conns.lock().expect("conns lock")
     }
 

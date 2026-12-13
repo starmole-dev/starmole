@@ -320,6 +320,7 @@ or `/etc/starmole` for a daemon running as root:
 | `cert` | This machine's certificate chain. |
 | `ssh.cert` | An SSH certificate for this machine's key, used when there's no `cert`. |
 | `peers` | Certificates and the revocation list learned from other members. |
+| `listen` | The UDP ports the daemon used last, so it takes the same ones after a restart. |
 | `connections.log` | Who connected and what they did; `starmole log` shows it. Moves to `connections.log.1` at 8 MiB. Long values are cut, and a flood of refusals is summed up in one line, so nobody can push the history out by being turned away a lot. |
 | `network.key` | The network key, on the machine that ran `starmole net init`, sealed with a passphrase if you gave one. Only commands read it. `--network-key` keeps it somewhere else. |
 | `network.state` | The last revocation list and policy signed with it there. |

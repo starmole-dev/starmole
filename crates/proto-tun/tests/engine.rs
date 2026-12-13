@@ -708,3 +708,78 @@ async fn accept_routes_leaves_out_what_would_take_over_other_traffic() {
     all_v4.sort();
     assert_eq!(taken, all_v4);
 }
+
+/// Two engines that only know each other. The first has the smaller id, and dials the second
+/// where it is at first, which doesn't dial until it's back.
+struct Two {
+    net: NetworkId,
+    keys: [SecretKey; 2],
+}
+
+impl Two {
+    fn new() -> Self {
+        let mut keys = [SecretKey::generate(), SecretKey::generate()];
+        keys.sort_by_key(|key| key.public());
+        let net = NetworkId::new(SecretKey::generate().public());
+        Self { net, keys }
+    }
+
+    fn start(&self, n: usize, ep: Endpoint, other: Option<EndpointAddr>) -> Node {
+        let (me, peer_id) = (self.keys[n].public(), self.keys[1 - n].public());
+        let policy = format!("[[peer]]\nname = \"p\"\nnode = \"{peer_id}\"\ncaps = [\"tun\"]\n");
+        let config = EngineConfig {
+            me,
+            overlay: overlay_addr(&self.net, &me),
+            ipv4: Some(Ipv4Addr::new(100, 64, 0, n as u8 + 1)),
+            peers: vec![peer(peer_id, overlay_addr(&self.net, &peer_id), None, &[])],
+            exposed: vec![],
+            accept_routes: AcceptRoutes::None,
+            connected: Arc::new(Vec::new),
+            policy: Arc::new(AllowlistPolicy::from_config(
+                &Config::parse(&policy).unwrap(),
+            )),
+            dialer: dialer(&ep, other),
+            on_route: Arc::new(|_| ()),
+            max_datagram: None,
+            own_udp_ports: vec![],
+        };
+        start_node(ep, config, Arc::default())
+    }
+}
+
+/// The second dies without closing anything and dials the first when it's back.
+#[test]
+fn a_peer_back_from_a_crash_is_taken_at_once() {
+    let (here, there) = (
+        tokio::runtime::Runtime::new().unwrap(),
+        tokio::runtime::Runtime::new().unwrap(),
+    );
+    let two = Two::new();
+    let (b, b_addr) = there.block_on(async {
+        let ep = bind_with(two.keys[1].clone()).await;
+        let addr = loopback_addr(&ep);
+        (two.start(1, ep, None), addr)
+    });
+    let a = here.block_on(async {
+        let ep = bind_with(two.keys[0].clone()).await;
+        let a = two.start(0, ep, Some(b_addr));
+        a.engine.connect_peers();
+        wait_for(|| a.engine.links().len() == 1 && b.engine.links().len() == 1).await;
+        a
+    });
+    there.shutdown_background();
+    std::mem::forget(b);
+
+    here.block_on(async {
+        // Past the time in which both may have dialed.
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let ep = bind_with(two.keys[1].clone()).await;
+        let mut b = two.start(1, ep, Some(loopback_addr(a.router.endpoint())));
+        b.engine.connect_peers();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(b.engine.links().len(), 1, "turned away");
+        let packet = packet(a.overlay.into(), b.overlay.into(), b"hi");
+        a.send.send(packet.clone()).await.unwrap();
+        b.expect(&packet).await;
+    });
+}

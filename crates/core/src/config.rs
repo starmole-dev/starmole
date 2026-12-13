@@ -118,6 +118,11 @@ impl ConfigDir {
         self.path.join("peers")
     }
 
+    /// The addresses the daemon listened on last, to listen there again.
+    pub fn listen_addrs(&self) -> PathBuf {
+        self.path.join("listen")
+    }
+
     /// The network key's cert making this node an issuer, from `starmole cert install`.
     pub fn issuer_cert(&self) -> PathBuf {
         self.path.join("issuer.cert")
