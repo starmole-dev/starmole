@@ -1,8 +1,12 @@
+mod common;
+
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use common::Slow;
 use iroh::SecretKey;
+use iroh::endpoint::Connection;
 use iroh::protocol::Router;
 use starmole_core::config::Config;
 use starmole_core::framing::{read_frame, write_frame};
@@ -13,6 +17,7 @@ use starmole_proto_shell::client::session;
 use starmole_proto_shell::server::ShellServer;
 use starmole_proto_shell::{ALPN, ServerFrame, ShellReply, ShellRequest};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 struct Harness {
     router: Router,
@@ -289,5 +294,74 @@ async fn exec_cap_does_not_grant_a_shell() {
     let h = Harness::new(r#"["exec"]"#).await;
     let err = h.run("echo nope", b"", no_resizes()).await.unwrap_err();
     assert!(err.to_string().contains("denied"), "{err}");
+    h.shutdown().await;
+}
+
+/// Runs `command`, taking its output with `output`. Returns the exit code and how many bytes
+/// came.
+async fn shell_into(conn: Connection, command: String, mut output: Slow) -> (i32, usize) {
+    let (send, recv) = conn.open_bi().await.unwrap();
+    let request = ShellRequest {
+        term: "dumb".into(),
+        cols: 100,
+        rows: 40,
+        env: vec![],
+        command: Some(vec![command]),
+        forwards: vec![],
+        user: None,
+    };
+    let none = ClientForwards::none();
+    // Input that stays open and says nothing.
+    let (_open, input) = tokio::io::duplex(1);
+    let code = session(
+        recv,
+        send,
+        &request,
+        &none,
+        input,
+        &mut output,
+        no_resizes(),
+    )
+    .await
+    .unwrap();
+    (code, output.taken)
+}
+
+/// The shell is done long before its output has been taken.
+#[tokio::test]
+async fn a_slow_reader_gets_all_the_output() {
+    let h = Harness::new(r#"["shell"]"#).await;
+    let mut runs = JoinSet::new();
+    for (size, pause, rate) in [
+        (1_290_000, 3, 1e9),
+        (1_320_000, 3, 1e9),
+        (1_350_000, 3, 1e9),
+        (1_400_000, 0, 1e5),
+    ] {
+        let command = format!("stty raw -echo; head -c {size} /dev/zero; exit 3");
+        let out = Slow::new(Duration::from_secs(pause), rate);
+        let run = shell_into(h.conn.clone(), command, out);
+        runs.spawn(async move { assert_eq!(run.await, (3, size)) });
+    }
+    runs.join_all().await;
+    h.shutdown().await;
+}
+
+/// What a shell leaves running doesn't keep the session open, whatever it prints.
+#[tokio::test]
+async fn the_session_ends_soon_after_the_shell() {
+    let h = Harness::new(r#"["shell"]"#).await;
+    for left_running in [
+        "sleep 20",
+        "while sleep 0.1; do echo x; done",
+        "timeout 20 yes",
+    ] {
+        let command = format!("(trap '' HUP; {left_running}) & sleep 0.2; exit 3");
+        let out = Slow::new(Duration::ZERO, 1e9);
+        let started = Instant::now();
+        assert_eq!(shell_into(h.conn.clone(), command, out).await.0, 3);
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(4), "{left_running}: {took:?}");
+    }
     h.shutdown().await;
 }

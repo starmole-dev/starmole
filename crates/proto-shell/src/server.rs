@@ -14,9 +14,11 @@ use starmole_core::policy::{Capability, Policy};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::account::Runner;
 use crate::channels::{ChannelMsg, Channels, ServerForwards};
+use crate::drain::Drain;
 use crate::pty::{self, Pty};
 use crate::{
     ClientFrame, ServerFrame, ShellReply, ShellRequest, Slot, is_forwarded_env, runner,
@@ -24,9 +26,12 @@ use crate::{
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long to keep forwarding output after the child exits, for processes that
-/// inherited the PTY and keep it open.
+/// How long to wait for more output after the child exits, for processes that inherited the
+/// PTY and keep it open.
 const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(500);
+/// More than a shell can have written that's still here when it exits: 512 KB in the queue
+/// and a little in the PTY.
+const LEFT_AT_EXIT: usize = 1024 * 1024;
 const EOF_CHAR: u8 = 0x04;
 /// How long a shell gets to exit after a hangup before its process group is killed.
 const KILL_AFTER_HANGUP: Duration = Duration::from_secs(2);
@@ -179,8 +184,7 @@ impl Session {
 
         let result = async {
             let mut output_done = false;
-            let drain = tokio::time::sleep(Duration::MAX);
-            tokio::pin!(drain);
+            let mut drain = Drain::new(DRAIN_AFTER_EXIT, LEFT_AT_EXIT);
 
             while exit_code.is_none() || !output_done {
                 tokio::select! {
@@ -205,16 +209,20 @@ impl Session {
                     Some(msg) = channel_out.recv() => {
                         write_frame(send, &ServerFrame::Channel(msg)).await?
                     }
-                    chunk = output.recv(), if !output_done => match chunk {
-                        Some(data) => write_frame(send, &ServerFrame::Data(data)).await?,
+                    chunk = output.recv(), if !output_done && drain.open() => match chunk {
+                        Some(data) => {
+                            let (bytes, since) = (data.len(), Instant::now());
+                            write_frame(send, &ServerFrame::Data(data)).await?;
+                            drain.sent(bytes, since);
+                        }
                         None => output_done = true,
                     },
                     status = &mut exited, if exit_code.is_none() => {
                         let status = status?.context("waiting for shell")?;
                         exit_code = Some(pty::exit_code(status));
-                        drain.as_mut().reset(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
+                        drain.start();
                     }
-                    () = &mut drain => break,
+                    () = drain.done(), if output.is_empty() || !drain.open() => break,
                 }
             }
 

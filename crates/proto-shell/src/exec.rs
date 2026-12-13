@@ -22,8 +22,10 @@ use starmole_core::policy::{Capability, Policy};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use crate::channels::{ChannelMsg, Channels, ClientForwards, Forward, ServerForwards};
+use crate::drain::Drain;
 use crate::{
     REPLY_TIMEOUT, ShellReply, Slot, forwarded_env, is_forwarded_env, read_reply, runner,
     spawn_frame_reader,
@@ -32,10 +34,13 @@ use crate::{
 pub const ALPN: &[u8] = b"starmole/exec/1";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long to keep forwarding output after the command exits, for background
-/// processes that inherited its stdout or stderr.
+/// How long to wait for more output after the command exits, for background processes that
+/// inherited its stdout or stderr.
 const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
 const CHUNK: usize = 64 * 1024;
+/// More than a command can have written that's still here when it exits: 2 MB in the queue,
+/// and at most 1 MB in each of two pipes.
+const LEFT_AT_EXIT: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecRequest {
@@ -199,8 +204,7 @@ where
 
     let mut exit_code = None;
     let mut output_done = false;
-    let drain = tokio::time::sleep(Duration::MAX);
-    tokio::pin!(drain);
+    let mut drain = Drain::new(DRAIN_AFTER_EXIT, LEFT_AT_EXIT);
 
     while exit_code.is_none() || !output_done {
         tokio::select! {
@@ -209,8 +213,16 @@ where
             Some(msg) = channel_out.recv() => {
                 write_frame(&mut send, &ExecServerFrame::Channel(msg)).await?;
             }
-            frame = output.recv(), if !output_done => match frame {
-                Some(frame) => write_frame(&mut send, &frame).await?,
+            frame = output.recv(), if !output_done && drain.open() => match frame {
+                Some(frame) => {
+                    let since = Instant::now();
+                    let bytes = match &frame {
+                        ExecServerFrame::Stdout(data) | ExecServerFrame::Stderr(data) => data.len(),
+                        ExecServerFrame::Channel(_) | ExecServerFrame::Exit(_) => 0,
+                    };
+                    write_frame(&mut send, &frame).await?;
+                    drain.sent(bytes, since);
+                }
                 None => output_done = true,
             },
             status = child.wait(), if exit_code.is_none() => {
@@ -218,9 +230,9 @@ where
                 // Reaped: its id may be reused, and what it left running may keep going.
                 group.disarm();
                 exit_code = Some(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
-                drain.as_mut().reset(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
+                drain.start();
             }
-            () = &mut drain => break,
+            () = drain.done(), if output.is_empty() || !drain.open() => break,
         }
     }
 

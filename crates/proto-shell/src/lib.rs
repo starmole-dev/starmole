@@ -8,6 +8,7 @@
 pub mod account;
 pub mod channels;
 pub mod client;
+mod drain;
 pub mod exec;
 mod pty;
 pub mod server;
