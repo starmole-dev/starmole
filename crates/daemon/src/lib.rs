@@ -958,8 +958,25 @@ impl Inner {
     /// Reads this node's certificate again, for use in `network`.
     fn use_certificate(&self, network: Option<NetworkId>, ssh_cas: Vec<SshCa>) {
         let own = own_credential(&self.dir, &self.endpoint.id(), network);
-        self.membership.configure(network, own, ssh_cas);
+        if self.membership.configure(network, own, ssh_cas) {
+            self.show_new_certificate();
+        }
         self.cert_changed.notify_one();
+    }
+
+    /// Shows this machine's new certificate to the members it's connected to, who go by the
+    /// old one until they see it. The rest see it when this machine next connects to them.
+    fn show_new_certificate(&self) {
+        let connected: HashSet<EndpointId> = self
+            .live_connections()
+            .iter()
+            .map(|conn| conn.remote_id())
+            .filter(|peer| self.policy.is_member(peer))
+            .collect();
+        for peer in connected {
+            let membership = self.membership.clone();
+            tokio::spawn(async move { membership.learn_peer(peer).await });
+        }
     }
 
     async fn apply(&self, config: Config) -> Result<()> {

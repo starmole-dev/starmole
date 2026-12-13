@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -241,7 +241,7 @@ struct Inner {
     path: Option<PathBuf>,
     state: RwLock<Option<State>>,
     failed: Mutex<HashMap<EndpointId, Instant>>,
-    /// Peers that took this node's certificate since it started.
+    /// Peers that took this node's current certificate since it started.
     introduced: Mutex<HashSet<EndpointId>>,
     /// Cert cache version last saved.
     saved: AtomicU64,
@@ -338,19 +338,21 @@ impl Membership {
 
     /// Sets this node's network, own credential and trusted SSH CAs, on start and reload.
     /// Credentials and revocations for a newly configured network are loaded from disk;
-    /// learned credentials that no longer verify are dropped.
+    /// learned credentials that no longer verify are dropped. Returns whether this node has
+    /// a new credential. Peers need to see it from this node itself: when it comes from
+    /// another signer than the old one, they don't take it from anybody else.
     pub fn configure(
         &self,
         network: Option<NetworkId>,
         own: Option<Credential>,
         ssh_cas: Vec<SshCa>,
-    ) {
+    ) -> bool {
         let Some(network) = network else {
             *self.0.state.write().expect("membership lock poisoned") = None;
             self.0.certs.clear();
             self.0.certs.clear_own();
             self.clear_failures();
-            return;
+            return false;
         };
         let (fresh, new_own) = {
             let mut state = self.0.state.write().expect("membership lock poisoned");
@@ -370,12 +372,15 @@ impl Membership {
                 usable,
             });
             self.cache_own(state);
+            if fresh || new_own {
+                self.lock_introduced().clear();
+            }
             (fresh, new_own)
         };
         if fresh {
             self.0.certs.clear();
             if let Some((known, usable)) = self.load() {
-                self.merge(known);
+                self.merge(known, None);
                 self.restore_usable(usable);
             }
         }
@@ -386,6 +391,7 @@ impl Membership {
         if new_own {
             self.sync_soon();
         }
+        new_own
     }
 
     /// Whether to act on the network policy, as `[policy] follow` says.
@@ -574,14 +580,14 @@ impl Membership {
         }
     }
 
-    /// Whether `peer` took this node's certificate since it started, so it can let this
-    /// node in.
+    /// Whether `peer` took this node's current certificate since it started, so it can let
+    /// this node in.
     pub fn introduced(&self, peer: &EndpointId) -> bool {
-        self.0
-            .introduced
-            .lock()
-            .expect("membership lock poisoned")
-            .contains(peer)
+        self.lock_introduced().contains(peer)
+    }
+
+    fn lock_introduced(&self) -> MutexGuard<'_, HashSet<EndpointId>> {
+        self.0.introduced.lock().expect("membership lock poisoned")
     }
 
     /// Swaps credentials with `peer` now. Fails with [`Refused`] when the peer won't take this
@@ -590,13 +596,6 @@ impl Membership {
         let result = tokio::time::timeout(TIMEOUT, self.exchange(peer))
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
-        if result.is_ok() {
-            self.0
-                .introduced
-                .lock()
-                .expect("membership lock poisoned")
-                .insert(peer);
-        }
         self.save_if_changed();
         result
     }
@@ -678,10 +677,11 @@ impl Membership {
             let head: Head = read_frame(&mut recv)
                 .await?
                 .context("peer closed without replying")?;
-            self.take(ours.network, Some(head), Vec::new());
+            self.take(peer, ours.network, Some(head), Vec::new());
             let mut theirs = HashSet::new();
             recv_chunks(&mut recv, |chunk: Vec<Fingerprint>| theirs.extend(chunk)).await?;
-            recv_chunks(&mut recv, |chunk| self.take(ours.network, None, chunk)).await?;
+            let take = |chunk| self.take(peer, ours.network, None, chunk);
+            recv_chunks(&mut recv, take).await?;
             send_chunks(&mut send, ours.missing_from(&theirs)).await?;
             send.finish()?;
             send.stopped().await?;
@@ -694,15 +694,22 @@ impl Membership {
         synced
     }
 
-    /// Takes what a peer sent in a sync: its revocation list and policy, or credentials.
-    fn take(&self, network: NetworkId, head: Option<Head>, credentials: Vec<Credential>) {
+    /// Takes what `peer` sent in a sync: its revocation list and policy, or credentials.
+    fn take(
+        &self,
+        peer: EndpointId,
+        network: NetworkId,
+        head: Option<Head>,
+        credentials: Vec<Credential>,
+    ) {
         let (revocations, policy) = head.map_or((None, None), |h| (h.revocations, h.policy));
-        self.merge(Known {
+        let known = Known {
             network,
             credentials,
             revocations,
             policy,
-        });
+        };
+        self.merge(known, Some(peer));
     }
 
     /// Syncs with a few members now, before the network key signs a new revocation list or
@@ -760,8 +767,9 @@ impl Membership {
     }
 
     /// Takes the revocation list and credentials from `known`, keeping whichever credential
-    /// per node was issued last. Credentials that don't verify are skipped.
-    fn merge(&self, known: Known) {
+    /// per node was issued last. Credentials that don't verify are skipped. The one for
+    /// `from`, the peer it came from, is that machine's own choice.
+    fn merge(&self, known: Known, from: Option<EndpointId>) {
         let me = self.0.endpoint.id();
         let before = self.certs_version();
         let (revoked, new_policy, new_own) = {
@@ -787,10 +795,15 @@ impl Membership {
             for credential in known.credentials.into_iter().take(MAX_CREDENTIALS) {
                 match credential.subject() {
                     Some(subject) if subject != me => {
-                        let _ =
-                            self.0
-                                .certs
-                                .insert(credential, Source::Relayed, &trust, &subject, now);
+                        let source = if from == Some(subject) {
+                            Source::Subject
+                        } else {
+                            Source::Relayed
+                        };
+                        let _ = self
+                            .0
+                            .certs
+                            .insert(credential, source, &trust, &subject, now);
                     }
                     Some(_) => {
                         let held = own.as_ref().or(state.own.as_ref());
@@ -931,6 +944,10 @@ impl Membership {
             &peer,
             cert::now(),
         )?;
+        // Unless this node got another one meanwhile, which the peer hasn't seen.
+        if state.own.as_ref() == Some(&hello.credential) {
+            self.lock_introduced().insert(peer);
+        }
         Ok(())
     }
 
@@ -973,6 +990,7 @@ impl Membership {
     }
 
     async fn serve_sync(&self, conn: &Connection) -> Result<()> {
+        let peer = conn.remote_id();
         let (mut send, mut recv) = conn.accept_bi().await?;
         let offer: Offer = tokio::time::timeout(TIMEOUT, read_frame(&mut recv))
             .await
@@ -993,13 +1011,14 @@ impl Membership {
             let head: Head = read_frame(&mut recv)
                 .await?
                 .context("peer closed without syncing")?;
-            self.take(ours.network, Some(head), Vec::new());
+            self.take(peer, ours.network, Some(head), Vec::new());
             let mut theirs = HashSet::new();
             recv_chunks(&mut recv, |chunk: Vec<Fingerprint>| theirs.extend(chunk)).await?;
             write_frame(&mut send, &ours.head()).await?;
             send_chunks(&mut send, ours.fingerprints()).await?;
             send_chunks(&mut send, ours.missing_from(&theirs)).await?;
-            recv_chunks(&mut recv, |chunk| self.take(ours.network, None, chunk)).await?;
+            let take = |chunk| self.take(peer, ours.network, None, chunk);
+            recv_chunks(&mut recv, take).await?;
             send.finish()?;
             anyhow::Ok(())
         };
@@ -1335,7 +1354,8 @@ mod tests {
             "{size} bytes fit in one frame"
         );
         for chunk in many.chunks(1_000) {
-            home.membership.take(net.id, None, chunk.to_vec());
+            home.membership
+                .take(home.id(), net.id, None, chunk.to_vec());
         }
 
         assert_eq!(
@@ -1399,6 +1419,56 @@ mod tests {
             member: Cert::sign(body, &net.key).unwrap(),
             issuer: None,
         })
+    }
+
+    /// A certificate for `node` from an issuer `net` delegated to.
+    fn delegated(net: &Net, node: &SecretKey) -> Credential {
+        let issuer = SecretKey::generate();
+        let limits = IssuerLimits {
+            max_ttl: 3_600,
+            names: vec!["*".into()],
+            ..IssuerLimits::default()
+        };
+        let body = |issuer: &SecretKey, subject: &SecretKey, claims| {
+            let (issuer, subject) = (issuer.public(), subject.public());
+            CertBody::new(net.id, issuer, subject, cert::now() - 5, 3_600, claims)
+        };
+        let member = Member {
+            name: "other".into(),
+            ..Member::default()
+        };
+        Credential::Chain(Chain {
+            member: Cert::sign(body(&issuer, node, Claims::Member(member)), &issuer).unwrap(),
+            issuer: Some(
+                Cert::sign(body(&net.key, &issuer, Claims::Issuer(limits)), &net.key).unwrap(),
+            ),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_nodes_own_certificate_counts_in_a_sync_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = Net::new();
+        let home = Node::start(&net, &dir, "home").await;
+        let laptop = Node::start(&net, &dir, "laptop").await;
+        for (a, b) in [(&home, &laptop), (&laptop, &home)] {
+            a.reach(b);
+            a.membership.check(b.id()).await.unwrap();
+        }
+        let new = delegated(&net, &laptop.key);
+        laptop
+            .membership
+            .configure(Some(net.id), Some(new.clone()), vec![]);
+        let held = |node: &Node| node.membership.0.certs.credential(&laptop.id());
+        // It asks home to sync, and home asks it.
+        home.membership.sync_with(laptop.id()).await.unwrap();
+        assert_eq!(held(&home), Some(new.clone()), "asking");
+        let newer = delegated(&net, &laptop.key);
+        laptop
+            .membership
+            .configure(Some(net.id), Some(newer.clone()), vec![]);
+        laptop.membership.sync_with(home.id()).await.unwrap();
+        assert_eq!(held(&home), Some(newer.clone()), "asked");
     }
 
     #[tokio::test]
@@ -1501,7 +1571,7 @@ mod tests {
             revocations: Some(net.revoke(1, &gone)),
             policy: Some(net.policy(1)),
         };
-        home.membership.merge(known);
+        home.membership.merge(known, None);
         assert!(home.knows(&work));
 
         let endpoint = bind_with(home.key.clone()).await;
