@@ -17,14 +17,28 @@ const STRANGER_STREAMS: VarInt = VarInt::from_u32(8);
 /// biggest thing in one is a certificate.
 pub const STRANGER_FRAME: usize = 64 * 1024;
 
-/// QUIC's defaults.
-const MEMBER_WINDOW: VarInt = VarInt::MAX;
+/// How much one stream may have on its way: 335 Mbit/s at 100 ms. QUIC's default is enough
+/// for 100.
+const STREAM_WINDOW: VarInt = VarInt::from_u32(4 * 1024 * 1024);
+/// What may have arrived on a member's connection without being read yet, on all streams
+/// together. About what QUIC's defaults come to, 100 streams each way with 1.25 MB. When 64
+/// streams have stopped being read and are full, the connection's others wait too.
+const MEMBER_WINDOW: VarInt = VarInt::from_u32(256 * 1024 * 1024);
+/// QUIC's default.
 const MEMBER_STREAMS: VarInt = VarInt::from_u32(100);
+
+/// iroh's default transport settings with a member's limits, for connections this machine
+/// opens: it knows who it's calling.
+pub fn dialed() -> QuicTransportConfigBuilder {
+    QuicTransportConfig::builder()
+        .stream_receive_window(STREAM_WINDOW)
+        .receive_window(MEMBER_WINDOW)
+}
 
 /// iroh's default transport settings with a stranger's limits and one two-way stream, for
 /// accepted connections.
 pub fn stranger() -> QuicTransportConfigBuilder {
-    QuicTransportConfig::builder()
+    dialed()
         .receive_window(STRANGER_WINDOW)
         .max_concurrent_bidi_streams(1u32.into())
         .max_concurrent_uni_streams(0u32.into())

@@ -38,9 +38,9 @@ impl Congestion {
         }
     }
 
-    /// iroh's default transport settings with this congestion controller.
+    /// A member's transport settings, see [`limits`], with this congestion controller.
     pub fn transport_config(self) -> QuicTransportConfig {
-        QuicTransportConfig::builder()
+        limits::dialed()
             .congestion_controller_factory(self.factory())
             .build()
     }
