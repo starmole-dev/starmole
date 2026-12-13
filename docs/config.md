@@ -4,7 +4,8 @@
 the one in `--config-dir`). A daemon running as root reads `/etc/starmole/config.toml`. Every
 section is optional. The daemon notices edits within a couple of seconds and applies them
 without restarting (`starmole reload` does it right away); the tun device only restarts if its own
-settings changed. A file that doesn't parse is logged and the running config kept.
+settings changed. A file that doesn't parse is logged and the running config kept. So is one
+that's suddenly gone or empty, unless you ask for it with `starmole reload`.
 
 A full example:
 

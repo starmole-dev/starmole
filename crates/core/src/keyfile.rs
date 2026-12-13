@@ -1,9 +1,9 @@
 //! Secret keys stored on disk as a single line of lowercase hex, mode 0600, and other
 //! private files.
 
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,6 +17,12 @@ use crate::hex;
 
 /// Writes `key` to a new file at `path`. Fails if the file already exists.
 pub fn write_new(path: &Path, key: &SecretKey) -> Result<()> {
+    write_key(path, &format!("{}\n", hex::encode(&key.to_bytes())))
+}
+
+/// Writes `line` to a new file at `path`, making its directory if needed. A file cut short, as
+/// by a full disk, is removed, so it isn't taken for a key next time.
+fn write_key(path: &Path, line: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
@@ -26,9 +32,13 @@ pub fn write_new(path: &Path, key: &SecretKey) -> Result<()> {
         .mode(0o600)
         .open(path)
         .with_context(|| format!("creating {}", path.display()))?;
-    writeln!(file, "{}", hex::encode(&key.to_bytes()))?;
-    file.sync_all()?;
-    Ok(())
+    let written = file
+        .write_all(line.as_bytes())
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    written.with_context(|| format!("writing {}", path.display()))
 }
 
 /// Fails with `missing` when there's no file at `path`. When `path` can't even be looked
@@ -87,18 +97,7 @@ pub fn write_new_sealed(path: &Path, key: &SecretKey, passphrase: &str) -> Resul
         hex::encode(&nonce),
         hex::encode(&sealed)
     );
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    file.write_all(line.as_bytes())?;
-    file.sync_all()?;
-    Ok(())
+    write_key(path, &line)
 }
 
 /// Whether the key at `path` needs a passphrase.
@@ -162,6 +161,16 @@ pub fn load_or_create(path: &Path) -> Result<(SecretKey, bool)> {
 /// crash leaves either the old contents or the new. The temporary file is new each time, so
 /// it never follows a link someone left there or keeps a looser mode.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    rename_over(path, bytes, |_| Ok(())).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Writes `bytes` to a new file, mode 0600 unless `prepare` changes it, and renames it to
+/// `path`.
+fn rename_over(
+    path: &Path,
+    bytes: &[u8],
+    prepare: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let n = WRITES.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
@@ -169,16 +178,51 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("writing {}", tmp.display()))?;
-    let written = file
-        .write_all(bytes)
+        .open(&tmp)?;
+    let written = prepare(&file)
+        .and_then(|()| file.write_all(bytes))
         .and_then(|()| file.sync_all())
         .and_then(|()| fs::rename(&tmp, path));
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    written.with_context(|| format!("writing {}", path.display()))
+    written
+}
+
+/// Replaces what's in the file at `path`, one the user may have made, or makes it. A crash or
+/// a full disk leaves the old contents. It keeps its mode and owner, and a link stays one to
+/// the same file. Where only the file itself may be written, as with one mounted into a
+/// container or in someone else's directory, it's written in place.
+pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // Opened to write first: a file its owner made read-only stays as it is, though its
+    // directory would let it be replaced.
+    let old = match OpenOptions::new().write(true).open(path) {
+        Ok(file) => file.metadata()?,
+        // New, or a link to a file that isn't there yet.
+        Err(e) if e.kind() == ErrorKind::NotFound => return fs::write(path, bytes),
+        Err(e) => return Err(e),
+    };
+    let target = fs::canonicalize(path)?;
+    let renamed = rename_over(&target, bytes, |new| {
+        let made = new.metadata()?;
+        if (made.uid(), made.gid()) != (old.uid(), old.gid()) {
+            fchown(new, Some(old.uid()), Some(old.gid()))?;
+        }
+        new.set_permissions(old.permissions())
+    });
+    match renamed {
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied
+                    | ErrorKind::ReadOnlyFilesystem
+                    | ErrorKind::ResourceBusy
+            ) =>
+        {
+            fs::write(&target, bytes)
+        }
+        renamed => renamed,
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +291,42 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(fs::read(&elsewhere).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn replace_keeps_links_and_modes_and_refuses_read_only_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("dotfiles");
+        fs::create_dir(&elsewhere).unwrap();
+        let (path, target) = (dir.path().join("config.toml"), elsewhere.join("starmole"));
+        std::os::unix::fs::symlink("dotfiles/starmole", &path).unwrap();
+        // Through a link to a file that isn't there yet, then over it.
+        replace(&path, b"one").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        replace(&path, b"two").unwrap();
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"two");
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+
+        // Root writes anywhere.
+        if crate::is_root() {
+            return;
+        }
+        // A directory that takes no new files: in place, the same file as before.
+        let inode = fs::metadata(&target).unwrap().ino();
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o500)).unwrap();
+        let written = replace(&path, b"three");
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700)).unwrap();
+        written.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"three");
+        assert_eq!(fs::metadata(&target).unwrap().ino(), inode);
+
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o444)).unwrap();
+        let refused = replace(&path, b"four").unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&target).unwrap(), b"three");
     }
 
     #[test]

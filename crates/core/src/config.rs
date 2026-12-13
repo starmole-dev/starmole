@@ -16,7 +16,7 @@ use crate::cert::Chain;
 use crate::congestion::Congestion;
 use crate::forward::{ExposeRule, LocalForward, SocksListen};
 use crate::sshcert::SshCa;
-use crate::{EndpointId, network::NetworkId};
+use crate::{EndpointId, keyfile, network::NetworkId};
 
 /// The config directory of a daemon running as root.
 pub const SYSTEM_CONFIG_DIR: &str = "/etc/starmole";
@@ -131,7 +131,7 @@ impl ConfigDir {
     /// Writes `chain` as this node's certificate.
     pub fn save_cert(&self, chain: &Chain) -> Result<()> {
         let path = self.cert_file();
-        std::fs::write(&path, format!("{}\n", chain.to_text()))
+        keyfile::replace(&path, format!("{}\n", chain.to_text()).as_bytes())
             .with_context(|| format!("writing {}", path.display()))
     }
 
@@ -156,7 +156,7 @@ impl ConfigDir {
             return Ok(());
         }
         std::fs::create_dir_all(&self.path)?;
-        std::fs::write(&path, text).map_err(|e| file_error(e, "writing", &path))
+        keyfile::replace(&path, text.as_bytes()).map_err(|e| file_error(e, "writing", &path))
     }
 
     /// Loads `config.toml`, or the defaults if it doesn't exist.

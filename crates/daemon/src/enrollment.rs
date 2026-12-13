@@ -160,7 +160,7 @@ impl Inner {
         // Only once it verifies: a reload wakes this loop again.
         let network = self.config.read().expect("config lock poisoned").network.id;
         if crate::own_chain(&self.dir, &self.endpoint.id(), network).is_some()
-            && let Err(e) = self.reload().await
+            && let Err(e) = self.refresh().await
         {
             tracing::warn!("reload failed: {e:#}");
         }
@@ -262,7 +262,7 @@ impl Inner {
             .map_or(&[][..], |policy| &policy.body().auth);
         let Some((service, kind)) = exchange::pick(services, None, &proof) else {
             install::install(&self.dir, &proof, &me, Some(network))?;
-            return self.reload().await;
+            return self.refresh().await;
         };
         let (send, recv) = self
             .connection(service.node, exchange::ALPN)
@@ -314,6 +314,6 @@ impl Inner {
 
     async fn install(&self, chain: &Chain) -> Result<()> {
         self.dir.save_cert(chain)?;
-        self.reload().await
+        self.refresh().await
     }
 }

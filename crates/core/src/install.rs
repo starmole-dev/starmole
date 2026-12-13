@@ -5,11 +5,11 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
-use crate::EndpointId;
 use crate::cert::{self, Cert, Chain, Revocations};
 use crate::config::ConfigDir;
 use crate::network::NetworkId;
 use crate::sshcert::SshCert;
+use crate::{EndpointId, keyfile};
 
 /// A credential, by kind.
 #[derive(Debug)]
@@ -66,7 +66,7 @@ pub fn install(
             (dir.cert_file(), chain.to_text())
         }
     };
-    std::fs::write(&path, format!("{contents}\n"))
+    keyfile::replace(&path, format!("{contents}\n").as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok((credential, path))
 }

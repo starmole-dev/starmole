@@ -17,7 +17,7 @@ pub mod services;
 mod tun;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -47,7 +47,7 @@ use starmole_core::network::NetworkId;
 pub use starmole_core::policy::Capability;
 use starmole_core::policy::{AllowlistPolicy, CertCache, CertPolicy, Policy};
 use starmole_core::portmap::{self, PortMap};
-use starmole_core::sshcert::SshCert;
+use starmole_core::sshcert::{SshCa, SshCert};
 use starmole_core::{endpoint, keyfile};
 use starmole_proto_fwd::ForwardServer;
 use starmole_proto_shell::account::Account;
@@ -648,15 +648,14 @@ fn watch_certs(inner: Weak<Inner>, mut changes: tokio::sync::watch::Receiver<u64
 /// How often `config.toml`, `cert` and `ssh.cert` are checked for changes.
 const CONFIG_POLL: Duration = Duration::from_secs(2);
 
-/// Reloads when `config.toml`, `cert` or `ssh.cert` changes, as `starmole reload` would. A
-/// config that doesn't parse is logged and the running one kept, so a half-saved file does
-/// no harm.
+/// Takes up changes to `config.toml`, `cert` and `ssh.cert`. See [`Inner::refresh`].
 fn watch_config(inner: Weak<Inner>) -> Task {
     Task(tokio::spawn(async move {
         let stamp = |dir: &ConfigDir| {
             [dir.config_file(), dir.cert_file(), dir.ssh_cert_file()].map(|path| {
+                // The inode too: in the Nix store every file is from 1970.
                 let meta = std::fs::metadata(path).ok()?;
-                Some((meta.modified().ok()?, meta.len()))
+                Some((meta.modified().ok()?, meta.len(), meta.ino()))
             })
         };
         let mut last = match inner.upgrade() {
@@ -671,9 +670,8 @@ fn watch_config(inner: Weak<Inner>) -> Task {
                 continue;
             }
             last = now;
-            match inner.reload().await {
-                Ok(()) => tracing::info!("config changed, reloaded"),
-                Err(e) => tracing::warn!("config changed but wasn't applied: {e:#}"),
+            if let Err(e) = inner.refresh().await {
+                tracing::warn!("config changed but wasn't all applied: {e:#}");
             }
         }
     }))
@@ -873,7 +871,7 @@ impl Inner {
             Request::Install { text } => {
                 let network = self.dir.load_config()?.network.id;
                 let (_, path) = install::install(&self.dir, &text, &self.endpoint.id(), network)?;
-                self.reload().await?;
+                self.refresh().await?;
                 Ok(Response::Installed {
                     path: path.display().to_string(),
                 })
@@ -914,21 +912,58 @@ impl Inner {
 
     /// Re-reads `config.toml` and the certificate, and applies them.
     async fn reload(&self) -> Result<()> {
-        let config = self.dir.load_config()?;
+        self.apply(self.dir.load_config()?).await
+    }
+
+    /// As [`Inner::reload`], when nobody asked for one: after the files changed, or this
+    /// machine got a new certificate. Keeps the running config, with the new certificate, when
+    /// the one on disk doesn't parse, or is gone or empty while this machine is in a network:
+    /// somebody may be halfway through saving it, and applying it would end every session.
+    async fn refresh(&self) -> Result<()> {
+        let error = match self.dir.load_config() {
+            Ok(_) if self.config_lost() => {
+                anyhow!("it's gone or empty; `starmole reload` applies it anyway")
+            }
+            Ok(config) => return self.apply(config).await,
+            Err(e) => e,
+        };
+        tracing::warn!("keeping the config as it was, config.toml can't be used: {error:#}");
+        let (network, ssh_cas) = {
+            let config = self.config.read().expect("config lock poisoned");
+            (config.network.id, config.network.ssh_ca.clone())
+        };
+        self.use_certificate(network, ssh_cas);
+        self.certs_changed();
+        if self.tun.is_up() {
+            self.tun_up().await?;
+        }
+        Ok(())
+    }
+
+    /// Whether `config.toml` is missing or blank though the running config names a network.
+    fn config_lost(&self) -> bool {
+        let text = std::fs::read_to_string(self.dir.config_file()).unwrap_or_default();
+        let config = self.config.read().expect("config lock poisoned");
+        text.trim().is_empty() && config.network.id.is_some()
+    }
+
+    /// Reads this node's certificate again, for use in `network`.
+    fn use_certificate(&self, network: Option<NetworkId>, ssh_cas: Vec<SshCa>) {
+        let own = own_credential(&self.dir, &self.endpoint.id(), network);
+        self.membership.configure(network, own, ssh_cas);
+        self.cert_changed.notify_one();
+    }
+
+    async fn apply(&self, config: Config) -> Result<()> {
         if let Some(lookup) = &self.static_addrs {
             let old = self.config.read().expect("config lock poisoned");
             endpoint::update_static_addrs(lookup, &old, &config);
         }
         self.policy.set(&config);
-        self.membership.configure(
-            config.network.id,
-            own_credential(&self.dir, &self.endpoint.id(), config.network.id),
-            config.network.ssh_ca.clone(),
-        );
+        self.use_certificate(config.network.id, config.network.ssh_ca.clone());
         self.membership.set_issuer(config.network.issuer);
         self.membership.set_follow(config.policy.follow);
         self.membership.set_signed_rules(config.policy.signed_rules);
-        self.cert_changed.notify_one();
         if self.issuer.get().map(|issuer| issuer.network()) != config.network.id {
             self.issuer.set(enrollment::load_issuer(
                 &self.dir,
