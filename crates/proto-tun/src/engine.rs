@@ -434,7 +434,7 @@ impl Engine {
         let mut table = self.table.write().expect("table lock");
         let mut held_hosts = self.hosts.lock().expect("hosts lock");
         let adverts = self.adverts.lock().expect("adverts lock");
-        let before: HashMap<IpNet, EndpointId> = table.entries().iter().copied().collect();
+        let before: HashMap<IpNet, EndpointId> = table.entries().collect();
         let old_hosts: HashSet<IpNet> = held_hosts.iter().map(|(net, _)| *net).collect();
         if let Some(hosts) = hosts {
             *held_hosts = hosts;
@@ -767,9 +767,11 @@ impl Engine {
                 .authorize(&peer, &Capability::Route(IpNet::from(dst)))
     }
 
-    /// Routes currently in the table.
+    /// Routes currently in the table, in order.
     pub fn routes(&self) -> Vec<(IpNet, EndpointId)> {
-        self.table.read().expect("table lock").entries().to_vec()
+        let mut routes: Vec<_> = self.table.read().expect("table lock").entries().collect();
+        routes.sort_unstable();
+        routes
     }
 
     /// Peers with a live connection, with that connection's datagram limit and path.
@@ -794,9 +796,9 @@ impl Engine {
         let hosts = self.hosts.lock().expect("hosts lock");
         // Overlay host routes were never reported: the overlay /48 covers them.
         let reported =
-            |route: &&(IpNet, EndpointId)| route.0.addr().is_ipv4() || !hosts.contains(route);
-        for (net, _) in table.entries().iter().filter(reported) {
-            (self.config.on_route)(RouteEvent::Removed(*net));
+            |route: &(IpNet, EndpointId)| route.0.addr().is_ipv4() || !hosts.contains(route);
+        for (net, _) in table.entries().filter(reported) {
+            (self.config.on_route)(RouteEvent::Removed(net));
         }
     }
 

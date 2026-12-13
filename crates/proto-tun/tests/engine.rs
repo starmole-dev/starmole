@@ -971,3 +971,99 @@ async fn a_host_route_outlives_an_advert_for_it() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(reported(&a), nets(&[ADDR]));
 }
+
+/// Random peers come, go and swap addresses, two sometimes claiming one: after each change
+/// the table holds what the peers alone say it should, and the route events add up to it.
+#[tokio::test]
+async fn random_peer_changes_leave_the_routes_they_should() {
+    use std::collections::BTreeSet;
+    let (a, mut b) = pair(Setup {
+        a_accepts_routes: AcceptRoutes::Only(vec!["0.0.0.0/0".parse().unwrap()]),
+        b_exposed: &["10.9.0.0/16", "10.9.1.0/24", "100.64.0.7/32"],
+        b_may_route: &["0.0.0.0/0"],
+        ..Setup::default()
+    })
+    .await;
+    connect_and_settle(&a, &mut b).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let b_id = b.router.endpoint().id();
+    let others: Vec<EndpointId> = (1..=4u8)
+        .map(|n| SecretKey::from_bytes(&[n; 32]).public())
+        .collect();
+    let advertised: Vec<IpNet> = ["10.9.0.0/16", "10.9.1.0/24", "100.64.0.7/32"]
+        .map(|n| n.parse().unwrap())
+        .to_vec();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let (mut contested, mut changed, mut own) = (0, 0, 0);
+    let mut last: Vec<(IpNet, EndpointId)> = vec![];
+    for round in 0..3000 {
+        // Only B may use tun by A's policy; the others do no more than contest addresses.
+        let covers: &[&str] = match round {
+            0..1000 => &["0.0.0.0/0"],
+            1000..2000 => &["10.9.0.0/16"],
+            _ => &["10.9.1.0/24", "100.64.0.0/24"],
+        };
+        let b_ip = (below(6) > 0).then(|| Ipv4Addr::new(100, 64, 0, 1 + below(8) as u8));
+        let mut peers = vec![peer(b_id, b.overlay, b_ip, covers)];
+        for id in &others {
+            if below(2) == 0 {
+                let ip = Ipv4Addr::new(100, 64, 0, 1 + below(16) as u8);
+                peers.push(peer(
+                    *id,
+                    overlay_addr(&NetworkId::new(*id), id),
+                    Some(ip),
+                    &[],
+                ));
+            }
+        }
+        let at = below(peers.len() as u64) as usize;
+        peers.swap(0, at);
+        a.engine.set_peers(peers.clone());
+
+        let claims = peers
+            .iter()
+            .filter(|p| p.ipv4 == b_ip && b_ip.is_some())
+            .count();
+        contested += u32::from(claims > 1);
+        own += u32::from(b_ip == Some(a.ipv4));
+        let b_net = b_ip
+            .filter(|ip| claims == 1 && *ip != a.ipv4)
+            .map(|ip| IpNet::from(IpAddr::V4(ip)));
+        let covers: Vec<IpNet> = covers.iter().map(|n| n.parse().unwrap()).collect();
+        let mut expected: BTreeSet<_> = advertised
+            .iter()
+            .filter(|net| covers.iter().any(|c| c.contains(*net)))
+            .map(|net| (*net, b_id))
+            .collect();
+        expected.insert((IpNet::from(IpAddr::V6(b.overlay)), b_id));
+        expected.extend(b_net.map(|net| (net, b_id)));
+        let routes = a.engine.routes();
+        assert_eq!(routes, Vec::from_iter(expected), "round {round}");
+        changed += u32::from(routes != last);
+        last = routes;
+
+        let mut reported = BTreeSet::new();
+        for event in a.routes.lock().unwrap().iter() {
+            match event {
+                RouteEvent::Added(net) => reported.insert(*net),
+                RouteEvent::Removed(net) => reported.remove(net),
+            };
+        }
+        let in_table: BTreeSet<IpNet> = last
+            .iter()
+            .map(|(n, _)| *n)
+            .filter(|n| n.addr().is_ipv4())
+            .collect();
+        assert_eq!(reported, in_table, "events, round {round}");
+    }
+    assert!(
+        contested > 300 && changed > 1000 && own > 100,
+        "{contested} {changed} {own}"
+    );
+}
