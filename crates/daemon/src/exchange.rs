@@ -27,17 +27,20 @@ use starmole_core::audit;
 use starmole_core::cert::{self, Cert, CertBody, Chain, Claims as CertClaims, Member, Revocations};
 use starmole_core::config::ExchangeConfig;
 use starmole_core::exchange::{Answer, Hello, OlderHello, Step};
-use starmole_core::framing::{read_frame, read_frame_or, write_frame};
+use starmole_core::framing::{read_frame_or, read_frame_within, write_frame};
 use starmole_core::identity::{Credential, Source, Trust};
+use starmole_core::limits::STRANGER_FRAME;
 use starmole_core::membership::Membership;
 use starmole_core::naming;
 use starmole_core::policy::CertCache;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 /// How long a whole sign-in may take, a sign-in at an identity provider included.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a machine may take to send its proof, or to start another sign-in.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What a verifier says a proof is worth.
@@ -105,15 +108,28 @@ pub(crate) struct ExchangeServer {
 impl ProtocolHandler for ExchangeServer {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let peer = conn.remote_id();
-        while let Ok((send, recv)) = conn.accept_bi().await {
-            let server = self.clone();
-            tokio::spawn(async move {
-                if let Err(e) = server.serve(peer, send, recv).await {
-                    tracing::debug!(peer = %peer.fmt_short(), "sign-in ended: {e:#}");
+        // Ended with the connection, and their verifiers with them.
+        let mut sign_ins = JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted = conn.accept_bi() => {
+                    let Ok((send, recv)) = accepted else {
+                        return Ok(());
+                    };
+                    let server = self.clone();
+                    sign_ins.spawn(async move {
+                        if let Err(e) = server.serve(peer, send, recv).await {
+                            tracing::debug!(peer = %peer.fmt_short(), "sign-in ended: {e:#}");
+                        }
+                    });
                 }
-            });
+                Some(_) = sign_ins.join_next() => {}
+                () = tokio::time::sleep(HELLO_TIMEOUT), if sign_ins.is_empty() => {
+                    conn.close(0u32.into(), b"idle");
+                    return Ok(());
+                }
+            }
         }
-        Ok(())
     }
 }
 
@@ -137,7 +153,7 @@ impl ExchangeServer {
         let mut stream = tokio::io::join(recv, send);
         let hello: Hello = tokio::time::timeout(
             HELLO_TIMEOUT,
-            read_frame_or::<_, _, OlderHello>(&mut stream),
+            read_frame_or::<_, _, OlderHello>(&mut stream, STRANGER_FRAME),
         )
         .await
         .context("timed out waiting for a sign-in")??
@@ -371,7 +387,7 @@ async fn run_verifier(
             FromVerifier::Show(text) => to_machine(stream, &Step::Show(text)).await?,
             FromVerifier::Ask { text, secret } => {
                 to_machine(stream, &Step::Ask { text, secret }).await?;
-                let Some(Answer(answer)) = read_frame(stream)
+                let Some(Answer(answer)) = read_frame_within(stream, STRANGER_FRAME)
                     .await
                     .map_err(|e| Refusal::internal(e.into()))?
                 else {

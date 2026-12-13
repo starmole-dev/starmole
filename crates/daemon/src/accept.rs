@@ -1,13 +1,19 @@
 //! Accepts peer connections and hands them to protocol handlers by ALPN, like iroh's
 //! `Router`, except that an ALPN can have its own congestion control. The controller is
 //! picked once the handshake names the ALPN (see [`Deferred`]).
+//!
+//! Peers that aren't members get little room on a connection, and only so many connections.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use iroh::Endpoint;
-use iroh::endpoint::{Connection, Incoming};
+use iroh::endpoint::{Connection, Incoming, WeakConnectionHandle};
 use iroh::protocol::DynProtocolHandler;
+use iroh::{Endpoint, EndpointId};
 use starmole_core::congestion::{Congestion, Deferred};
+use starmole_core::{enroll, exchange, limits, membership};
 use tokio::task::{JoinHandle, JoinSet};
 
 pub(crate) type Handlers = Vec<(&'static [u8], Box<dyn DynProtocolHandler>)>;
@@ -16,6 +22,9 @@ pub(crate) type Handlers = Vec<(&'static [u8], Box<dyn DynProtocolHandler>)>;
 pub(crate) trait Hooks: Send + Sync + 'static {
     /// Congestion control for connections on `alpn`; `None` for the QUIC default.
     fn congestion_for(&self, alpn: &[u8]) -> Option<Congestion>;
+
+    /// Whether `peer` is a member, and so gets a member's limits.
+    fn is_member(&self, peer: &EndpointId) -> bool;
 
     /// Called with each connection a handler accepted, before the handler runs.
     fn accepted(&self, conn: &Connection);
@@ -50,15 +59,53 @@ impl Acceptor {
     }
 }
 
+/// Starmole's own protocols that take anyone. None of them uses datagrams.
+const OPEN: [&[u8]; 3] = [membership::ALPN, enroll::ALPN, exchange::ALPN];
+/// Connections from strangers kept on each of [`OPEN`].
+const MAX_STRANGERS: usize = 128;
+/// How long a peer may take to finish its handshake, the same as dialing may.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Strangers' connections on each of [`OPEN`], oldest first.
+#[derive(Default)]
+struct Strangers(Mutex<HashMap<&'static [u8], VecDeque<WeakConnectionHandle>>>);
+
+impl Strangers {
+    /// Counts `conn`, closing the oldest when there are too many. Refusing the new one
+    /// instead would let whoever came first keep everyone else out.
+    fn add(&self, alpn: &'static [u8], conn: &Connection) {
+        let mut open = self.0.lock().expect("strangers lock poisoned");
+        let open = open.entry(alpn).or_default();
+        open.retain(|weak| {
+            weak.upgrade()
+                .is_some_and(|conn| conn.close_reason().is_none())
+        });
+        open.push_back(conn.weak_handle());
+        if open.len() > MAX_STRANGERS
+            && let Some(oldest) = open.pop_front().and_then(|weak| weak.upgrade())
+        {
+            oldest.close(0u32.into(), b"too many connections");
+        }
+    }
+}
+
+/// Throws away the datagrams on `conn`, which QUIC otherwise holds until they're read.
+async fn discard_datagrams(conn: Connection) -> Infallible {
+    while conn.read_datagram().await.is_ok() {}
+    std::future::pending().await
+}
+
 async fn accept_loop(endpoint: Endpoint, handlers: Arc<Handlers>, hooks: Arc<dyn Hooks>) {
     // Dropped with the task on shutdown, which aborts the connections' handlers.
     let mut connections = JoinSet::new();
+    let strangers = Arc::new(Strangers::default());
     while let Some(incoming) = endpoint.accept().await {
         connections.spawn(handle(
             endpoint.clone(),
             incoming,
             handlers.clone(),
             hooks.clone(),
+            strangers.clone(),
         ));
         while connections.try_join_next().is_some() {}
     }
@@ -69,44 +116,77 @@ async fn handle(
     incoming: Incoming,
     handlers: Arc<Handlers>,
     hooks: Arc<dyn Hooks>,
+    strangers: Arc<Strangers>,
 ) {
-    let congestion = Deferred::default();
-    let config = endpoint
-        .create_server_config_builder(alpns(&handlers))
-        .set_transport_config(congestion.transport_config())
-        .build();
-    let mut accepting = match incoming.accept_with(Arc::new(config)) {
-        Ok(accepting) => accepting,
-        Err(e) => {
-            tracing::debug!("accepting failed: {e:#}");
-            return;
-        }
-    };
-    let alpn = match accepting.alpn().await {
-        Ok(alpn) => alpn,
-        Err(e) => {
-            tracing::debug!("invalid handshake: {e:#}");
-            return;
-        }
-    };
-    let Some((_, handler)) = handlers.iter().find(|(a, _)| *a == alpn.as_slice()) else {
-        tracing::debug!(alpn = %String::from_utf8_lossy(&alpn), "unsupported ALPN");
+    let handshake = handshake(&endpoint, incoming, &handlers, hooks.as_ref());
+    let Ok(connected) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
+        tracing::debug!("handshake timed out");
         return;
     };
-    if let Some(choice) = hooks.congestion_for(&alpn) {
-        congestion.choose(choice);
-    }
-    let conn = match handler.on_accepting(accepting).await {
-        Ok(conn) => conn,
-        Err(e) => {
-            tracing::debug!("handshake failed: {e:#}");
-            return;
-        }
+    let Some((alpn, handler, conn)) = connected else {
+        return;
     };
+    let open = OPEN.contains(&alpn);
+    if hooks.is_member(&conn.remote_id()) {
+        limits::allow_member(&conn);
+    } else if open {
+        strangers.add(alpn, &conn);
+        // The others read one stream.
+        if alpn == exchange::ALPN {
+            limits::allow_streams(&conn);
+        }
+    } else {
+        limits::allow_streams(&conn);
+        limits::allow_one_way_streams(&conn);
+    }
     hooks.accepted(&conn);
-    if let Err(e) = handler.accept(conn).await {
+    let served = if open {
+        tokio::select! {
+            served = handler.accept(conn.clone()) => served,
+            never = discard_datagrams(conn) => match never {},
+        }
+    } else {
+        handler.accept(conn).await
+    };
+    if let Err(e) = served {
         tracing::debug!("handler failed: {e:#}");
     }
+}
+
+/// Finishes the handshake of `incoming`. Returns the connection with its ALPN and handler.
+async fn handshake<'a>(
+    endpoint: &Endpoint,
+    incoming: Incoming,
+    handlers: &'a Handlers,
+    hooks: &dyn Hooks,
+) -> Option<(&'static [u8], &'a dyn DynProtocolHandler, Connection)> {
+    let congestion = Deferred::default();
+    let config = endpoint
+        .create_server_config_builder(alpns(handlers))
+        .set_transport_config(congestion.transport_config())
+        .build();
+    let mut accepting = incoming
+        .accept_with(Arc::new(config))
+        .inspect_err(|e| tracing::debug!("accepting failed: {e:#}"))
+        .ok()?;
+    let alpn = accepting
+        .alpn()
+        .await
+        .inspect_err(|e| tracing::debug!("invalid handshake: {e:#}"))
+        .ok()?;
+    let Some((alpn, handler)) = handlers.iter().find(|(a, _)| *a == alpn.as_slice()) else {
+        tracing::debug!(alpn = %String::from_utf8_lossy(&alpn), "unsupported ALPN");
+        return None;
+    };
+    if let Some(choice) = hooks.congestion_for(alpn) {
+        congestion.choose(choice);
+    }
+    let conn = handler
+        .on_accepting(accepting)
+        .await
+        .inspect_err(|e| tracing::debug!("handshake failed: {e:#}"))
+        .ok()?;
+    Some((alpn, handler.as_ref(), conn))
 }
 
 fn alpns(handlers: &Handlers) -> Vec<Vec<u8>> {
@@ -143,6 +223,10 @@ mod tests {
     impl Hooks for TestHooks {
         fn congestion_for(&self, alpn: &[u8]) -> Option<Congestion> {
             (alpn == FIXED).then_some(Congestion::Fixed)
+        }
+
+        fn is_member(&self, _peer: &EndpointId) -> bool {
+            true
         }
 
         fn accepted(&self, conn: &Connection) {

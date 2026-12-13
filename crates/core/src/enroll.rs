@@ -22,6 +22,7 @@ use crate::cert::{
 };
 use crate::framing::{read_frame, read_frame_or, write_frame};
 use crate::identity::Identity;
+use crate::limits::STRANGER_FRAME;
 use crate::membership::Membership;
 use crate::naming;
 use crate::network::NetworkId;
@@ -1025,11 +1026,9 @@ impl Service {
     async fn serve(&self, conn: &Connection) -> Result<()> {
         let node = conn.remote_id();
         let (mut send, mut recv) = conn.accept_bi().await?;
-        let request: Request =
-            tokio::time::timeout(TIMEOUT, read_frame_or::<_, _, OlderRequest>(&mut recv))
-                .await
-                .context("timed out waiting for request")??
-                .context("peer closed without a request")?;
+        let request: Request = read_frame_or::<_, _, OlderRequest>(&mut recv, STRANGER_FRAME)
+            .await?
+            .context("peer closed without a request")?;
         let result = match self.get() {
             Some(issuer) => {
                 let members = self.membership.identities();
@@ -1071,7 +1070,11 @@ impl Service {
 
 impl ProtocolHandler for Service {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        if let Err(e) = self.serve(&conn).await {
+        // Anyone can connect here, so every wait for the peer counts.
+        let served = tokio::time::timeout(TIMEOUT, self.serve(&conn))
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("timed out")));
+        if let Err(e) = served {
             tracing::debug!(node = %conn.remote_id().fmt_short(), "enrollment: {e:#}");
         }
         Ok(())

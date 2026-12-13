@@ -10,6 +10,8 @@ use iroh::endpoint::{
 use noq_proto::congestion::{Bbr3Config, CubicConfig};
 use serde::Deserialize;
 
+use crate::limits;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Congestion {
@@ -93,9 +95,9 @@ impl Controller for Fixed {
 pub struct Deferred(Arc<OnceLock<Congestion>>);
 
 impl Deferred {
-    /// Iroh's default transport settings with controllers from this.
+    /// A stranger's transport settings, see [`limits`], with controllers from this.
     pub fn transport_config(&self) -> QuicTransportConfig {
-        QuicTransportConfig::builder()
+        limits::stranger()
             .congestion_controller_factory(Arc::new(self.clone()))
             .build()
     }

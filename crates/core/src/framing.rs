@@ -12,8 +12,8 @@ pub const MAX_FRAME: usize = 1 << 20;
 pub enum FrameError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    #[error("frame of {0} bytes exceeds the {MAX_FRAME} byte limit")]
-    TooLarge(usize),
+    #[error("frame of {0} bytes exceeds the {1} byte limit")]
+    TooLarge(usize, usize),
     #[error("stream ended in the middle of a frame")]
     UnexpectedEof,
     #[error("malformed frame: {0}")]
@@ -27,7 +27,7 @@ where
 {
     let bytes = postcard::to_stdvec(msg)?;
     if bytes.len() > MAX_FRAME {
-        return Err(FrameError::TooLarge(bytes.len()));
+        return Err(FrameError::TooLarge(bytes.len(), MAX_FRAME));
     }
     let mut buf = Vec::with_capacity(4 + bytes.len());
     buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
@@ -43,22 +43,32 @@ where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
 {
-    match read_bytes(r).await? {
+    read_frame_within(r, MAX_FRAME).await
+}
+
+/// Like [`read_frame`], but refuses a frame of more than `max` bytes, for peers that may be
+/// anyone.
+pub async fn read_frame_within<R, T>(r: &mut R, max: usize) -> Result<Option<T>, FrameError>
+where
+    R: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    match read_bytes(r, max).await? {
         Some(buf) => Ok(Some(postcard::from_bytes(&buf)?)),
         None => Ok(None),
     }
 }
 
-/// Like [`read_frame`], for a message that gained fields at its end: one from a build
+/// Like [`read_frame_within`], for a message that gained fields at its end: one from a build
 /// before them is read as `Older` and turned into `T`. Builds before the fields read the
 /// newer message as before, since a message's trailing bytes are ignored.
-pub async fn read_frame_or<R, T, Older>(r: &mut R) -> Result<Option<T>, FrameError>
+pub async fn read_frame_or<R, T, Older>(r: &mut R, max: usize) -> Result<Option<T>, FrameError>
 where
     R: AsyncRead + Unpin,
     T: DeserializeOwned,
     Older: DeserializeOwned + Into<T>,
 {
-    let Some(buf) = read_bytes(r).await? else {
+    let Some(buf) = read_bytes(r, max).await? else {
         return Ok(None);
     };
     match postcard::from_bytes(&buf) {
@@ -69,7 +79,10 @@ where
     }
 }
 
-async fn read_bytes<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Vec<u8>>, FrameError> {
+async fn read_bytes<R>(r: &mut R, max: usize) -> Result<Option<Vec<u8>>, FrameError>
+where
+    R: AsyncRead + Unpin,
+{
     let mut len = [0u8; 4];
     let n = read_full(r, &mut len).await?;
     if n == 0 {
@@ -79,8 +92,8 @@ async fn read_bytes<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Vec<u8>>, 
         return Err(FrameError::UnexpectedEof);
     }
     let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_FRAME {
-        return Err(FrameError::TooLarge(len));
+    if len > max {
+        return Err(FrameError::TooLarge(len, max));
     }
     let mut buf = vec![0u8; len];
     if read_full(r, &mut buf).await? < len {
@@ -171,7 +184,7 @@ mod tests {
             .await
             .unwrap();
         let err = read_frame::<_, Msg>(&mut b).await.unwrap_err();
-        assert!(matches!(err, FrameError::TooLarge(_)), "{err}");
+        assert!(matches!(err, FrameError::TooLarge(..)), "{err}");
     }
 
     #[tokio::test]
@@ -180,7 +193,7 @@ mod tests {
         let err = write_frame(&mut a, &Msg::Data(vec![0; MAX_FRAME + 1]))
             .await
             .unwrap_err();
-        assert!(matches!(err, FrameError::TooLarge(_)), "{err}");
+        assert!(matches!(err, FrameError::TooLarge(..)), "{err}");
     }
 
     #[tokio::test]
@@ -224,16 +237,26 @@ mod tests {
         write_frame(&mut a, &()).await.unwrap();
         drop(a);
         assert_eq!(
-            read_frame_or::<_, After, Before>(&mut b).await.unwrap(),
+            read_frame_or::<_, After, Before>(&mut b, MAX_FRAME)
+                .await
+                .unwrap(),
             Some(After { a: 1, b: None })
         );
         assert_eq!(
-            read_frame_or::<_, After, Before>(&mut b).await.unwrap(),
+            read_frame_or::<_, After, Before>(&mut b, MAX_FRAME)
+                .await
+                .unwrap(),
             Some(after)
         );
-        assert!(read_frame_or::<_, After, Before>(&mut b).await.is_err());
+        assert!(
+            read_frame_or::<_, After, Before>(&mut b, MAX_FRAME)
+                .await
+                .is_err()
+        );
         assert_eq!(
-            read_frame_or::<_, After, Before>(&mut b).await.unwrap(),
+            read_frame_or::<_, After, Before>(&mut b, MAX_FRAME)
+                .await
+                .unwrap(),
             None
         );
     }

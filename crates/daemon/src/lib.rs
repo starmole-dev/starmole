@@ -687,6 +687,12 @@ impl Hooks for InnerHooks {
         self.0.upgrade()?.congestion_for(alpn)
     }
 
+    fn is_member(&self, peer: &EndpointId) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|inner| inner.policy.is_member(peer))
+    }
+
     fn accepted(&self, conn: &Connection) {
         if let Some(inner) = self.0.upgrade() {
             inner.track(conn);
@@ -1284,14 +1290,17 @@ impl Inner {
         Ok(conn)
     }
 
-    /// Notes `conn`'s peer as seen now and again when the connection closes.
+    /// Notes `conn`'s peer as seen now and again when the connection closes, if it's a member
+    /// then. Anyone can connect with as many keys as they like.
     fn track(&self, conn: &Connection) {
         let peer = conn.remote_id();
-        let seen = self.last_seen.clone();
+        let (seen, policy) = (self.last_seen.clone(), self.policy.clone());
         let mark = move || {
-            seen.lock()
-                .expect("last seen lock poisoned")
-                .insert(peer, cert::now());
+            if policy.is_member(&peer) {
+                seen.lock()
+                    .expect("last seen lock poisoned")
+                    .insert(peer, cert::now());
+            }
         };
         mark();
         let closed = conn.weak_handle().closed();

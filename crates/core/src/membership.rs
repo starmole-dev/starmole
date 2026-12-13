@@ -31,9 +31,10 @@ use tokio::task::JoinHandle;
 
 use crate::cert::{self, CertError, RevocationList, Revocations};
 use crate::config::AllowRule;
-use crate::framing::{read_frame, write_frame};
+use crate::framing::{read_frame, read_frame_within, write_frame};
 use crate::identity::{Credential, Identity, Source, Trust};
 use crate::keyfile;
+use crate::limits::STRANGER_FRAME;
 use crate::network::NetworkId;
 use crate::network_policy::NetworkPolicy;
 use crate::policy::CertCache;
@@ -896,9 +897,8 @@ impl Membership {
     async fn serve(&self, conn: &Connection) -> Result<()> {
         let peer = conn.remote_id();
         let (mut send, mut recv) = conn.accept_bi().await?;
-        let hello: Hello = tokio::time::timeout(TIMEOUT, read_frame(&mut recv))
-            .await
-            .context("timed out waiting for hello")??
+        let hello: Hello = read_frame_within(&mut recv, STRANGER_FRAME)
+            .await?
             .context("peer closed without hello")?;
         let reply = self.answer(peer, hello);
         if let Reply::Refused(why) = &reply {
@@ -907,7 +907,6 @@ impl Membership {
         write_frame(&mut send, &reply).await?;
         send.finish()?;
         send.stopped().await?;
-        self.save_if_changed();
         Ok(())
     }
 
@@ -1040,9 +1039,14 @@ impl Drop for SyncTask {
 
 impl ProtocolHandler for Membership {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
-        if let Err(e) = self.serve(&conn).await {
+        // Anyone can connect here, so every wait for the peer counts.
+        let served = tokio::time::timeout(TIMEOUT, self.serve(&conn))
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
+        if let Err(e) = served {
             tracing::debug!(peer = %conn.remote_id().fmt_short(), "certificate exchange: {e:#}");
         }
+        self.save_if_changed();
         Ok(())
     }
 }

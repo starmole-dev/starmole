@@ -85,6 +85,9 @@ example is in `crates/daemon/examples/hello.rs`.
 | `Access::Members` | Machines with a certificate this node accepts, or listed under `[[peer]]` in its config. Everyone else is turned away before your code runs. |
 | `Access::Open` | Anyone. Your code decides everything. Use it only for something every machine has to reach first, like signing in. |
 
+On an open protocol, a machine that isn't a member gets 8 streams at a time, each way,
+with at most 256 KB waiting to be read. Limiting how many connect is up to you.
+
 Use `Access::Members` unless you have a reason not to. To reach such a protocol on another
 machine, use `node.connect(peer, ALPN)`. It presents this node's certificate first, which a
 members-only protocol needs before it lets the machine in.

@@ -16,6 +16,7 @@ pub mod hex;
 pub mod identity;
 pub mod install;
 pub mod keyfile;
+pub mod limits;
 pub mod membership;
 pub mod naming;
 pub mod network;
