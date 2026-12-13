@@ -11,7 +11,7 @@ use starmole_core::addr::overlay_addr;
 use starmole_core::config::{AcceptRoutes, Config};
 use starmole_core::network::NetworkId;
 use starmole_core::policy::AllowlistPolicy;
-use starmole_core::testing::{bind_with, loopback_addr};
+use starmole_core::testing::{bind, bind_with, loopback_addr};
 use starmole_proto_tun::engine::{Dialer, Engine, EngineConfig, Peer, RouteEvent, RouteHook};
 use starmole_proto_tun::frag::Packet;
 use starmole_proto_tun::{ALPN, TunServer};
@@ -89,7 +89,7 @@ struct Setup {
     b_caps: &'static str,
     a_accepts_routes: AcceptRoutes,
     /// Networks A is directly on.
-    a_connected: Vec<IpNet>,
+    a_connected: Arc<Mutex<Vec<IpNet>>>,
     a_max_datagram: Option<usize>,
     /// Extra IPv4 address A routes to B, which B doesn't own.
     a_extra_route_to_b: Option<Ipv4Addr>,
@@ -105,7 +105,7 @@ impl Default for Setup {
             a_caps: r#"["tun"]"#,
             b_caps: r#"["tun"]"#,
             a_accepts_routes: AcceptRoutes::Safe,
-            a_connected: vec![],
+            a_connected: Arc::default(),
             a_max_datagram: None,
             a_extra_route_to_b: None,
             b_exposed: &[SUBNET],
@@ -229,7 +229,7 @@ async fn pair(setup: Setup) -> (Node, Node) {
             accept_routes: setup.a_accepts_routes.clone(),
             connected: Arc::new({
                 let connected = setup.a_connected.clone();
-                move || connected.clone()
+                move || connected.lock().unwrap().clone()
             }),
             policy: Arc::new(a_policy),
             dialer: dialer(&a_ep, Some(loopback_addr(&b_ep))),
@@ -242,8 +242,12 @@ async fn pair(setup: Setup) -> (Node, Node) {
     (a, b)
 }
 
-async fn wait_for(mut cond: impl FnMut() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+async fn wait_for(cond: impl FnMut() -> bool) {
+    wait_up_to(Duration::from_secs(5), cond).await;
+}
+
+async fn wait_up_to(limit: Duration, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + limit;
     while !cond() {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -595,25 +599,18 @@ async fn peers_can_change_while_running() {
     let (a, mut b) = pair(Setup::default()).await;
     let b_id = b.router.endpoint().id();
     let b_peer = peer(b_id, b.overlay, Some(b.ipv4), &[SUBNET]);
-    let b_v4: IpNet = "100.64.0.2/32".parse().unwrap();
     let ping = packet(a.overlay.into(), b.overlay.into(), b"ping");
     a.send.send(ping.clone()).await.unwrap();
     b.expect(&ping).await;
 
     a.engine.set_peers(vec![]);
     assert!(!a.engine.routes().iter().any(|(_, peer)| *peer == b_id));
-    assert_eq!(
-        a.routes.lock().unwrap().last(),
-        Some(&RouteEvent::Removed(b_v4))
-    );
+    assert_eq!(reported(&a), []);
     a.send.send(ping.clone()).await.unwrap();
     b.expect_nothing().await;
 
     a.engine.set_peers(vec![b_peer.clone()]);
-    assert_eq!(
-        a.routes.lock().unwrap().last(),
-        Some(&RouteEvent::Added(b_v4))
-    );
+    assert_eq!(reported(&a), nets(&["100.64.0.2/32", SUBNET]));
     a.send.send(ping.clone()).await.unwrap();
     b.expect(&ping).await;
     // Setting the same peers again changes nothing.
@@ -663,7 +660,7 @@ async fn routes_taken(
 ) -> Vec<IpNet> {
     let (a, mut b) = pair(Setup {
         a_accepts_routes: accepts,
-        a_connected: connected.iter().map(|net| net.parse().unwrap()).collect(),
+        a_connected: Arc::new(Mutex::new(nets(connected))),
         b_exposed: exposed,
         b_may_route: &["0.0.0.0/0", "::/0"],
         ..Setup::default()
@@ -782,4 +779,195 @@ fn a_peer_back_from_a_crash_is_taken_at_once() {
         a.send.send(packet.clone()).await.unwrap();
         b.expect(&packet).await;
     });
+}
+
+/// The routes the events so far leave in the kernel.
+fn reported(node: &Node) -> Vec<IpNet> {
+    let mut up = Vec::new();
+    for event in node.routes.lock().unwrap().iter() {
+        match event {
+            RouteEvent::Added(net) => {
+                assert!(!up.contains(net), "{net} added twice");
+                up.push(*net);
+            }
+            RouteEvent::Removed(net) => {
+                let at = up.iter().position(|n| n == net).expect("added before");
+                up.remove(at);
+            }
+        }
+    }
+    up.sort();
+    up
+}
+
+fn nets(nets: &[&str]) -> Vec<IpNet> {
+    nets.iter().map(|net| net.parse().unwrap()).collect()
+}
+
+/// A laptop takes a subnet from a router while elsewhere, joins a network that uses the same
+/// one, and leaves again.
+#[tokio::test]
+async fn a_route_gives_way_to_a_network_this_machine_joins() {
+    let here = Arc::new(Mutex::new(nets(&["10.1.0.0/24"])));
+    let (a, mut b) = pair(Setup {
+        a_connected: here.clone(),
+        ..Setup::default()
+    })
+    .await;
+    connect_and_settle(&a, &mut b).await;
+    assert_eq!(reported(&a), nets(&["100.64.0.2/32", SUBNET]));
+    *here.lock().unwrap() = nets(&[SUBNET]);
+    wait_up_to(Duration::from_secs(10), || {
+        reported(&a) == nets(&["100.64.0.2/32"])
+    })
+    .await;
+    assert!(
+        a.engine
+            .routes()
+            .iter()
+            .all(|(net, _)| *net != nets(&[SUBNET])[0])
+    );
+    *here.lock().unwrap() = nets(&["10.1.0.0/24"]);
+    wait_up_to(Duration::from_secs(10), || {
+        reported(&a) == nets(&["100.64.0.2/32", SUBNET])
+    })
+    .await;
+}
+
+/// A network this machine was on when it refused the advert, and that's gone by the first time
+/// it looks for changes.
+#[tokio::test]
+async fn a_route_is_taken_after_leaving_a_network_soon_after_starting() {
+    let here = Arc::new(Mutex::new(nets(&[SUBNET])));
+    let (a, mut b) = pair(Setup {
+        a_connected: here.clone(),
+        ..Setup::default()
+    })
+    .await;
+    connect_and_settle(&a, &mut b).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(reported(&a), nets(&["100.64.0.2/32"]));
+    here.lock().unwrap().clear();
+    wait_up_to(Duration::from_secs(12), || {
+        reported(&a) == nets(&["100.64.0.2/32", SUBNET])
+    })
+    .await;
+}
+
+/// The certificate that lets B advertise the subnet reaches A after the advert.
+#[tokio::test]
+async fn a_route_is_taken_when_the_certificate_comes_later() {
+    let (a, mut b) = pair(Setup {
+        b_may_route: &[],
+        ..Setup::default()
+    })
+    .await;
+    connect_and_settle(&a, &mut b).await;
+    assert_eq!(reported(&a), nets(&["100.64.0.2/32"]));
+    let b_id = b.router.endpoint().id();
+    a.engine
+        .set_peers(vec![peer(b_id, b.overlay, Some(b.ipv4), &[SUBNET])]);
+    assert_eq!(reported(&a), nets(&["100.64.0.2/32", SUBNET]));
+}
+
+#[derive(serde::Serialize)]
+struct RawAdvert {
+    routes: Vec<IpNet>,
+}
+
+/// Dials `node` from `ep` as a peer's engine would and advertises [`SUBNET`].
+async fn advertise(ep: &Endpoint, node: &Node) -> iroh::endpoint::Connection {
+    let addr = loopback_addr(node.router.endpoint());
+    let conn = ep.connect(addr, ALPN).await.unwrap();
+    let mut stream = conn.open_uni().await.unwrap();
+    let advert = RawAdvert {
+        routes: nets(&[SUBNET]),
+    };
+    starmole_core::framing::write_frame(&mut stream, &advert)
+        .await
+        .unwrap();
+    stream.finish().unwrap();
+    conn
+}
+
+/// Two routers for one subnet: the second has it once the first is gone, and keeps it when
+/// the first is back.
+#[tokio::test]
+async fn another_router_takes_over_a_subnet() {
+    let [a_ep, b_ep, c_ep] = [bind().await, bind().await, bind().await];
+    let net = NetworkId::new(SecretKey::generate().public());
+    let routers = [&b_ep, &c_ep];
+    let policy: String = routers
+        .iter()
+        .map(|ep| {
+            format!(
+                "[[peer]]\nname = \"r\"\nnode = \"{}\"\ncaps = [\"tun\"]\n",
+                ep.id()
+            )
+        })
+        .enumerate()
+        .map(|(n, peer)| peer.replace("\"r\"", &format!("\"r{n}\"")))
+        .collect();
+    let (routes, on_route) = recorder();
+    let a = start_node(
+        a_ep.clone(),
+        EngineConfig {
+            me: a_ep.id(),
+            overlay: overlay_addr(&net, &a_ep.id()),
+            ipv4: Some(v4("100.64.0.1")),
+            peers: routers
+                .map(|ep| peer(ep.id(), overlay_addr(&net, &ep.id()), None, &[SUBNET]))
+                .to_vec(),
+            exposed: vec![],
+            accept_routes: AcceptRoutes::Safe,
+            connected: Arc::new(Vec::new),
+            policy: Arc::new(AllowlistPolicy::from_config(
+                &Config::parse(&policy).unwrap(),
+            )),
+            dialer: dialer(&a_ep, None),
+            on_route,
+            max_datagram: None,
+            own_udp_ports: vec![],
+        },
+        routes,
+    );
+    let router = || {
+        let routes = a.engine.routes();
+        let subnet = nets(&[SUBNET])[0];
+        routes.iter().find(|(n, _)| *n == subnet).map(|(_, p)| *p)
+    };
+    let b = advertise(&b_ep, &a).await;
+    wait_for(|| router() == Some(b_ep.id())).await;
+    let c = advertise(&c_ep, &a).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(router(), Some(b_ep.id()), "the first keeps it");
+    b.close(0u32.into(), b"down");
+    wait_for(|| router() == Some(c_ep.id())).await;
+    let _b = advertise(&b_ep, &a).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(router(), Some(c_ep.id()));
+    c.close(0u32.into(), b"down");
+    wait_for(|| router() == Some(b_ep.id())).await;
+    // The kernel's route goes to the device either way.
+    assert_eq!(reported(&a), nets(&[SUBNET]));
+}
+
+/// B advertises an address that later becomes its own, which the advert then has no say in.
+#[tokio::test]
+async fn a_host_route_outlives_an_advert_for_it() {
+    const ADDR: &str = "100.64.0.9/32";
+    let (a, mut b) = pair(Setup {
+        b_exposed: &[ADDR],
+        b_may_route: &[ADDR],
+        ..Setup::default()
+    })
+    .await;
+    connect_and_settle(&a, &mut b).await;
+    let b_id = b.router.endpoint().id();
+    a.engine
+        .set_peers(vec![peer(b_id, b.overlay, Some(v4("100.64.0.9")), &[ADDR])]);
+    b.engine.shutdown();
+    wait_for(|| a.engine.links().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(reported(&a), nets(&[ADDR]));
 }
