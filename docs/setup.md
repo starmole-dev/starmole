@@ -1086,7 +1086,8 @@ trust.
 - `starmole shell` and `exec` give up when the other machine is connected but says nothing for
   15 seconds. Your own daemon's log then has a `no answer on a new stream` line with the path
   and its packet loss. It also logs connections that were `slow to connect`.
-- `starmole netcheck` reports the NAT type, public addresses and relay latency.
+- `starmole netcheck` reports the NAT type, public addresses and relay latency. `varies v4  only
+  the address` means the network has several public addresses, which starmole handles itself.
 - A pair of machines that stays on `relay` usually has a hard NAT on one side and no port
   mapping on the other. It still works, only slower; turning on UPnP, PCP or NAT-PMP on
   either router usually gets it direct. The other usual cause is a host firewall dropping

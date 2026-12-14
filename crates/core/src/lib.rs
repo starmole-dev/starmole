@@ -23,6 +23,7 @@ pub mod network;
 pub mod network_policy;
 pub mod policy;
 pub mod portmap;
+pub mod public_addrs;
 pub mod sshcert;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;

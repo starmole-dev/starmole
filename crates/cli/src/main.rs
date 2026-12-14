@@ -19,7 +19,7 @@ use starmole_core::forward::{LocalForward, SocksListen};
 use starmole_core::framing::read_frame;
 use starmole_core::network::NetworkId;
 use starmole_core::network_policy::SignedRule;
-use starmole_core::{EndpointId, addr, endpoint, keyfile};
+use starmole_core::{EndpointId, addr, endpoint, keyfile, public_addrs};
 use starmole_proto_fwd::{forward_connection, socks};
 use starmole_proto_shell::channels::ClientForwards;
 use tokio::net::{TcpListener, TcpStream};
@@ -1503,6 +1503,9 @@ async fn netcheck(dir: &ConfigDir) -> Result<()> {
     // The first report can be partial; give probes a moment to finish.
     tokio::time::sleep(Duration::from_secs(2)).await;
     let report = reports.get().unwrap_or(report);
+    let relays = endpoint::relay_mode(&network.relays).relay_map();
+    let shared = public_addrs::ask(&ep, &relays).await;
+    let shared = shared.ok().flatten().unwrap_or_default();
 
     let yes_no = |b: bool| if b { "yes" } else { "no" };
     let varies = |v: Option<bool>| match v {
@@ -1523,7 +1526,15 @@ async fn netcheck(dir: &ConfigDir) -> Result<()> {
         Some(addr) => println!("public v6  {addr}"),
         None => println!("public v6  none"),
     }
-    println!("varies v4  {}", varies(report.mapping_varies_by_dest_ipv4));
+    if shared.len() > 1 {
+        let ips: Vec<_> = shared.iter().map(|ip| ip.to_string()).collect();
+        println!(
+            "varies v4  only the address, the port stays the same: {}",
+            ips.join(", ")
+        );
+    } else {
+        println!("varies v4  {}", varies(report.mapping_varies_by_dest_ipv4));
+    }
     println!("varies v6  {}", varies(report.mapping_varies_by_dest_ipv6));
     if report.captive_portal == Some(true) {
         println!("captive portal detected");

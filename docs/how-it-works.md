@@ -51,6 +51,9 @@ Connections go through [iroh](https://iroh.computer):
   works, since both sides only made outbound connections.
 - Meanwhile the two sides try each other's addresses (hole punching). When a direct path
   works, traffic moves to it; the relay stays as a fallback.
+- Some networks send from several public IPv4 addresses and pick one per destination. The
+  daemon asks every relay which address it sees and tells peers about all of them, so they can
+  try each. That works as long as the network keeps the port number.
 - The daemon also asks the router for a port mapping over UPnP, PCP or NAT-PMP, which makes
   direct paths possible behind NATs that would otherwise block them.
 - A port mapping only helps if the machine itself takes the packets. Where the daemon may

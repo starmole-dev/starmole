@@ -47,6 +47,7 @@ use starmole_core::network::NetworkId;
 pub use starmole_core::policy::Capability;
 use starmole_core::policy::{AllowlistPolicy, CertCache, CertPolicy, Policy};
 use starmole_core::portmap::{self, PortMap};
+use starmole_core::public_addrs;
 use starmole_core::sshcert::{SshCa, SshCert};
 use starmole_core::{endpoint, keyfile};
 use starmole_proto_fwd::ForwardServer;
@@ -215,6 +216,7 @@ pub struct Daemon {
     acceptor: Acceptor,
     /// Works around iroh not mapping ports over PCP/NAT-PMP.
     _portmap: Option<PortMap>,
+    _public_addrs: Task,
     firewall: Option<firewall::Firewall>,
     _renewal: Task,
     _sync: SyncTask,
@@ -524,6 +526,14 @@ impl Builder {
             Arc::new(InnerHooks(inner.this.clone())),
         );
         let _portmap = portmap::start(inner.endpoint.clone());
+        let relays = {
+            let config = inner.config.read().expect("config lock poisoned");
+            endpoint::relay_mode(&config.network.relays).relay_map()
+        };
+        let _public_addrs = Task(tokio::spawn(public_addrs::advertise(
+            inner.endpoint.clone(),
+            relays,
+        )));
         let firewall = inner
             .config
             .read()
@@ -539,6 +549,7 @@ impl Builder {
             inner,
             acceptor,
             _portmap,
+            _public_addrs,
             firewall,
             _renewal,
             _sync,
