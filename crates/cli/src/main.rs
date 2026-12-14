@@ -1407,20 +1407,22 @@ async fn reach_a_member(socket: &Path) -> Result<String> {
 }
 
 /// Sends `count` pings `interval` seconds apart, printing each reply and a summary.
-/// `ping` returns the round-trip time and the path in use.
-async fn ping_loop<F, Fut>(count: u64, interval: f64, mut ping: F)
+/// `ping` returns the round-trip time and the path in use. Returns the last path.
+async fn ping_loop<F, Fut>(count: u64, interval: f64, mut ping: F) -> Option<String>
 where
     F: FnMut(u64) -> Fut,
     Fut: Future<Output = Result<(Duration, String)>>,
 {
     let mut ticker = tokio::time::interval(Duration::from_secs_f64(interval));
     let mut rtts = Vec::new();
+    let mut last = None;
     for seq in 0..count {
         ticker.tick().await;
         match ping(seq).await {
             Ok((rtt, path)) => {
                 println!("seq={seq} rtt={rtt:.1?} path={path}");
                 rtts.push(rtt);
+                last = Some(path);
             }
             Err(e) => println!("seq={seq} error: {e:#}"),
         }
@@ -1435,10 +1437,11 @@ where
     } else {
         println!("0/{count} replies");
     }
+    last
 }
 
 async fn ping_via_daemon(socket: &Path, peer: &str, count: u64, interval: f64) -> Result<()> {
-    ping_loop(count, interval, |seq| async move {
+    let path = ping_loop(count, interval, |seq| async move {
         let request = Request::Ping {
             peer: peer.into(),
             seq,
@@ -1449,6 +1452,15 @@ async fn ping_via_daemon(socket: &Path, peer: &str, count: u64, interval: f64) -
         }
     })
     .await;
+    if path.is_some_and(|path| path.starts_with("relay")) {
+        let request = Request::WhyRelayed { peer: peer.into() };
+        // Fails on a daemon that is older than this command.
+        if let Ok(Response::WhyRelayed(why)) = ipc::request(socket, &request).await {
+            for why in why {
+                println!("not direct: {why}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1504,8 +1516,7 @@ async fn netcheck(dir: &ConfigDir) -> Result<()> {
     tokio::time::sleep(Duration::from_secs(2)).await;
     let report = reports.get().unwrap_or(report);
     let relays = endpoint::relay_mode(&network.relays).relay_map();
-    let shared = public_addrs::ask(&ep, &relays).await;
-    let shared = shared.ok().flatten().unwrap_or_default();
+    let seen = public_addrs::ask(&ep, &relays).await.unwrap_or_default();
 
     let yes_no = |b: bool| if b { "yes" } else { "no" };
     let varies = |v: Option<bool>| match v {
@@ -1526,14 +1537,15 @@ async fn netcheck(dir: &ConfigDir) -> Result<()> {
         Some(addr) => println!("public v6  {addr}"),
         None => println!("public v6  none"),
     }
-    if shared.len() > 1 {
-        let ips: Vec<_> = shared.iter().map(|ip| ip.to_string()).collect();
+    if seen.ips.len() > 1 {
+        let ips: Vec<_> = seen.ips.iter().map(|ip| ip.to_string()).collect();
         println!(
             "varies v4  only the address, the port stays the same: {}",
             ips.join(", ")
         );
     } else {
-        println!("varies v4  {}", varies(report.mapping_varies_by_dest_ipv4));
+        let changes = seen.ports_change.or(report.mapping_varies_by_dest_ipv4);
+        println!("varies v4  {}", varies(changes));
     }
     println!("varies v6  {}", varies(report.mapping_varies_by_dest_ipv6));
     if report.captive_portal == Some(true) {

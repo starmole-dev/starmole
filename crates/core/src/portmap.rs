@@ -24,6 +24,13 @@ pub struct PortMap {
     task: JoinHandle<()>,
 }
 
+impl PortMap {
+    /// The public address the router maps to this machine, while there is one.
+    pub fn mapped(&self) -> watch::Receiver<Option<SocketAddrV4>> {
+        self.client.watch_external_address()
+    }
+}
+
 impl Drop for PortMap {
     fn drop(&mut self) {
         self.client.deactivate();

@@ -7,7 +7,8 @@ use common::{
     Net, Node, Setup, eventually_exec, exec_on, introduce, reload, spawn, start, why_refused,
 };
 use starmole::ipc::{Request, Response};
-use starmole_core::testing::loopback_addr;
+use starmole_core::reach;
+use starmole_core::testing::{bind, loopback_addr};
 use starmole_proto_shell::channels::ClientForwards;
 use starmole_proto_shell::exec::{self, ExecRequest};
 
@@ -288,4 +289,34 @@ async fn status_lists_known_members_and_when_they_were_last_connected() {
     }
     let gone = find(&peers(&ws).await, "mac");
     assert!(gone.path.is_none() && gone.last_seen.is_some(), "{gone:?}");
+}
+
+#[tokio::test]
+async fn members_tell_each_other_what_their_network_is_like() {
+    let net = Net::new();
+    let server = start(&net, Some(&|k| net.sign(k, &["server"])), "").await;
+    let laptop = start(&net, Some(&|k| net.sign(k, &["laptop"])), "").await;
+    introduce(&laptop, &server);
+    let request = Request::WhyRelayed { peer: server.id() };
+    let first = laptop.request(&request).await.unwrap();
+    // Two at once share the first one's connection.
+    let (second, third) = tokio::join!(laptop.request(&request), laptop.request(&request));
+    for response in [first, second.unwrap(), third.unwrap()] {
+        let Response::WhyRelayed(why) = response else {
+            panic!("expected reasons");
+        };
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(why[0].contains("nothing found"), "{why:?}");
+    }
+}
+
+#[tokio::test]
+async fn strangers_are_not_told_what_the_network_is_like() {
+    let net = Net::new();
+    let server = start(&net, Some(&|k| net.sign(k, &["server"])), "").await;
+    let stranger = bind().await;
+    let addr = loopback_addr(server.daemon.endpoint());
+    let conn = stranger.connect(addr, reach::ALPN).await.unwrap();
+    assert!(reach::ask(&conn).await.is_err());
+    stranger.close().await;
 }

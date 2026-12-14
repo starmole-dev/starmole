@@ -89,6 +89,10 @@ pub enum Request {
     FollowLog {
         limit: usize,
     },
+    /// Why the connection to `peer` goes through a relay.
+    WhyRelayed {
+        peer: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +137,8 @@ pub enum Response {
         machines: usize,
     },
     Error(String),
+    /// One sentence each.
+    WhyRelayed(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,7 +284,8 @@ pub async fn call(socket: &Path, request: &Request) -> Result<(Response, UnixStr
 
 /// Which messages this build speaks. Each [`Request`] and [`Response`] is postcard, which is
 /// positional, so a changed message reads as garbage on the other side; a test fails when they
-/// change, to say this needs bumping.
+/// change, to say this may need bumping. A message added at the end of its enum doesn't need it:
+/// the others read the same, and an older build only fails on that one.
 pub const IPC_VERSION: u32 = 2;
 
 /// What each side sends first on a socket connection, the client before its [`Request`] and
@@ -438,6 +445,9 @@ mod tests {
             Request::WhyRefused {
                 peer: "vega".into(),
             },
+            Request::WhyRelayed {
+                peer: "vega".into(),
+            },
             Request::Policy,
             Request::Signed,
             Request::Publish {
@@ -538,6 +548,7 @@ mod tests {
             }]),
             Response::IssuedBy { machines: 2 },
             Response::Error("error".into()),
+            Response::WhyRelayed(vec!["why".into()]),
         ];
         for request in &requests {
             match request {
@@ -559,7 +570,8 @@ mod tests {
                 | Request::Resolve { .. }
                 | Request::Access
                 | Request::IssuedBy { .. }
-                | Request::FollowLog { .. } => {}
+                | Request::FollowLog { .. }
+                | Request::WhyRelayed { .. } => {}
             }
         }
         for response in &responses {
@@ -580,17 +592,18 @@ mod tests {
                 | Response::Resolved { .. }
                 | Response::Access(_)
                 | Response::IssuedBy { .. }
-                | Response::Error(_) => {}
+                | Response::Error(_)
+                | Response::WhyRelayed(_) => {}
             }
         }
         (requests, responses)
     }
 
     /// The messages' bytes, as of [`IPC_VERSION`]. When this fails, the other side of an older
-    /// build would misread them: bump [`IPC_VERSION`] and put the new digest here.
+    /// build may misread them: bump [`IPC_VERSION`] if it says to, and put the new digest here.
     const WIRE: (u32, &str) = (
         2,
-        "66525220b67878ce502391039ed09a8001de50465e6a7ffdc19c6866dc56b920",
+        "972bbde68b870838fe1eafd90ea24ff0507bb4f969b3216a12c270d2b2dcf67a",
     );
 
     #[test]
@@ -607,7 +620,7 @@ mod tests {
         assert_eq!(
             (IPC_VERSION, digest.as_str()),
             WIRE,
-            "the IPC messages changed: bump IPC_VERSION and set WIRE to its digest"
+            "the IPC messages changed: see IPC_VERSION for when to bump it, and set WIRE"
         );
     }
 }

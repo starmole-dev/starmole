@@ -1082,7 +1082,10 @@ expired or revoked certificate, one for another network, or one it has no reason
 trust.
 
 - `starmole status` on both machines: is the peer connected, and over which path?
-- `starmole ping vega` shows the round trip and whether it's direct or relayed.
+- `starmole ping vega` shows the round trip and whether it's direct or relayed. When it's
+  relayed, it also says why, as far as the two machines can tell: UDP is blocked, or a NAT gets
+  in the way and which router could help. Connections start on the relay, so give it a few
+  seconds.
 - `starmole shell` and `exec` give up when the other machine is connected but says nothing for
   15 seconds. Your own daemon's log then has a `no answer on a new stream` line with the path
   and its packet loss. It also logs connections that were `slow to connect`.

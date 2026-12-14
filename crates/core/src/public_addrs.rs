@@ -5,7 +5,7 @@
 //! on luck: its packets have to go to the address ours come from. This asks each relay which
 //! address it sees and advertises all of them, so peers can try them all.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use iroh::dns::DnsResolver;
 use iroh::endpoint::VarInt;
 use iroh::{Endpoint, RelayConfig, RelayMap, Watcher};
 use iroh_relay::quic::QuicClient;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_stream::StreamExt;
@@ -30,8 +31,13 @@ const SOCKETS: usize = 2;
 /// How long a relay has to answer.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Advertises every public IPv4 address of `endpoint` the `relays` see.
-pub async fn advertise(endpoint: Endpoint, relays: RelayMap) {
+/// Advertises every public IPv4 address of `endpoint` the `relays` see, and keeps in
+/// `ports_change` whether the NAT picks a new port for each destination.
+pub async fn advertise(
+    endpoint: Endpoint,
+    relays: RelayMap,
+    ports_change: watch::Sender<Option<bool>>,
+) {
     let Some(port) = endpoint
         .bound_sockets()
         .iter()
@@ -51,13 +57,19 @@ pub async fn advertise(endpoint: Endpoint, relays: RelayMap) {
         if moved || Instant::now() >= due {
             if moved {
                 known = Known::default();
+                ports_change.send_replace(None);
             }
             known.saw(public, Instant::now());
             match ask(&endpoint, &relays).await {
-                Ok(Some(ips)) => known.saw(ips, Instant::now()),
-                Ok(None) => {
-                    known = Known::default();
-                    known.saw(public, Instant::now());
+                Ok(seen) => {
+                    if seen.ports_change.is_some() {
+                        ports_change.send_replace(seen.ports_change);
+                    }
+                    if !seen.port_kept {
+                        known = Known::default();
+                        known.saw(public, Instant::now());
+                    }
+                    known.saw(seen.ips, Instant::now());
                 }
                 Err(e) => tracing::debug!("couldn't ask for public addresses: {e:#}"),
             }
@@ -116,9 +128,20 @@ impl Known {
     }
 }
 
-/// The public IPv4 addresses `relays` see this machine at. `None` if the NAT changes ports, as
-/// the port a peer would see can't be known then.
-pub async fn ask(endpoint: &Endpoint, relays: &RelayMap) -> Result<Option<Vec<Ipv4Addr>>> {
+/// How relays see this machine over IPv4.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// Its public addresses. Empty if the NAT changes the port, as the one a peer would see
+    /// can't be known then.
+    pub ips: Vec<Ipv4Addr>,
+    /// Whether every answer had the port the socket is bound to.
+    pub port_kept: bool,
+    /// Whether relays saw one socket on different ports. `None` if no two saw the same one.
+    pub ports_change: Option<bool>,
+}
+
+/// Asks `relays` how they see this machine.
+pub async fn ask(endpoint: &Endpoint, relays: &RelayMap) -> Result<Seen> {
     let mut asking = JoinSet::new();
     for _ in 0..SOCKETS {
         let socket = noq::Endpoint::client(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?;
@@ -135,22 +158,33 @@ pub async fn ask(endpoint: &Endpoint, relays: &RelayMap) -> Result<Option<Vec<Ip
             });
         }
     }
-    Ok(same_port(asking.join_all().await.into_iter().flatten()))
+    Ok(summarize(asking.join_all().await.into_iter().flatten()))
 }
 
-/// The addresses in `seen`, pairs of a socket's port and where a relay saw it, or `None` if any
-/// was seen on another port.
-fn same_port(seen: impl IntoIterator<Item = (u16, SocketAddrV4)>) -> Option<Vec<Ipv4Addr>> {
-    let mut ips = Vec::new();
-    for (port, addr) in seen {
-        if addr.port() != port {
-            return None;
-        }
-        ips.push(*addr.ip());
+/// What `answers` come to: pairs of a socket's port and where a relay saw it.
+fn summarize(answers: impl IntoIterator<Item = (u16, SocketAddrV4)>) -> Seen {
+    let mut ips = BTreeSet::new();
+    let mut ports: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+    for (port, addr) in answers {
+        ips.insert(*addr.ip());
+        ports.entry(port).or_default().push(addr.port());
     }
-    ips.sort();
-    ips.dedup();
-    Some(ips)
+    let port_kept = ports
+        .iter()
+        .all(|(port, seen)| seen.iter().all(|s| s == port));
+    if !port_kept {
+        ips.clear();
+    }
+    let ports_change = ports
+        .values()
+        .filter(|seen| seen.len() > 1)
+        .map(|seen| seen.iter().any(|port| *port != seen[0]))
+        .reduce(|a, b| a || b);
+    Seen {
+        ips: ips.into_iter().collect(),
+        port_kept,
+        ports_change,
+    }
 }
 
 /// Where `relay` sees `client`'s socket.
@@ -187,19 +221,40 @@ mod tests {
     const A: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
     const B: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 8);
 
+    fn seen(answers: &[(u16, Ipv4Addr, u16)]) -> Seen {
+        let answers = answers.iter();
+        summarize(answers.map(|(port, ip, public)| (*port, SocketAddrV4::new(*ip, *public))))
+    }
+
     #[test]
     fn addresses_count_only_when_the_port_is_kept() {
-        let kept = [(5000, A), (5000, B), (6000, A)];
-        let kept = kept.map(|(port, ip)| (port, SocketAddrV4::new(ip, port)));
-        assert_eq!(same_port(kept), Some(vec![A, B]));
+        let kept = seen(&[(5000, A, 5000), (5000, B, 5000), (6000, A, 6000)]);
+        assert_eq!(kept.ips, [A, B]);
+        assert!(kept.port_kept);
+        assert_eq!(kept.ports_change, Some(false));
 
-        let changed = kept.into_iter().chain([(6000, SocketAddrV4::new(B, 6001))]);
-        assert_eq!(same_port(changed), None);
-        assert_eq!(
-            same_port([]),
-            Some(vec![]),
-            "no answers say nothing about ports"
-        );
+        let changed = seen(&[(5000, A, 5000), (6000, B, 6001)]);
+        assert!(changed.ips.is_empty() && !changed.port_kept);
+    }
+
+    #[test]
+    fn a_port_changes_only_when_two_relays_see_the_same_socket_differently() {
+        let rewritten = seen(&[(5000, A, 7000), (5000, A, 7000)]);
+        assert!(!rewritten.port_kept);
+        assert_eq!(rewritten.ports_change, Some(false));
+
+        let changes = seen(&[
+            (5000, A, 7000),
+            (5000, A, 7001),
+            (6000, A, 8000),
+            (6000, A, 8000),
+        ]);
+        assert_eq!(changes.ports_change, Some(true));
+
+        assert_eq!(seen(&[(5000, A, 7000), (6000, A, 7001)]).ports_change, None);
+        let nothing = seen(&[]);
+        assert!(nothing.port_kept, "no answers say nothing about ports");
+        assert_eq!(nothing.ports_change, None);
     }
 
     #[test]
@@ -246,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn loopback_endpoint_has_no_public_addresses() {
         let ep = bind().await;
-        let done = advertise(ep.clone(), RelayMap::empty());
+        let done = advertise(ep.clone(), RelayMap::empty(), watch::Sender::default());
         tokio::time::timeout(TIMEOUT, done).await.unwrap();
         ep.close().await;
     }

@@ -48,6 +48,7 @@ pub use starmole_core::policy::Capability;
 use starmole_core::policy::{AllowlistPolicy, CertCache, CertPolicy, Policy};
 use starmole_core::portmap::{self, PortMap};
 use starmole_core::public_addrs;
+use starmole_core::reach::{self, Reach};
 use starmole_core::sshcert::{SshCa, SshCert};
 use starmole_core::{endpoint, keyfile};
 use starmole_proto_fwd::ForwardServer;
@@ -67,6 +68,8 @@ use crate::services::{ServiceServer, Services};
 use crate::tun::Tun;
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a peer has to say what its network is like.
+const REACH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a connection may go unheard before a new one is dialed next to it.
 const QUIET: Duration = Duration::from_secs(1);
 /// How long a connection that answered counts as working.
@@ -226,6 +229,8 @@ pub struct Daemon {
 
 struct Inner {
     endpoint: Endpoint,
+    /// What this machine's network is like.
+    reach: reach::Own,
     dir: ConfigDir,
     config: RwLock<Config>,
     policy: Arc<SharedPolicy>,
@@ -429,7 +434,16 @@ impl Builder {
         let tun = Tun::default();
         let services: Services = Arc::new(RwLock::new(config.services.clone()));
         let exchange_config = Arc::new(RwLock::new(config.exchange.clone()));
+        let _portmap = portmap::start(endpoint.clone());
+        let (ports_change_tx, ports_change) = tokio::sync::watch::channel(None);
+        let _public_addrs = Task(tokio::spawn(public_addrs::advertise(
+            endpoint.clone(),
+            endpoint::relay_mode(&config.network.relays).relay_map(),
+            ports_change_tx,
+        )));
+        let reach = reach::Own::new(endpoint.clone(), ports_change, _portmap.as_ref());
         let mut handlers: accept::Handlers = vec![
+            (reach::ALPN, guarded(reach.clone(), &shared)),
             (echo::ALPN, guarded(Echo, &shared)),
             (
                 starmole_proto_shell::ALPN,
@@ -489,6 +503,7 @@ impl Builder {
         let tun_enabled = config.tun.enable;
         let inner = Arc::new_cyclic(|this| Inner {
             endpoint,
+            reach,
             dir,
             config: RwLock::new(config),
             policy,
@@ -525,15 +540,6 @@ impl Builder {
             handlers,
             Arc::new(InnerHooks(inner.this.clone())),
         );
-        let _portmap = portmap::start(inner.endpoint.clone());
-        let relays = {
-            let config = inner.config.read().expect("config lock poisoned");
-            endpoint::relay_mode(&config.network.relays).relay_map()
-        };
-        let _public_addrs = Task(tokio::spawn(public_addrs::advertise(
-            inner.endpoint.clone(),
-            relays,
-        )));
         let firewall = inner
             .config
             .read()
@@ -871,6 +877,15 @@ impl Inner {
                     rtt_micros: rtt.as_micros() as u64,
                     path: echo::selected_path(&conn).to_string(),
                 })
+            }
+            Request::WhyRelayed { peer } => {
+                let node = self.resolve(&peer)?;
+                let theirs = tokio::time::timeout(REACH_TIMEOUT, self.ask_reach(node))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                let why = reach::why_relayed(self.reach.now(), &peer, theirs);
+                Ok(Response::WhyRelayed(why))
             }
             Request::Status => Ok(Response::Status(Box::new(self.status()))),
             Request::TunUp => {
@@ -1298,6 +1313,10 @@ impl Inner {
         }
     }
 
+    async fn ask_reach(&self, peer: EndpointId) -> Result<Reach> {
+        reach::ask(&self.connection(peer, reach::ALPN).await?).await
+    }
+
     /// A new `starmole/fwd/1` stream to `peer`.
     async fn open_forward_stream(&self, peer: EndpointId) -> Result<Join<RecvStream, SendStream>> {
         let conn = self.connection(peer, starmole_proto_fwd::ALPN).await?;
@@ -1698,6 +1717,7 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
     let looks_only = match request {
         Request::Status
         | Request::Ping { .. }
+        | Request::WhyRelayed { .. }
         | Request::Policy
         | Request::Signed
         | Request::IssuedBy { .. }
