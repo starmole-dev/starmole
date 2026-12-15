@@ -130,6 +130,8 @@ Also on the website, at [starmole.com/docs](https://starmole.com/docs/).
 - [Setting up a network](docs/setup.md): install, invites, access rules, tun, macOS.
 - [How it works](docs/how-it-works.md): keys, NAT traversal, certificates, revocation, and how a
   small network grows into one with sign-in.
+- [Running many machines](docs/fleet.md): issuers limited to some tags, inviting from automation,
+  and services several machines offer.
 - [Configuration](docs/config.md): every `config.toml` setting.
 - [Nix](docs/nix.md): the flake, static builds, and NixOS, home-manager and nix-darwin modules.
 - [Extending starmole](docs/extending.md): where other programs plug in, like credential helpers for

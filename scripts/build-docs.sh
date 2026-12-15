@@ -8,6 +8,7 @@ cd "$(dirname "$0")/.."
 docs=(
   "setup|Setting up a network|Install, invites, access rules, tun, macOS."
   "how-it-works|How it works|Keys, NAT traversal, certificates, revocation, and how a small network grows into one with sign-in."
+  "fleet|Running many machines|Issuers limited to some tags, inviting from automation, and services several machines offer."
   "config|Configuration|Every config.toml setting."
   "nix|Nix|The flake, static builds, and NixOS, home-manager and nix-darwin modules."
   "extending|Extending starmole|Where other programs plug in, like credential helpers for starmole login."

@@ -668,6 +668,9 @@ if you trust it with any name, or `--any` for no limits at all. It can't revoke;
 revoke` stays with the network key. It does check the network's revocation list, and won't
 renew a machine that's on it.
 
+[Running many machines](fleet.md) shows how to give each environment an issuer of its own,
+and how provisioning tools invite through one.
+
 If two machines end up with the same name, commands like `starmole shell vega` refuse it and
 list both node ids, and `name:vega` rules match neither until one is gone. Use the right id,
 and revoke the other if it shouldn't be there.
