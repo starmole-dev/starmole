@@ -205,6 +205,9 @@ pub struct Config {
     /// What this machine offers peers by name, under `[services.<name>]`.
     #[serde(default)]
     pub services: BTreeMap<String, Service>,
+    /// Services other machines offer, kept open on a local port, under `[open.<name>]`.
+    #[serde(default)]
+    pub open: BTreeMap<String, OpenService>,
     /// Signing machines in, when this machine is an auth service.
     #[serde(default)]
     pub exchange: ExchangeConfig,
@@ -248,6 +251,22 @@ impl Config {
                 bail!("service name {name:?} may only contain letters, digits, -, _ and .");
             }
         }
+        for (name, open) in &self.open {
+            if !is_name(name) {
+                bail!("[open.{name}]: a service name may only contain letters, digits, -, _ and .");
+            }
+            if open.from.is_empty() {
+                bail!(
+                    "[open.{name}]: `from` has to say which machines may answer, like [\"tag:server\"]"
+                );
+            }
+            if open.from.contains(&Selector::Member) {
+                bail!(
+                    "[open.{name}]: `from` can't be `member`: any machine in the network could then \
+                     answer as {name}. Name the machines, or a tag only they have"
+                );
+            }
+        }
         let mut listens = HashSet::new();
         let all_listens = self.peers.iter().flat_map(|p| {
             p.forward
@@ -259,6 +278,11 @@ impl Config {
         for (peer, addr) in all_listens {
             if !listens.insert(addr) {
                 bail!("peer {peer:?}: {addr} is used by more than one forward");
+            }
+        }
+        for (name, open) in &self.open {
+            if !listens.insert(open.listen.0) {
+                bail!("[open.{name}]: {} is used by a forward too", open.listen.0);
             }
         }
         let user_lists = self
@@ -704,6 +728,18 @@ pub struct Service {
     pub identity: bool,
 }
 
+/// A service other machines offer, kept open on a local port: `[open.<name>]`. Each
+/// connection goes to one of the machines `from` matches, the one that answered last if it
+/// still does.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenService {
+    /// `PORT` on loopback, or `ADDR:PORT`.
+    pub listen: SocksListen,
+    /// The machines that may answer. Never `member`, so no other machine can step in.
+    pub from: Vec<Selector>,
+}
+
 /// `HOST:PORT`, or the path of a Unix socket.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
@@ -939,6 +975,32 @@ mod tests {
             ]
         );
         assert_eq!(c.allow[0].caps, vec![CapName::Shell, CapName::Exec]);
+    }
+
+    #[test]
+    fn open_services_say_which_machines_may_answer() {
+        let c =
+            Config::parse("[open.kubernetes]\nlisten = \"6443\"\nfrom = [\"tag:control-plane\"]\n")
+                .unwrap();
+        let open = &c.open["kubernetes"];
+        assert_eq!(open.listen.0, "127.0.0.1:6443".parse().unwrap());
+        assert_eq!(open.from, vec![Selector::Tag("control-plane".into())]);
+
+        let refused = |toml: &str| format!("{:#}", Config::parse(toml).unwrap_err());
+        let none = refused("[open.k]\nlisten = \"6443\"\nfrom = []\n");
+        assert!(none.contains("which machines may answer"), "{none}");
+        let anyone = refused("[open.k]\nlisten = \"6443\"\nfrom = [\"tag:cp\", \"member\"]\n");
+        assert!(anyone.contains("can't be `member`"), "{anyone}");
+        let missing = refused("[open.k]\nlisten = \"6443\"\n");
+        assert!(missing.contains("from"), "{missing}");
+        let bad_name = refused("[open.\"a b\"]\nlisten = \"6443\"\nfrom = [\"tag:cp\"]\n");
+        assert!(bad_name.contains("service name"), "{bad_name}");
+        let twice = refused(&format!(
+            "[[peer]]\nname = \"vega\"\nnode = \"{}\"\nforward = [\"6443:127.0.0.1:6443\"]\n\
+             [open.k]\nlisten = \"6443\"\nfrom = [\"tag:cp\"]\n",
+            node()
+        ));
+        assert!(twice.contains("used by a forward too"), "{twice}");
     }
 
     #[test]

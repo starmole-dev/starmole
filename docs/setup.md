@@ -426,6 +426,39 @@ That's how a program can tell people apart without passwords of its own. Only po
 a program that expects the line and listens on loopback or a Unix socket, so nothing else
 can connect to it and send a line of its own.
 
+### One service from several machines
+
+When several machines offer the same service, like the API servers of a Kubernetes cluster,
+I keep it open on one local port and let starmole pick the machine. Each of them offers it
+as above, and on the laptop:
+
+```toml
+[open.kubernetes]
+listen = "6443"
+from = ["tag:control-plane"]
+```
+
+kubectl then talks to `https://127.0.0.1:6443`. If the API server's certificate doesn't list
+127.0.0.1, set `tls-server-name` in the kubeconfig to a name it does list.
+
+Each new connection goes to the machine that answered last, and when that one doesn't
+answer within 5 seconds, or no longer offers the service, to the next. Connections already
+open end with their machine, so a `kubectl logs -f` has to be started again. `starmole
+status` shows which machine is in use:
+
+```console
+$ starmole status
+...
+forwards
+  127.0.0.1:6443 -> cp1 (tag:control-plane) service:kubernetes
+```
+
+`from` takes the same selectors as `[[allow]]`, and has to be there: picking any machine
+that says it offers `kubernetes` would let any member of the network answer for the
+cluster. For the same reason it can't be `member`. Use a tag only those machines get, or
+list them with `name:`. kubectl still checks the API server's certificate too, so a machine
+answering in their place couldn't read the traffic.
+
 ## Running the daemon as root
 
 A daemon running as you can only start sessions as you. Running it as root, it starts

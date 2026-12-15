@@ -138,6 +138,24 @@ from = ["group:eng"]
 caps = ["service:grafana"]
 ```
 
+## `[open.<name>]`
+
+A service other machines offer, kept open on a local port for as long as the daemon runs.
+Each connection goes to one of the machines `from` matches: the one that answered last, then
+the others by name. A machine that doesn't answer within 5 seconds, or no longer offers the
+service, is skipped. Connections already open stay on their machine, and end with it.
+
+| Key | What |
+|---|---|
+| `listen` | `PORT` on loopback, or `ADDR:PORT`. |
+| `from` | The machines that may answer, as selectors in `[[allow]]`. Required, and never `member`, so no other machine in the network can answer in their place. `node:<id>` also reaches a `[[peer]]` without a certificate. |
+
+```toml
+[open.kubernetes]
+listen = "6443"
+from = ["tag:control-plane"]
+```
+
 ## `[policy]`
 
 | Key | Default | What |

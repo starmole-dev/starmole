@@ -417,6 +417,24 @@ impl CertCache {
             .collect()
     }
 
+    /// Other machines whose credential matches any of `from` at `now`, with their names, the
+    /// same way rules match them.
+    pub fn matching(&self, from: &[Selector], now: u64) -> Vec<(EndpointId, String)> {
+        let peers: Vec<EndpointId> = self.read().keys().copied().collect();
+        peers
+            .into_iter()
+            .filter_map(|peer| {
+                self.with_people(&peer, now, |identity, people, unique_name| {
+                    let count = people != People::Ignored;
+                    from.iter()
+                        .any(|s| s.matches(&peer, identity, count, unique_name))
+                        .then(|| (peer, identity.name.clone()))
+                })
+                .flatten()
+            })
+            .collect()
+    }
+
     /// [`CertCache::members`], and this node when its own credential is valid.
     pub fn members_and_own(&self, now: u64) -> Vec<(EndpointId, Identity)> {
         let own = self
@@ -1218,6 +1236,23 @@ mod tests {
             let mut both = [real, impostor];
             both.sort();
             assert_eq!(holders, both);
+        }
+
+        #[test]
+        fn matching_finds_machines_as_rules_would() {
+            let net = net();
+            let cp = admit(&net, tagged(&["cp"]));
+            admit(&net, tagged(&["laptop"]));
+            let now = cert::now();
+            let tag = [Selector::Tag("cp".into())];
+            assert_eq!(net.certs.matching(&tag, now), [(cp, "n".to_string())]);
+            assert!(net.certs.matching(&tag, now + 2 * 86_400).is_empty());
+            // A name two machines hold matches neither, so nobody can step in by claiming it.
+            assert!(
+                net.certs
+                    .matching(&[Selector::Name("n".into())], now)
+                    .is_empty()
+            );
         }
 
         #[test]
