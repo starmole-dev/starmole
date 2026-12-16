@@ -210,6 +210,39 @@ fn may_advertise(peers: &[Peer], peer: EndpointId, net: IpNet) -> bool {
         .any(|p| p.id == peer && p.routes.iter().any(|allowed| allowed.contains(&net)))
 }
 
+/// Why `accept` leaves `net` out, if it does, on a machine with `overlay` and `ipv4` that is
+/// on the `connected` networks.
+fn unwanted(
+    accept: &AcceptRoutes,
+    overlay: Ipv6Addr,
+    ipv4: Option<Ipv4Addr>,
+    net: IpNet,
+    connected: &[IpNet],
+) -> Option<&'static str> {
+    let overlaps = |other: &IpNet| other.contains(&net) || net.contains(other);
+    let overlay = IpNet::new(IpAddr::V6(overlay), OVERLAY_PREFIX)
+        .expect("a valid prefix length")
+        .trunc();
+    let own = ipv4.map(|ipv4| IpNet::from(IpAddr::V4(ipv4)));
+    match accept {
+        AcceptRoutes::None => Some("accept_routes is off"),
+        AcceptRoutes::Only(listed) => (!listed.iter().any(|listed| listed.contains(&net)))
+            .then_some("not inside the subnets accept_routes lists"),
+        AcceptRoutes::Safe if net.prefix_len() == 0 => {
+            Some("a default route, which accept_routes = true takes only when listed")
+        }
+        AcceptRoutes::Safe if overlaps(&overlay) => Some("in the network's own address range"),
+        AcceptRoutes::Safe if own.as_ref().is_some_and(overlaps) => {
+            Some("overlaps this machine's own address")
+        }
+        AcceptRoutes::Safe if connected.iter().any(overlaps) => Some(
+            "overlaps a network this machine is on, which accept_routes = true takes only when \
+             listed",
+        ),
+        AcceptRoutes::Safe => None,
+    }
+}
+
 fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
@@ -448,7 +481,7 @@ impl Engine {
                 if !taken
                     && !hosts.contains(&net)
                     && may_advertise(peers, *peer, net)
-                    && self.wanted(net, &connected)
+                    && self.unwanted(net, &connected).is_none()
                 {
                     after.insert(net, *peer);
                 }
@@ -681,15 +714,24 @@ impl Engine {
                 .take(MAX_ADVERTISED)
                 .collect();
             self.take_advert(peer, since, nets.clone());
+            let peers = self.peers.lock().expect("peers lock");
+            let connected = self.networks.lock().expect("networks lock").clone();
             let table = self.table.read().expect("table lock");
             for net in nets.iter().filter(|net| table.owner(**net) != Some(peer)) {
+                let reason = if may_advertise(&peers, peer, *net) {
+                    self.unwanted(*net, &connected).unwrap_or(
+                        "another peer has it already, or a peer's overlay address is in it",
+                    )
+                } else {
+                    "outside the peer's certificate: sign it with --route for this subnet"
+                };
                 tracing::warn!(
                     target: audit::TARGET,
                     event = "tun.route_refused",
                     %peer,
                     %net,
-                    "route refused for now: outside the peer's certificate, already routed, or \
-                     not one accept_routes takes"
+                    reason,
+                    "route refused for now: {reason}"
                 );
             }
         }
@@ -713,23 +755,15 @@ impl Engine {
         self.update_routes(&peers, None);
     }
 
-    /// Whether `accept_routes` takes `net`, given the networks this machine is on.
-    fn wanted(&self, net: IpNet, connected: &[IpNet]) -> bool {
-        let overlaps = |other: &IpNet| other.contains(&net) || net.contains(other);
-        let overlay = IpNet::new(IpAddr::V6(self.config.overlay), OVERLAY_PREFIX)
-            .expect("a valid prefix length")
-            .trunc();
-        let own = self.config.ipv4.map(|ipv4| IpNet::from(IpAddr::V4(ipv4)));
-        match &self.config.accept_routes {
-            AcceptRoutes::None => false,
-            AcceptRoutes::Only(listed) => listed.iter().any(|listed| listed.contains(&net)),
-            AcceptRoutes::Safe => {
-                net.prefix_len() > 0
-                    && !overlaps(&overlay)
-                    && !own.as_ref().is_some_and(overlaps)
-                    && !connected.iter().any(overlaps)
-            }
-        }
+    /// Why `accept_routes` leaves `net` out, if it does, given the networks this machine is on.
+    fn unwanted(&self, net: IpNet, connected: &[IpNet]) -> Option<&'static str> {
+        unwanted(
+            &self.config.accept_routes,
+            self.config.overlay,
+            self.config.ipv4,
+            net,
+            connected,
+        )
     }
 
     /// Whether a packet from `peer` may be written to the device.
@@ -808,5 +842,51 @@ impl Engine {
 
     fn lock_tasks(&self) -> std::sync::MutexGuard<'_, Vec<JoinHandle<()>>> {
         self.tasks.lock().expect("tasks lock")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(s: &str) -> IpNet {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn unwanted_says_which_rule_leaves_a_route_out() {
+        let overlay: Ipv6Addr = "fdd8:acff:349f:1::1".parse().unwrap();
+        let ipv4 = Some(Ipv4Addr::new(172, 16, 0, 1));
+        let lan = [net("192.168.1.0/24")];
+        let safe = |s| unwanted(&AcceptRoutes::Safe, overlay, ipv4, net(s), &lan);
+        assert_eq!(safe("10.20.0.0/16"), None);
+        assert!(safe("0.0.0.0/0").unwrap().starts_with("a default route"));
+        assert_eq!(
+            safe("fdd8:acff:349f::/48"),
+            Some("in the network's own address range")
+        );
+        assert_eq!(
+            safe("172.16.0.0/24"),
+            Some("overlaps this machine's own address")
+        );
+        assert!(
+            safe("192.168.0.0/16")
+                .unwrap()
+                .starts_with("overlaps a network")
+        );
+
+        let listed = AcceptRoutes::Only(vec![net("0.0.0.0/0")]);
+        let only = |s| unwanted(&listed, overlay, ipv4, net(s), &lan);
+        assert_eq!(only("0.0.0.0/0"), None);
+        assert_eq!(only("192.168.1.0/24"), None);
+        assert_eq!(
+            only("::/0"),
+            Some("not inside the subnets accept_routes lists")
+        );
+
+        assert_eq!(
+            unwanted(&AcceptRoutes::None, overlay, ipv4, net("10.0.0.0/8"), &lan),
+            Some("accept_routes is off")
+        );
     }
 }
