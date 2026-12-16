@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use ipnet::IpNet;
 use starmole_core::EndpointId;
 use starmole_core::cert::{self, Cert, Chain, human};
 use starmole_core::config::Config;
@@ -33,6 +34,7 @@ impl Inner {
         }
         warnings.extend(self.issuer_warning(now));
         warnings.extend(self.lost_revocations());
+        warnings.extend(self.exposed_route_warnings(config));
 
         let mut holders: BTreeMap<String, Vec<EndpointId>> = BTreeMap::new();
         for (node, identity) in self.policy.cache.members(now) {
@@ -96,6 +98,19 @@ impl Inner {
             .expect("last seen lock poisoned")
             .get(node)
             .copied()
+    }
+
+    /// Subnets in `[expose] routes` that peers won't reach through this machine.
+    pub(crate) fn exposed_route_warnings(&self, config: &Config) -> Vec<String> {
+        let exposed = &config.expose.routes;
+        if exposed.is_empty() {
+            return Vec::new();
+        }
+        self.own_member()
+            .and_then(|member| uncovered_routes(exposed, &member.routes))
+            .into_iter()
+            .chain(forwarding_off(exposed, &ip_forwarding))
+            .collect()
     }
 
     fn own_certificate_warning(&self, now: u64) -> Option<String> {
@@ -246,5 +261,83 @@ impl Inner {
             .collect();
         access.sort_by(|a, b| (&a.name, a.node).cmp(&(&b.name, b.node)));
         access
+    }
+}
+
+/// A warning for exposed subnets that this machine's certificate doesn't let it advertise,
+/// so peers refuse them.
+fn uncovered_routes(exposed: &[IpNet], allowed: &[IpNet]) -> Option<String> {
+    let uncovered: Vec<String> = exposed
+        .iter()
+        .filter(|net| !allowed.iter().any(|allowed| allowed.contains(*net)))
+        .map(IpNet::to_string)
+        .collect();
+    (!uncovered.is_empty()).then(|| {
+        format!(
+            "[expose] routes has {}, which this machine's certificate doesn't cover, so peers \
+             won't route there; sign it again with --route",
+            uncovered.join(", ")
+        )
+    })
+}
+
+/// A warning for exposed subnets of an IP version the kernel doesn't forward. `forwarding`
+/// says whether it forwards IPv4 (`true`) or IPv6 (`false`), if that can be found out.
+fn forwarding_off(exposed: &[IpNet], forwarding: &dyn Fn(bool) -> Option<bool>) -> Option<String> {
+    let off: Vec<String> = exposed
+        .iter()
+        .filter(|net| forwarding(net.addr().is_ipv4()) == Some(false))
+        .map(IpNet::to_string)
+        .collect();
+    (!off.is_empty()).then(|| {
+        format!(
+            "[expose] routes has {}, but this machine doesn't forward packets, so peers can't \
+             reach them: turn on net.ipv4.ip_forward or net.ipv6.conf.all.forwarding",
+            off.join(", ")
+        )
+    })
+}
+
+/// Whether the kernel forwards IPv4 (`v4`) or IPv6 packets, where it can be read.
+fn ip_forwarding(v4: bool) -> Option<bool> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let path = if v4 {
+        "/proc/sys/net/ipv4/ip_forward"
+    } else {
+        "/proc/sys/net/ipv6/conf/all/forwarding"
+    };
+    let value = std::fs::read_to_string(path).ok()?;
+    Some(value.trim() != "0")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nets(nets: &[&str]) -> Vec<IpNet> {
+        nets.iter().map(|net| net.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn exposed_routes_outside_the_certificate_are_named() {
+        let exposed = nets(&["10.1.0.0/24", "10.2.0.5/32"]);
+        assert_eq!(uncovered_routes(&exposed, &nets(&["10.0.0.0/8"])), None);
+        let warning = uncovered_routes(&exposed, &nets(&["10.1.0.0/16"])).unwrap();
+        assert!(warning.starts_with("[expose] routes has 10.2.0.5/32, which"));
+        let warning = uncovered_routes(&exposed, &[]).unwrap();
+        assert!(warning.contains("10.1.0.0/24, 10.2.0.5/32"));
+    }
+
+    #[test]
+    fn exposed_routes_are_named_when_their_ip_version_isnt_forwarded() {
+        let exposed = nets(&["10.1.0.0/24", "fd00:1::/64"]);
+        assert_eq!(forwarding_off(&exposed, &|_| Some(true)), None);
+        assert_eq!(forwarding_off(&exposed, &|_| None), None);
+        let v4_off = forwarding_off(&exposed, &|v4| Some(!v4)).unwrap();
+        assert!(v4_off.starts_with("[expose] routes has 10.1.0.0/24, but"));
+        let v6_off = forwarding_off(&exposed, &|v4| Some(v4)).unwrap();
+        assert!(v6_off.starts_with("[expose] routes has fd00:1::/64, but"));
     }
 }

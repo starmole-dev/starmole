@@ -77,6 +77,9 @@ impl Tun {
         self.stop().await;
 
         let config = daemon.config.read().expect("config lock poisoned");
+        for warning in daemon.exposed_route_warnings(&config) {
+            tracing::warn!("{warning}");
+        }
         let me = daemon.endpoint.id();
         let (overlay, ipv4) = (settings.overlay, settings.ipv4);
         let own_udp_ports = daemon
