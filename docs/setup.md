@@ -285,11 +285,72 @@ Give each machine its own address: one that two machines claim, or that is this 
 isn't routed to anyone until only one holds it, and the daemon logs `ipv4 claimed twice`. To
 change one, see [Giving a machine a new address](#giving-a-machine-a-new-address).
 
-To reach a LAN behind a machine, list it in that machine's `[expose] routes`, put it in its
-certificate with `--route 192.168.1.0/24` (on `starmole net sign` or `invite`), and turn on
-`accept_routes` in `[tun]` on the others. They only route a subnet to a machine whose
-certificate covers it, and the first machine to advertise a subnet keeps it while it's
-connected. The exposing machine has to forward and usually masquerade for that subnet.
+The `tun` capability is every port on the machine. What a peer can reach on it is up to the
+machine's firewall, as for any other network it's on.
+
+### Reaching a network behind a machine
+
+Say vega sits on an office network, `10.20.0.0/16`, and your laptop should reach it through
+vega, as with a subnet router elsewhere. It takes five things, and missing any one of them
+looks the same from the laptop: nothing answers.
+
+1. Vega offers the subnet, in its `config.toml`:
+
+   ```toml
+   [expose]
+   routes = ["10.20.0.0/16"]
+   ```
+
+2. Vega's certificate covers it. Other machines only route a subnet to a machine whose
+   certificate lets it advertise that subnet, so a machine can't take over traffic by
+   claiming a network. Give it with `--route` when inviting:
+
+   ```bash
+   starmole invite --name vega --tags server --ipv4 100.64.0.2 --route 10.20.0.0/16
+   ```
+
+   For a machine that's in the network already, invite it again with `--route` added, as in
+   [Giving a machine a new address](#giving-a-machine-a-new-address).
+
+3. Vega forwards packets and masquerades them. starmole doesn't change either, so on Linux:
+
+   ```bash
+   sudo sysctl -w net.ipv4.ip_forward=1
+   sudo iptables -t nat -A POSTROUTING -s 100.64.0.0/24 -d 10.20.0.0/16 -j MASQUERADE
+   ```
+
+   Put the sysctl in `/etc/sysctl.d` and the rule in your firewall config to keep them after
+   a reboot. `100.64.0.0/24` stands for the IPv4 addresses you give machines with `--ipv4`.
+   Without the masquerade, hosts on the office network send their replies to their own
+   router, which doesn't know those addresses, unless you give it a route to them via vega.
+   Where the firewall drops forwarded packets, as Docker and firewalld set it up to, allow
+   them from `starmole0` to the subnet and back too.
+
+4. Each machine lets the other use `tun`. A tun connection needs it on both sides: each
+   machine turns away one from a machine its rules don't give `tun`, and the subnet is
+   announced over that connection. Vega's rules give the laptop `tun`, and the laptop's give
+   vega `tun`.
+
+5. The laptop takes routes, and has an IPv4 address (`--ipv4`) to send from:
+
+   ```toml
+   [tun]
+   enable = true
+   accept_routes = true
+   ```
+
+Then `starmole status` on the laptop shows a `link vega` line and `10.20.0.0/16 -> vega`.
+When it doesn't:
+
+- No `link vega`: one of the two doesn't give the other `tun`. `starmole access` on each
+  shows what the other may do, and the one saying no logs `tun denied`.
+- A link but no route: the laptop's log has a `route refused for now` line that says why,
+  like the subnet being outside vega's certificate.
+- The route but no answers: vega doesn't forward or masquerade. `starmole doctor` on vega
+  warns when forwarding is off, or when its certificate doesn't cover what it exposes.
+
+When two machines expose the same subnet, the first to advertise it keeps it while it's
+connected, and the other takes over when it goes.
 
 `accept_routes = true` leaves out routes that would take over traffic that has nothing to do
 with the peer: a default route, anything in the network's own address range, and anything
@@ -298,8 +359,9 @@ the same `192.168.1.0/24`. To take one of those, name it:
 `accept_routes = ["0.0.0.0/0"]` sends everything through a machine that exposes it. With a
 list, only subnets inside it are taken.
 
-The `tun` capability is every port on the machine. What a peer can reach on it is up to the
-machine's firewall, as for any other network it's on.
+starmole doesn't change DNS. Names on the office network resolve on the laptop only if its
+resolver already knows them, or if you send that domain to the office's DNS server yourself,
+with `resolvectl` on Linux or a file in `/etc/resolver` on macOS.
 
 ### macOS
 
@@ -1138,6 +1200,9 @@ trust.
 - The daemon logs say why a connection was refused: unknown peer, no certificate, a cert
   for another network, or no rule granting the cap.
 - `starmole cert show` prints this machine's certificate and whether it's valid.
+- Can't reach a network behind another machine: [Reaching a network behind a
+  machine](#reaching-a-network-behind-a-machine) lists what each side needs and what to look
+  for.
 - Certificates allow five minutes of difference between clocks. A machine whose clock is
   further behind than that when it joins is told so: it keeps the certificate, which
   starts counting within seconds of the clock being set right, by NTP or by hand.
