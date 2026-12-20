@@ -1505,6 +1505,7 @@ impl Inner {
     fn status(&self) -> Status {
         let config = self.config.read().expect("config lock poisoned");
         let live = self.live_connections();
+        let now = cert::now();
 
         let peer_status = |name: Option<String>, node: EndpointId| {
             let selected = live
@@ -1520,12 +1521,19 @@ impl Inner {
                 });
             let (path, rtt_micros) = selected.unzip();
             let last_seen = self.seen_at(&node);
+            let (tags, issued, expires) = match self.policy.cache.standing(&node, now) {
+                Some(s) => (s.tags, Some(s.issued), Some(s.expires)),
+                None => (Vec::new(), None, None),
+            };
             PeerStatus {
                 name,
                 node,
                 path,
                 rtt_micros,
                 last_seen,
+                tags,
+                issued,
+                expires,
             }
         };
 
@@ -1533,7 +1541,7 @@ impl Inner {
         // node has synced, it may be the only one known), then anyone else connected, each
         // listed once.
         let me = self.endpoint.id();
-        let mut members = self.policy.cache.members(cert::now());
+        let mut members = self.policy.cache.members(now);
         members.sort_by(|a, b| a.1.name.cmp(&b.1.name));
         let mut listed = BTreeSet::new();
         let peers = config

@@ -91,6 +91,14 @@ machines nothing. A tag that no `[[allow]]` rule or signed rule matches gets not
 nothing is allowed by default. Then look at what turned up, and invite the ones you want
 again, by name, with their real tags.
 
+`starmole status --json` lists every member a machine knows, connected or not, each with
+`name`, `node`, `tags`, `last_seen`, and `issued` and `expires` (Unix time) from its
+certificate. A machine that joined shows up on its issuer right away:
+
+```bash
+starmole status --json | jq '.peers[] | select(.tags | index("pending"))'
+```
+
 `--prefix` works on a single-use invite too. On an issuer with limits, the names it makes
 have to fit `--names`: `--names 'pending-*'` for the example above. A prefix outside them
 is refused when the invite is made.

@@ -1638,6 +1638,9 @@ mod tests {
             path: path.map(String::from),
             rtt_micros,
             last_seen,
+            tags: Vec::new(),
+            issued: None,
+            expires: None,
         };
         assert_eq!(
             peer_state(&peer(Some("direct 1.2.3.4:5"), Some(6_300), Some(1)), 9),

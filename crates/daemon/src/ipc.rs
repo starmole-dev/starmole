@@ -194,6 +194,12 @@ pub struct PeerStatus {
     pub rtt_micros: Option<u64>,
     /// Unix time a connection to it was last open, if one was since the daemon started.
     pub last_seen: Option<u64>,
+    /// From its certificate, while it holds a valid one.
+    pub tags: Vec<String>,
+    /// Unix time its certificate was last issued or renewed.
+    pub issued: Option<u64>,
+    /// Unix time its certificate stops being valid.
+    pub expires: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,7 +304,7 @@ pub async fn call(socket: &Path, request: &Request) -> Result<(Response, UnixStr
 /// positional, so a changed message reads as garbage on the other side; a test fails when they
 /// change, to say this may need bumping. A message added at the end of its enum doesn't need it:
 /// the others read the same, and an older build only fails on that one.
-pub const IPC_VERSION: u32 = 3;
+pub const IPC_VERSION: u32 = 4;
 
 /// What each side sends first on a socket connection, the client before its [`Request`] and
 /// the daemon before its [`Response`]. Its shape never changes, so two builds can always read
@@ -487,6 +493,9 @@ mod tests {
                 path: Some("direct".into()),
                 rtt_micros: Some(5400),
                 last_seen: Some(1),
+                tags: vec!["server".into()],
+                issued: Some(2),
+                expires: Some(3),
             }],
             forwards: vec![ForwardStatus {
                 listen: "127.0.0.1:8080".parse().unwrap(),
@@ -622,8 +631,8 @@ mod tests {
     /// The messages' bytes, as of [`IPC_VERSION`]. When this fails, the other side of an older
     /// build may misread them: bump [`IPC_VERSION`] if it says to, and put the new digest here.
     const WIRE: (u32, &str) = (
-        3,
-        "b55b6804f6b8b4bcd745553f9c00701b9df015244f8ca38c7fdaccb98af57311",
+        4,
+        "280e88edf2af70e87eb51fafc12ec983362922df0993c0cc01f590d5860c162c",
     );
 
     #[test]

@@ -123,7 +123,15 @@ async fn the_issuer_knows_a_machine_before_it_shows_itself() {
     let Response::Status(status) = home.request(&Request::Status).await.unwrap() else {
         panic!("no status");
     };
-    assert!(status.peers.iter().any(|peer| peer.node == vega.id()));
+    let peer = status
+        .peers
+        .iter()
+        .find(|peer| peer.node == vega.id())
+        .expect("vega listed");
+    assert_eq!(peer.name.as_deref(), Some("vega"));
+    assert_eq!(peer.tags, ["server"]);
+    let (issued, expires) = (peer.issued.unwrap(), peer.expires.unwrap());
+    assert_eq!(expires - issued, 3_600);
 }
 
 #[tokio::test]

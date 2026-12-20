@@ -136,6 +136,16 @@ impl Policy for AllowlistPolicy {
     }
 }
 
+/// What a peer's credential says about it, for status. See [`CertCache::standing`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Standing {
+    pub tags: Vec<String>,
+    /// Unix time, of the newest certificate: when it was last issued or renewed.
+    pub issued: u64,
+    /// Unix time it stops being valid.
+    pub expires: u64,
+}
+
 /// A peer's credential and what verifying it gave.
 struct Held {
     credential: Credential,
@@ -401,6 +411,18 @@ impl CertCache {
     /// `peer`'s credential, for handing on to others.
     pub fn credential(&self, peer: &EndpointId) -> Option<Credential> {
         self.read().get(peer).map(|h| h.credential.clone())
+    }
+
+    /// `peer`'s tags, and when its credential was issued and ends, while it's valid at `now`.
+    pub fn standing(&self, peer: &EndpointId, now: u64) -> Option<Standing> {
+        let held = self.read();
+        let own = self.own();
+        let entry = entry(&held, &own, peer).filter(|h| h.valid_at(now))?;
+        Some(Standing {
+            tags: entry.verified.identity.tags.clone(),
+            issued: entry.credential.issued(),
+            expires: entry.verified.not_after,
+        })
     }
 
     /// When `peer`'s credential ends.

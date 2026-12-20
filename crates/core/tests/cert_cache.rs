@@ -92,3 +92,44 @@ fn everything_at_once_doesnt_lock_up() {
     }
     stop.store(true, Relaxed);
 }
+
+#[test]
+fn standing_gives_a_valid_certificates_tags_and_dates() {
+    let net = SecretKey::generate();
+    let peer = SecretKey::generate();
+    let id = NetworkId::new(net.public());
+    let trust = Trust {
+        network: &id,
+        revocations: &Revocations::new(id),
+        ssh_cas: &[],
+    };
+    let now = cert::now();
+    let cache = CertCache::default();
+    assert_eq!(cache.standing(&peer.public(), now), None);
+
+    let body = CertBody::new(
+        id,
+        net.public(),
+        peer.public(),
+        now,
+        3_600,
+        Claims::Member(Member {
+            name: "vega".into(),
+            tags: vec!["server".into()],
+            ..Member::default()
+        }),
+    );
+    let chain = Credential::Chain(Chain {
+        member: Cert::sign(body, &net).unwrap(),
+        issuer: None,
+    });
+    cache
+        .insert(chain, Source::Subject, &trust, &peer.public(), now)
+        .unwrap();
+    let standing = cache.standing(&peer.public(), now).unwrap();
+    assert_eq!(standing.tags, ["server"]);
+    assert_eq!((standing.issued, standing.expires), (now, now + 3_600));
+
+    // Once it has run out, there's nothing to stand on.
+    assert_eq!(cache.standing(&peer.public(), now + 7_200), None);
+}
