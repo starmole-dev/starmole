@@ -76,7 +76,8 @@ that hands the same kernel command line to everything, one invite can let severa
 in:
 
 ```console
-$ starmole invite --uses 50 --prefix pending --tags pending --ttl 1d --expires 7d
+$ starmole invite --uses 50 --prefix pending --tags pending --ttl 1d --renew-until 7d \
+    --expires 7d
 invite for up to 50 machines named pending-<node id>, valid 7d 0h; on the new node run:
   starmole join starmole1:4ba8edda0c...
 ```
@@ -90,6 +91,12 @@ Anyone with a copy can add machines until the uses run out or it expires, so giv
 machines nothing. A tag that no `[[allow]]` rule or signed rule matches gets nothing, since
 nothing is allowed by default. Then look at what turned up, and invite the ones you want
 again, by name, with their real tags.
+
+`--renew-until 7d` makes the ones you don't want go away by themselves. Each machine keeps
+renewing its one-day certificate as usual, but never past seven days after it joined, so a
+machine nobody invites again drops out of the network within a week, with nothing to clean
+up. Inviting it again without `--renew-until` lifts the limit. It works on any invite, for
+any machine that should only be around for a while.
 
 `starmole status --json` lists every member a machine knows, connected or not, each with
 `name`, `node`, `tags`, `last_seen`, and `issued` and `expires` (Unix time) from its

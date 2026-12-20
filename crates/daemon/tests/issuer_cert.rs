@@ -58,6 +58,7 @@ async fn invite(issuer: &Node, name: &str, tag: &str) -> anyhow::Result<String> 
         replace: false,
         uses: 1,
         prefix: None,
+        renew_for: None,
     };
     match issuer.request(&Request::Invite(spec)).await? {
         Response::Invite(token) => Ok(token),

@@ -450,6 +450,7 @@ mod tests {
                 replace: false,
                 uses: 1,
                 prefix: None,
+                renew_for: None,
             }),
             Request::Retag {
                 node: "vega".into(),
@@ -632,7 +633,7 @@ mod tests {
     /// build may misread them: bump [`IPC_VERSION`] if it says to, and put the new digest here.
     const WIRE: (u32, &str) = (
         4,
-        "280e88edf2af70e87eb51fafc12ec983362922df0993c0cc01f590d5860c162c",
+        "e48a4fd28b87d31a77197fef96431d9d73897f6c0687db41e9fb451ee6ae3d8b",
     );
 
     #[test]

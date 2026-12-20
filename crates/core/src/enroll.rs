@@ -85,6 +85,9 @@ pub struct InviteSpec {
     /// For an invite that leaves the name open: name machines `<prefix>-<short node id>`
     /// instead of after their host names.
     pub prefix: Option<String>,
+    /// Seconds after a machine joins that its certificate stops being renewed. No
+    /// certificate for it lasts past then, so a machine nobody invites again drops off.
+    pub renew_for: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,23 +226,38 @@ async fn call(
 /// file, it's a count of billions of invites, so no older file starts this way.
 const STATE_V2: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 2];
 
-/// The state as it's saved: as builds before [`State::many`] did when that's empty, so
-/// going back to one of them keeps working.
+/// Starts one with [`State::renew_for`] and [`State::deadlines`] in it too.
+const STATE_V3: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 3];
+
+/// The state as it's saved, in the oldest form that holds it, so going back to an older
+/// build keeps working as long as nothing it doesn't know about is in it.
 fn encode_state(state: &State) -> Vec<u8> {
-    if state.many.is_empty() {
-        return postcard::to_stdvec(state).expect("issuer state always serializes");
+    if !state.renew_for.is_empty() || !state.deadlines.is_empty() {
+        let all = (state, &state.many, &state.renew_for, &state.deadlines);
+        return marked(STATE_V3, &all);
     }
-    postcard::to_extend(&(state, &state.many), STATE_V2.to_vec())
-        .expect("issuer state always serializes")
+    if !state.many.is_empty() {
+        return marked(STATE_V2, &(state, &state.many));
+    }
+    postcard::to_stdvec(state).expect("issuer state always serializes")
+}
+
+fn marked(marker: [u8; 5], value: &impl Serialize) -> Vec<u8> {
+    postcard::to_extend(value, marker.to_vec()).expect("issuer state always serializes")
 }
 
 fn decode_state(bytes: &[u8]) -> Result<State> {
-    let Some(rest) = bytes.strip_prefix(&STATE_V2) else {
-        return Ok(postcard::from_bytes(bytes)?);
-    };
-    let (mut state, many): (State, _) = postcard::from_bytes(rest)?;
-    state.many = many;
-    Ok(state)
+    if let Some(rest) = bytes.strip_prefix(&STATE_V3) {
+        let (mut state, many, renew_for, deadlines): (State, _, _, _) = postcard::from_bytes(rest)?;
+        (state.many, state.renew_for, state.deadlines) = (many, renew_for, deadlines);
+        return Ok(state);
+    }
+    if let Some(rest) = bytes.strip_prefix(&STATE_V2) {
+        let (mut state, many): (State, _) = postcard::from_bytes(rest)?;
+        state.many = many;
+        return Ok(state);
+    }
+    Ok(postcard::from_bytes(bytes)?)
 }
 
 fn load_state(path: &Path) -> Result<State> {
@@ -324,6 +342,13 @@ struct State {
     /// from before these still read a file that has none.
     #[serde(skip)]
     many: HashMap<[u8; 32], Many>,
+    /// [`InviteSpec::renew_for`] of open invites that have one, by the same hash. Saved behind
+    /// [`STATE_V3`], like `deadlines`.
+    #[serde(skip)]
+    renew_for: HashMap<[u8; 32], u64>,
+    /// When renewing ends, for the nodes on record that joined with such an invite.
+    #[serde(skip)]
+    deadlines: HashMap<EndpointId, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,6 +393,23 @@ impl State {
         self.invites.retain(|_, pending| pending.expires >= now);
         let invites = &self.invites;
         self.many.retain(|hash, _| invites.contains_key(hash));
+        self.renew_for.retain(|hash, _| invites.contains_key(hash));
+        let issued = &self.issued;
+        self.deadlines
+            .retain(|node, _| issued.values().any(|issued| issued.node == *node));
+    }
+
+    /// `cert_ttl`, cut short at `node`'s renewal deadline, if it has one. Fails once that
+    /// has passed.
+    fn lifetime(&self, node: EndpointId, cert_ttl: u64, now: u64) -> Result<u64> {
+        match self.deadlines.get(&node) {
+            None => Ok(cert_ttl),
+            Some(&deadline) if deadline > now => Ok(cert_ttl.min(deadline - now)),
+            Some(_) => bail!(
+                "the invite this machine joined with only let it renew for a while, and that's \
+                 over; it needs a new invite"
+            ),
+        }
     }
 
     /// Records `member`'s name as `node`'s, its only name.
@@ -522,6 +564,9 @@ impl Issuer {
         if spec.uses == 0 {
             bail!("an invite needs at least one use");
         }
+        if spec.renew_for == Some(0) {
+            bail!("--renew-until needs a time after joining, like 7d");
+        }
         if spec.uses > 1 && !name.is_empty() {
             bail!("a name is for one machine; leave --name out to invite several");
         }
@@ -586,6 +631,9 @@ impl Issuer {
             };
             state.many.insert(hash, many);
         }
+        if let Some(renew_for) = spec.renew_for {
+            state.renew_for.insert(hash, renew_for);
+        }
         self.save(&state)?;
         Ok(Invite {
             network: self.network,
@@ -630,15 +678,20 @@ impl Issuer {
             .get(&hash)
             .context("unknown, used or expired invite")?;
         state.check_address(&pending.member, Some(node), members, now)?;
-        let (mut pending, many) = match state.many.get_mut(&hash) {
+        let (mut pending, many, renew_for) = match state.many.get_mut(&hash) {
             Some(many) if many.uses > 1 => {
                 many.uses -= 1;
                 let many = many.clone();
-                (state.invites[&hash].clone(), Some(many))
+                (
+                    state.invites[&hash].clone(),
+                    Some(many),
+                    state.renew_for.get(&hash).copied(),
+                )
             }
             _ => (
                 state.invites.remove(&hash).expect("found above"),
                 state.many.remove(&hash),
+                state.renew_for.remove(&hash),
             ),
         };
         if pending.member.name.is_empty() {
@@ -686,7 +739,15 @@ impl Issuer {
         self.revise(&mut state, now, |entries| {
             entries.retain(|(revoked, _)| *revoked != Revoked::Key(node));
         })?;
-        let chain = self.sign(node, &pending.member, pending.cert_ttl, now)?;
+        let deadline = renew_for.map(|renew_for| now.saturating_add(renew_for));
+        let ttl = deadline.map_or(pending.cert_ttl, |deadline| {
+            pending.cert_ttl.min(deadline - now)
+        });
+        let chain = self.sign(node, &pending.member, ttl, now)?;
+        match deadline {
+            Some(deadline) => state.deadlines.insert(node, deadline),
+            None => state.deadlines.remove(&node),
+        };
         state.assign(
             node,
             pending.member,
@@ -736,7 +797,8 @@ impl Issuer {
                 member.name
             ),
         };
-        let renewed = self.sign(node, &member, cert_ttl, now)?;
+        let ttl = state.lifetime(node, cert_ttl, now)?;
+        let renewed = self.sign(node, &member, ttl, now)?;
         state.assign(node, member, cert_ttl, renewed.member.body.not_after);
         self.save(&state)?;
         Ok(renewed)
@@ -754,7 +816,10 @@ impl Issuer {
             tags,
             ..issued.member.clone()
         };
-        let chain = self.sign(issued.node, &member, issued.cert_ttl, now)?;
+        let (node, cert_ttl) = (issued.node, issued.cert_ttl);
+        let ttl = state.lifetime(node, cert_ttl, now)?;
+        let chain = self.sign(node, &member, ttl, now)?;
+        let (_, issued) = state.find(name_or_node).expect("found above");
         issued.member = member;
         issued.not_after = chain.member.body.not_after;
         self.save(&state)?;
@@ -1309,6 +1374,7 @@ mod tests {
     use crate::testing::{bind, loopback_addr};
 
     const DAY: u64 = 86_400;
+    const HOUR: u64 = 3_600;
 
     fn spec(name: &str) -> InviteSpec {
         InviteSpec {
@@ -1322,6 +1388,7 @@ mod tests {
             replace: false,
             uses: 1,
             prefix: None,
+            renew_for: None,
         }
     }
 
@@ -1885,6 +1952,115 @@ mod tests {
             .invite(several(2, Some("pending")), addr(), &[], 0)
             .unwrap();
         issuer.redeem(node(), &invite.secret, None, &[], 0).unwrap();
+    }
+
+    fn renewing_for(name: &str, renew_for: u64) -> InviteSpec {
+        InviteSpec {
+            renew_for: Some(renew_for),
+            ..spec(name)
+        }
+    }
+
+    #[test]
+    fn renewing_ends_when_the_invite_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let n = node();
+        let invite = issuer
+            .invite(renewing_for("a", 2 * DAY), addr(), &[], 0)
+            .unwrap();
+        let first = issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
+        assert_eq!(first.member.body.not_after, 2 * DAY);
+
+        let renewed = issuer.renew(n, &first, None, DAY).unwrap();
+        assert_eq!(renewed.member.body.not_after, 2 * DAY);
+
+        // Still counts within the clock skew allowed, but the deadline has passed.
+        let late = issuer.renew(n, &renewed, None, 2 * DAY + 60).unwrap_err();
+        assert!(late.to_string().contains("new invite"), "{late}");
+    }
+
+    #[test]
+    fn retagging_keeps_to_the_renewal_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let invite = issuer
+            .invite(renewing_for("a", 2 * DAY), addr(), &[], 0)
+            .unwrap();
+        issuer.redeem(node(), &invite.secret, None, &[], 0).unwrap();
+        let retagged = issuer.retag("a", vec!["server-x".into()], DAY).unwrap();
+        assert_eq!(retagged.member.body.not_after, 2 * DAY);
+        assert!(issuer.retag("a", vec![], 2 * DAY + 60).is_err());
+    }
+
+    #[test]
+    fn an_invite_without_a_deadline_lifts_the_one_a_machine_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let n = node();
+        let pending = issuer
+            .invite(renewing_for("", DAY), addr(), &[], 0)
+            .unwrap();
+        issuer.redeem(n, &pending.secret, None, &[], 0).unwrap();
+
+        let accepted = InviteSpec {
+            replace: true,
+            ..spec("n1")
+        };
+        let accepted = issuer.invite(accepted, addr(), &[], HOUR).unwrap();
+        let chain = issuer.redeem(n, &accepted.secret, None, &[], HOUR).unwrap();
+        let renewed = issuer.renew(n, &chain, None, 10 * DAY).unwrap();
+        assert_eq!(renewed.member.body.not_after, 40 * DAY);
+    }
+
+    #[test]
+    fn each_machine_from_an_invite_for_several_gets_its_own_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let spec = InviteSpec {
+            renew_for: Some(DAY),
+            ..several(2, Some("pending"))
+        };
+        let invite = issuer.invite(spec, addr(), &[], 0).unwrap();
+        let early = issuer.redeem(node(), &invite.secret, None, &[], 0).unwrap();
+        let late = issuer
+            .redeem(node(), &invite.secret, None, &[], HOUR)
+            .unwrap();
+        assert_eq!(early.member.body.not_after, DAY);
+        assert_eq!(late.member.body.not_after, HOUR + DAY);
+    }
+
+    #[test]
+    fn a_renewal_deadline_of_nothing_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let err = issuer
+            .invite(renewing_for("a", 0), addr(), &[], 0)
+            .unwrap_err();
+        assert!(err.to_string().contains("--renew-until"), "{err}");
+    }
+
+    #[test]
+    fn renewal_deadlines_are_kept_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SecretKey::generate();
+        let path = dir.path().join("issuer");
+        let issuer = Issuer::open(key.clone(), path.clone()).unwrap();
+        let open = issuer
+            .invite(renewing_for("b", DAY), addr(), &[], 0)
+            .unwrap();
+        let invite = issuer
+            .invite(renewing_for("a", 2 * DAY), addr(), &[], 0)
+            .unwrap();
+        let n = node();
+        let first = issuer.redeem(n, &invite.secret, None, &[], 0).unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&STATE_V3));
+
+        let reopened = Issuer::open(key, path).unwrap();
+        let renewed = reopened.renew(n, &first, None, DAY).unwrap();
+        assert_eq!(renewed.member.body.not_after, 2 * DAY);
+        let other = reopened.redeem(node(), &open.secret, None, &[], 0).unwrap();
+        assert_eq!(other.member.body.not_after, DAY);
     }
 
     #[test]

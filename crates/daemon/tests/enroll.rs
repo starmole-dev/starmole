@@ -35,6 +35,7 @@ fn spec(name: &str, cert_ttl: u64) -> InviteSpec {
         replace: false,
         uses: 1,
         prefix: None,
+        renew_for: None,
     }
 }
 

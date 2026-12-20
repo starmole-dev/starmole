@@ -212,6 +212,7 @@ async fn a_daemon_with_only_the_network_key_doesnt_issue() {
         replace: false,
         uses: 1,
         prefix: None,
+        renew_for: None,
     };
     let err = home.request(&Request::Invite(spec)).await.unwrap_err();
     assert!(err.to_string().contains("isn't an issuer"), "{err}");

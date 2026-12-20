@@ -174,6 +174,10 @@ pub struct InviteArgs {
     /// Name joining machines <prefix>-<node id>, e.g. pending
     #[arg(long, conflicts_with = "name")]
     prefix: Option<String>,
+    /// Stop renewing a machine's certificate this long after it joins, e.g. 7d, so one
+    /// nobody invites again drops off by itself
+    #[arg(long, value_parser = parse_duration)]
+    renew_until: Option<u64>,
 }
 
 #[derive(Subcommand)]
@@ -297,6 +301,7 @@ pub async fn invite(dir: &ConfigDir, socket: &Path, args: InviteArgs) -> Result<
         replace: args.replace,
         uses: args.uses,
         prefix: args.prefix,
+        renew_for: args.renew_until,
     };
     let name = spec.member.name.clone();
     let whom = whom(&name, spec.prefix.as_deref(), spec.uses);
