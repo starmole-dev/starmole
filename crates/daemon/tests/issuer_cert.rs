@@ -56,6 +56,8 @@ async fn invite(issuer: &Node, name: &str, tag: &str) -> anyhow::Result<String> 
         cert_ttl: 3_600,
         token_ttl: 600,
         replace: false,
+        uses: 1,
+        prefix: None,
     };
     match issuer.request(&Request::Invite(spec)).await? {
         Response::Invite(token) => Ok(token),

@@ -167,6 +167,13 @@ pub struct InviteArgs {
     /// Give the name to the new node, taking it from the node that has it
     #[arg(long)]
     replace: bool,
+    /// How many machines may join with it, each named after its node id instead of its host
+    /// name
+    #[arg(long, default_value_t = 1)]
+    uses: u32,
+    /// Name joining machines <prefix>-<node id>, e.g. pending
+    #[arg(long, conflicts_with = "name")]
+    prefix: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -288,8 +295,11 @@ pub async fn invite(dir: &ConfigDir, socket: &Path, args: InviteArgs) -> Result<
         cert_ttl: args.ttl,
         token_ttl: args.expires,
         replace: args.replace,
+        uses: args.uses,
+        prefix: args.prefix,
     };
     let name = spec.member.name.clone();
+    let whom = whom(&name, spec.prefix.as_deref(), spec.uses);
     // Before the invite, while the daemon still knows who has the name.
     let old = if args.replace {
         admin::resolve(socket, &name).await.ok()
@@ -310,11 +320,6 @@ pub async fn invite(dir: &ConfigDir, socket: &Path, args: InviteArgs) -> Result<
             if let Some(old) = old {
                 revoke_replaced(dir, socket, &name, old, old_end).await;
             }
-            let whom = if name.is_empty() {
-                "a machine that takes its host name"
-            } else {
-                &name
-            };
             eprintln!(
                 "invite for {whom}, valid {}; on the new node run:",
                 human(args.expires)
@@ -327,6 +332,22 @@ pub async fn invite(dir: &ConfigDir, socket: &Path, args: InviteArgs) -> Result<
             Ok(())
         }
         other => bail!("unexpected response: {other:?}"),
+    }
+}
+
+/// Who an invite is for, in a sentence.
+fn whom(name: &str, prefix: Option<&str>, uses: u32) -> String {
+    if !name.is_empty() {
+        return name.to_owned();
+    }
+    let named = match prefix {
+        Some(prefix) => format!("named {prefix}-<node id>"),
+        None if uses > 1 => "named by node id".to_owned(),
+        None => "that takes its host name".to_owned(),
+    };
+    match uses {
+        1 => format!("a machine {named}"),
+        _ => format!("up to {uses} machines {named}"),
     }
 }
 

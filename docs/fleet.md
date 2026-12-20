@@ -69,6 +69,32 @@ editing it gets nothing more. Keep it as secret as you'd keep a password for the
 minutes. The machine renews its certificate with the issuer at two thirds of its lifetime,
 so the issuer only has to be reachable now and then.
 
+### One invite for many machines
+
+When nothing can mint a token per machine, like an install image or a network-boot server
+that hands the same kernel command line to everything, one invite can let several machines
+in:
+
+```console
+$ starmole invite --uses 50 --prefix pending --tags pending --ttl 1d --expires 7d
+invite for up to 50 machines named pending-<node id>, valid 7d 0h; on the new node run:
+  starmole join starmole1:4ba8edda0c...
+```
+
+Each machine that joins gets a name of its own from its node id, like `pending-3f9a12bc04`.
+Without `--prefix` it's the node id alone. These invites never let the machine pick a name:
+whoever has a copy of the token could otherwise take a free name that your rules mean for
+something else. For the same reason they can't have `--name`, `--ipv4` or `--replace`.
+
+Anyone with a copy can add machines until the uses run out or it expires, so give those
+machines nothing. A tag that no `[[allow]]` rule or signed rule matches gets nothing, since
+nothing is allowed by default. Then look at what turned up, and invite the ones you want
+again, by name, with their real tags.
+
+`--prefix` works on a single-use invite too. On an issuer with limits, the names it makes
+have to fit `--names`: `--names 'pending-*'` for the example above. A prefix outside them
+is refused when the invite is made.
+
 To change a machine's role later, say from worker to control plane:
 
 ```bash

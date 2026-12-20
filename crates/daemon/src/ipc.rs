@@ -295,7 +295,7 @@ pub async fn call(socket: &Path, request: &Request) -> Result<(Response, UnixStr
 /// positional, so a changed message reads as garbage on the other side; a test fails when they
 /// change, to say this may need bumping. A message added at the end of its enum doesn't need it:
 /// the others read the same, and an older build only fails on that one.
-pub const IPC_VERSION: u32 = 2;
+pub const IPC_VERSION: u32 = 3;
 
 /// What each side sends first on a socket connection, the client before its [`Request`] and
 /// the daemon before its [`Response`]. Its shape never changes, so two builds can always read
@@ -439,6 +439,8 @@ mod tests {
                 cert_ttl: 3600,
                 token_ttl: 60,
                 replace: false,
+                uses: 1,
+                prefix: None,
             }),
             Request::Retag {
                 node: "vega".into(),
@@ -615,8 +617,8 @@ mod tests {
     /// The messages' bytes, as of [`IPC_VERSION`]. When this fails, the other side of an older
     /// build may misread them: bump [`IPC_VERSION`] if it says to, and put the new digest here.
     const WIRE: (u32, &str) = (
-        2,
-        "a9569a121c848c63853f46924d7e2d2f24d96415fe38e094b9d46d3acf2b8338",
+        3,
+        "3e480654e17beabe2987e28a1cbc549b0a9b28f6004b5c96390b33390119b9bf",
     );
 
     #[test]

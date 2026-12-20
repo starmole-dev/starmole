@@ -39,6 +39,10 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// issuer and last any length, so nothing here knows when the last one has run out.
 const NEVER: u64 = u64::MAX;
 
+/// Longest [`InviteSpec::prefix`], leaving room in a 32-character name for a dash and a short
+/// node id.
+const MAX_PREFIX: usize = 21;
+
 /// The token `starmole invite` prints and `starmole join` takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invite {
@@ -76,6 +80,11 @@ pub struct InviteSpec {
     pub token_ttl: u64,
     /// Take the name over from the node that has it.
     pub replace: bool,
+    /// How many machines may join with it, each under a name of its own.
+    pub uses: u32,
+    /// For an invite that leaves the name open: name machines `<prefix>-<short node id>`
+    /// instead of after their host names.
+    pub prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,9 +219,32 @@ async fn call(
     Ok(chain)
 }
 
+/// Starts an issuer state file with [`State::many`] in it. Read as the start of an older
+/// file, it's a count of billions of invites, so no older file starts this way.
+const STATE_V2: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 2];
+
+/// The state as it's saved: as builds before [`State::many`] did when that's empty, so
+/// going back to one of them keeps working.
+fn encode_state(state: &State) -> Vec<u8> {
+    if state.many.is_empty() {
+        return postcard::to_stdvec(state).expect("issuer state always serializes");
+    }
+    postcard::to_extend(&(state, &state.many), STATE_V2.to_vec())
+        .expect("issuer state always serializes")
+}
+
+fn decode_state(bytes: &[u8]) -> Result<State> {
+    let Some(rest) = bytes.strip_prefix(&STATE_V2) else {
+        return Ok(postcard::from_bytes(bytes)?);
+    };
+    let (mut state, many): (State, _) = postcard::from_bytes(rest)?;
+    state.many = many;
+    Ok(state)
+}
+
 fn load_state(path: &Path) -> Result<State> {
     match std::fs::read(path) {
-        Ok(bytes) => postcard::from_bytes(&bytes).map_err(anyhow::Error::from),
+        Ok(bytes) => decode_state(&bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
         Err(e) => Err(e.into()),
     }
@@ -287,6 +319,18 @@ struct State {
     revocations: Option<RevocationList>,
     /// The newest network policy this issuer signed.
     policy: Option<NetworkPolicy>,
+    /// What invites for more than one machine, or with a [`InviteSpec::prefix`], have beyond
+    /// their [`Pending`], by the same hash. Saved after the rest, behind [`STATE_V2`], so builds
+    /// from before these still read a file that has none.
+    #[serde(skip)]
+    many: HashMap<[u8; 32], Many>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Many {
+    /// Joins left.
+    uses: u32,
+    prefix: Option<String>,
 }
 
 /// An [`Issuer`]'s records at some point.
@@ -322,6 +366,8 @@ impl State {
 
     fn prune(&mut self, now: u64) {
         self.invites.retain(|_, pending| pending.expires >= now);
+        let invites = &self.invites;
+        self.many.retain(|hash, _| invites.contains_key(hash));
     }
 
     /// Records `member`'s name as `node`'s, its only name.
@@ -473,15 +519,37 @@ impl Issuer {
         if name.is_empty() && spec.replace {
             bail!("replacing a machine needs the name it has");
         }
-        // An open name is only known at redeem, where the real signing checks it.
-        if self.issuer_cert.is_some() && !name.is_empty() {
-            // Fails like the real thing would, before anyone is handed a token.
-            self.sign(
-                SecretKey::generate().public(),
-                &spec.member,
-                spec.cert_ttl,
-                now,
-            )?;
+        if spec.uses == 0 {
+            bail!("an invite needs at least one use");
+        }
+        if spec.uses > 1 && !name.is_empty() {
+            bail!("a name is for one machine; leave --name out to invite several");
+        }
+        if spec.uses > 1 && spec.member.ipv4.is_some() {
+            bail!("an address is for one machine; leave --ipv4 out to invite several");
+        }
+        if let Some(prefix) = &spec.prefix {
+            if !name.is_empty() {
+                bail!("--prefix is for invites that leave the name open; leave --name out");
+            }
+            if naming::label(prefix).as_ref() != Some(prefix) || prefix.len() > MAX_PREFIX {
+                bail!(
+                    "{prefix:?} can't start a name: use at most {MAX_PREFIX} lowercase letters, \
+                     digits and dashes"
+                );
+            }
+        }
+        // Fails like the real thing would, before anyone is handed a token. An open name
+        // without a prefix is only known at redeem, where the real signing checks it.
+        if self.issuer_cert.is_some() {
+            let joining = SecretKey::generate().public();
+            let mut member = spec.member.clone();
+            if let Some(prefix) = &spec.prefix {
+                member.name = format!("{prefix}-{}", joining.fmt_short());
+            }
+            if !member.name.is_empty() {
+                self.sign(joining, &member, spec.cert_ttl, now)?;
+            }
         }
         let mut state = self.lock();
         state.prune(now);
@@ -509,9 +577,15 @@ impl Issuer {
             expires,
             replace: spec.replace,
         };
-        state
-            .invites
-            .insert(*blake3::hash(&secret).as_bytes(), pending);
+        let hash = *blake3::hash(&secret).as_bytes();
+        state.invites.insert(hash, pending);
+        if spec.uses > 1 || spec.prefix.is_some() {
+            let many = Many {
+                uses: spec.uses,
+                prefix: spec.prefix,
+            };
+            state.many.insert(hash, many);
+        }
         self.save(&state)?;
         Ok(Invite {
             network: self.network,
@@ -556,14 +630,32 @@ impl Issuer {
             .get(&hash)
             .context("unknown, used or expired invite")?;
         state.check_address(&pending.member, Some(node), members, now)?;
-        let mut pending = state.invites.remove(&hash).expect("found above");
+        let (mut pending, many) = match state.many.get_mut(&hash) {
+            Some(many) if many.uses > 1 => {
+                many.uses -= 1;
+                let many = many.clone();
+                (state.invites[&hash].clone(), Some(many))
+            }
+            _ => (
+                state.invites.remove(&hash).expect("found above"),
+                state.many.remove(&hash),
+            ),
+        };
         if pending.member.name.is_empty() {
             pending.member.name = match state.name_of(node) {
                 Some(name) => name.to_owned(),
                 None => {
-                    let base = proposed
-                        .and_then(naming::label)
-                        .unwrap_or_else(|| node.fmt_short().to_string());
+                    let short = node.fmt_short().to_string();
+                    // An invite for several machines is in the hands of more than one, so
+                    // nobody gets to pick a name with it.
+                    let base = match many {
+                        Some(Many {
+                            prefix: Some(prefix),
+                            ..
+                        }) => format!("{prefix}-{short}"),
+                        Some(Many { prefix: None, .. }) => short,
+                        None => proposed.and_then(naming::label).unwrap_or(short),
+                    };
                     naming::unused(&base, |name| {
                         state.issued.contains_key(name)
                             || state.invites.values().any(|p| p.member.name == name)
@@ -1037,8 +1129,7 @@ impl Issuer {
     }
 
     fn save(&self, state: &State) -> Result<()> {
-        let bytes = postcard::to_stdvec(state).expect("issuer state always serializes");
-        keyfile::write_private(&self.path, &bytes)
+        keyfile::write_private(&self.path, &encode_state(state))
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -1229,6 +1320,8 @@ mod tests {
             cert_ttl: 30 * DAY,
             token_ttl: 3_600,
             replace: false,
+            uses: 1,
+            prefix: None,
         }
     }
 
@@ -1242,10 +1335,15 @@ mod tests {
     }
 
     fn delegated_by(dir: &TempDir, root: &SecretKey) -> Issuer {
+        delegated_naming(dir, root, "*")
+    }
+
+    /// Like [`delegated`], allowed only the names `names` matches.
+    fn delegated_naming(dir: &TempDir, root: &SecretKey, names: &str) -> Issuer {
         let node = SecretKey::generate();
         let limits = IssuerLimits {
             max_ttl: 7 * DAY,
-            names: vec!["*".into()],
+            names: vec![names.into()],
             tags: vec!["server*".into()],
             ..IssuerLimits::default()
         };
@@ -1658,6 +1756,163 @@ mod tests {
         issuer.revoke(&n.to_string(), 0).unwrap();
         issuer.revoke_until(&n.to_string(), 3 * DAY, 0).unwrap();
         assert_eq!(revoked(&issuer), [(Revoked::Key(n), NEVER)]);
+    }
+
+    fn several(uses: u32, prefix: Option<&str>) -> InviteSpec {
+        InviteSpec {
+            uses,
+            prefix: prefix.map(Into::into),
+            ..spec("")
+        }
+    }
+
+    #[test]
+    fn an_invite_for_several_machines_lets_that_many_join() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let invite = issuer.invite(several(2, None), addr(), &[], 0).unwrap();
+        issuer.redeem(node(), &invite.secret, None, &[], 0).unwrap();
+        issuer.redeem(node(), &invite.secret, None, &[], 0).unwrap();
+        let err = issuer
+            .redeem(node(), &invite.secret, None, &[], 0)
+            .unwrap_err();
+        assert!(err.to_string().contains("used"), "{err}");
+        assert_eq!(issuer.peers().len(), 2);
+    }
+
+    #[test]
+    fn an_invite_for_several_machines_expires_with_uses_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let invite = issuer.invite(several(5, None), addr(), &[], 0).unwrap();
+        issuer.redeem(node(), &invite.secret, None, &[], 0).unwrap();
+        assert!(
+            issuer
+                .redeem(node(), &invite.secret, None, &[], 2 * 3_600)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn machines_joining_with_an_invite_for_several_are_named_by_node_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let plain = issuer.invite(several(2, None), addr(), &[], 0).unwrap();
+        let first = node();
+        let chain = issuer
+            .redeem(first, &plain.secret, Some("n1"), &[], 0)
+            .unwrap();
+        assert_eq!(member(&chain).name, first.fmt_short().to_string());
+
+        let pending = issuer
+            .invite(several(2, Some("pending")), addr(), &[], 0)
+            .unwrap();
+        let second = node();
+        let chain = issuer
+            .redeem(second, &pending.secret, Some("n1"), &[], 0)
+            .unwrap();
+        assert_eq!(
+            member(&chain).name,
+            format!("pending-{}", second.fmt_short())
+        );
+    }
+
+    #[test]
+    fn a_prefix_names_the_machine_of_a_single_use_invite_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let invite = issuer
+            .invite(several(1, Some("pending")), addr(), &[], 0)
+            .unwrap();
+        let n = node();
+        let chain = issuer
+            .redeem(n, &invite.secret, Some("n1"), &[], 0)
+            .unwrap();
+        assert_eq!(member(&chain).name, format!("pending-{}", n.fmt_short()));
+        assert!(issuer.redeem(node(), &invite.secret, None, &[], 0).is_err());
+    }
+
+    #[test]
+    fn an_invite_for_several_machines_gives_none_a_name_or_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let refused = |spec: InviteSpec, why: &str| {
+            let err = issuer.invite(spec, addr(), &[], 0).unwrap_err();
+            assert!(err.to_string().contains(why), "{err}");
+        };
+        refused(several(0, None), "at least one");
+        refused(
+            InviteSpec {
+                uses: 2,
+                ..spec("a")
+            },
+            "--name",
+        );
+        refused(
+            InviteSpec {
+                uses: 2,
+                ..spec_at("", [10, 0, 0, 5])
+            },
+            "--ipv4",
+        );
+        refused(
+            InviteSpec {
+                prefix: Some("pending".into()),
+                ..spec("a")
+            },
+            "--prefix",
+        );
+        refused(several(2, Some("Pending!")), "can't start a name");
+        refused(several(2, Some(&"p".repeat(22))), "can't start a name");
+        assert!(
+            issuer
+                .invite(several(2, Some(&"p".repeat(21))), addr(), &[], 0)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_delegated_issuer_refuses_a_prefix_outside_its_names_up_front() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SecretKey::generate();
+        let issuer = delegated_naming(&dir, &root, "pending-*");
+        assert!(
+            issuer
+                .invite(several(2, Some("prod")), addr(), &[], 0)
+                .is_err()
+        );
+        let invite = issuer
+            .invite(several(2, Some("pending")), addr(), &[], 0)
+            .unwrap();
+        issuer.redeem(node(), &invite.secret, None, &[], 0).unwrap();
+    }
+
+    #[test]
+    fn invites_for_several_machines_are_kept_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SecretKey::generate();
+        let path = dir.path().join("issuer");
+        let issuer = Issuer::open(key.clone(), path.clone()).unwrap();
+        let invite = issuer
+            .invite(several(2, Some("pending")), addr(), &[], 0)
+            .unwrap();
+        issuer.redeem(node(), &invite.secret, None, &[], 0).unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(&STATE_V2));
+
+        let reopened = Issuer::open(key, path.clone()).unwrap();
+        let last = node();
+        let chain = reopened.redeem(last, &invite.secret, None, &[], 0).unwrap();
+        assert_eq!(member(&chain).name, format!("pending-{}", last.fmt_short()));
+        assert!(
+            reopened
+                .redeem(node(), &invite.secret, None, &[], 0)
+                .is_err()
+        );
+
+        // Used up, the file is one older builds read again.
+        let bytes = std::fs::read(&path).unwrap();
+        let older: State = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(older.issued.len(), 2);
     }
 
     #[test]

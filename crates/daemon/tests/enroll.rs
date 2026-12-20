@@ -33,6 +33,8 @@ fn spec(name: &str, cert_ttl: u64) -> InviteSpec {
         cert_ttl,
         token_ttl: 600,
         replace: false,
+        uses: 1,
+        prefix: None,
     }
 }
 
