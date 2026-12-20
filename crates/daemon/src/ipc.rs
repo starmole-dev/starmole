@@ -98,6 +98,9 @@ pub enum Request {
     CertEnd {
         node: EndpointId,
     },
+    /// Look at the config and certificate files now, as the daemon does every few seconds by
+    /// itself, after the CLI wrote one.
+    Refresh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -473,6 +476,7 @@ mod tests {
             Request::IssuedBy { node },
             Request::FollowLog { limit: 5 },
             Request::CertEnd { node },
+            Request::Refresh,
         ];
         let status = Status {
             node,
@@ -585,7 +589,8 @@ mod tests {
                 | Request::IssuedBy { .. }
                 | Request::FollowLog { .. }
                 | Request::WhyRelayed { .. }
-                | Request::CertEnd { .. } => {}
+                | Request::CertEnd { .. }
+                | Request::Refresh => {}
             }
         }
         for response in &responses {
@@ -618,7 +623,7 @@ mod tests {
     /// build may misread them: bump [`IPC_VERSION`] if it says to, and put the new digest here.
     const WIRE: (u32, &str) = (
         3,
-        "3e480654e17beabe2987e28a1cbc549b0a9b28f6004b5c96390b33390119b9bf",
+        "b55b6804f6b8b4bcd745553f9c00701b9df015244f8ca38c7fdaccb98af57311",
     );
 
     #[test]

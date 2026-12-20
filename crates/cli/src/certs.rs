@@ -727,7 +727,10 @@ async fn install_text(dir: &ConfigDir, socket: &Path, node: &ThisNode, text: &st
     if node.local {
         let (installed, path) = install::install(dir, text, &node.id, node.network)?;
         report(dir, &installed, &path);
-        eprintln!("a running daemon picks it up within a few seconds");
+        match ipc::request(socket, &Request::Refresh).await {
+            Ok(Response::Done) => eprintln!("the running daemon has read it"),
+            _ => eprintln!("a running daemon picks it up within a few seconds"),
+        }
         return Ok(());
     }
     let request = Request::Install {

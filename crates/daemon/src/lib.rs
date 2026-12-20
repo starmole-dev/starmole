@@ -900,6 +900,10 @@ impl Inner {
                 self.reload().await?;
                 Ok(Response::Reloaded)
             }
+            Request::Refresh => {
+                self.refresh().await?;
+                Ok(Response::Done)
+            }
             Request::Invite(spec) => Ok(Response::Invite(self.invite(spec)?.to_text())),
             Request::Join { token } => self.join(&token).await,
             Request::Retag { node, tags } => {
@@ -967,8 +971,8 @@ impl Inner {
         self.apply(self.dir.load_config()?).await
     }
 
-    /// As [`Inner::reload`], when nobody asked for one: after the files changed, or this
-    /// machine got a new certificate. Keeps the running config, with the new certificate, when
+    /// As [`Inner::reload`], for when the files changed underneath it: noticed by itself, asked
+    /// for by the CLI after it wrote one, or after this machine got a new certificate. Keeps the running config, with the new certificate, when
     /// the one on disk doesn't parse, or is gone or empty while this machine is in a network:
     /// somebody may be halfway through saving it, and applying it would end every session.
     async fn refresh(&self) -> Result<()> {
@@ -1740,6 +1744,7 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
         | Request::Log { .. }
         | Request::FollowLog { .. }
         | Request::Install { .. }
+        | Request::Refresh
         | Request::WhyRefused { .. }
         | Request::Access
         | Request::Publish { .. } => false,

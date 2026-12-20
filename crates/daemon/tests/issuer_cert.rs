@@ -143,3 +143,19 @@ async fn one_that_doesnt_verify_stops_it_and_shows_in_status() {
     issuer.request(&Request::Reload).await.unwrap();
     invite(&issuer, "a", "ci").await.unwrap();
 }
+
+/// As `starmole cert install` does next to a running daemon: the file changes, then it asks
+/// the daemon to look, so the next command can use it.
+#[tokio::test]
+async fn one_written_to_its_file_is_used_at_once_when_asked_to_refresh() {
+    let net = Net::new();
+    let issuer = issuer(&net, 86_400).await;
+    let path = issuer.path().join("issuer.cert");
+    let new = issuer_cert(&net, &issuer.key, "ci", 86_400);
+    std::fs::write(&path, new.to_issuer_text()).unwrap();
+    assert!(matches!(
+        issuer.request(&Request::Refresh).await.unwrap(),
+        Response::Done
+    ));
+    invite(&issuer, "a", "ci").await.unwrap();
+}
