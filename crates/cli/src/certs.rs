@@ -301,10 +301,14 @@ pub async fn invite(dir: &ConfigDir, socket: &Path, args: InviteArgs) -> Result<
     {
         bail!("{name} is this machine, and replacing it would revoke its key");
     }
+    let old_end = match old {
+        Some(node) => cert_end(socket, node).await,
+        None => None,
+    };
     match ipc::request(socket, &Request::Invite(spec)).await? {
         Response::Invite(token) => {
             if let Some(old) = old {
-                revoke_replaced(dir, socket, &name, old).await;
+                revoke_replaced(dir, socket, &name, old, old_end).await;
             }
             let whom = if name.is_empty() {
                 "a machine that takes its host name"
@@ -349,9 +353,25 @@ async fn warn_held(socket: &Path, name: &str) {
     }
 }
 
-/// Cuts off `old`, the node whose name an invite just gave away. Only the network key can,
-/// so without it, or if it fails, this prints what to run.
-async fn revoke_replaced(dir: &ConfigDir, socket: &Path, name: &str, old: EndpointId) {
+/// When the newest certificate known for `node` ends, or `None` when nothing is known or the
+/// daemon is too old to say.
+async fn cert_end(socket: &Path, node: EndpointId) -> Option<u64> {
+    match ipc::request(socket, &Request::CertEnd { node }).await {
+        Ok(Response::CertEnd { not_after }) => not_after,
+        _ => None,
+    }
+}
+
+/// Cuts off `old`, the node whose name an invite just gave away, until its certificate ends
+/// (`until`), or for good when that isn't known. Only the network key can, so without it, or
+/// if it fails, this prints what to run.
+async fn revoke_replaced(
+    dir: &ConfigDir,
+    socket: &Path,
+    name: &str,
+    old: EndpointId,
+    until: Option<u64>,
+) {
     let by_hand = || eprintln!("  starmole revoke {old}");
     if !dir.network_key().exists() {
         eprintln!(
@@ -360,7 +380,13 @@ async fn revoke_replaced(dir: &ConfigDir, socket: &Path, name: &str, old: Endpoi
         );
         return by_hand();
     }
-    let revoked = async { admin(dir, socket).await?.revoke(&old.to_string()).await };
+    let until = until.unwrap_or(u64::MAX);
+    let revoked = async {
+        admin(dir, socket)
+            .await?
+            .revoke_until(&old.to_string(), until)
+            .await
+    };
     match revoked.await {
         Ok(_) => eprintln!("revoked {old}, which had {name}; members drop it within minutes"),
         Err(e) => {

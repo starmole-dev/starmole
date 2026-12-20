@@ -219,6 +219,18 @@ fn load_state(path: &Path) -> Result<State> {
     .with_context(|| format!("reading {}", path.display()))
 }
 
+/// Puts `node`'s key on the list until `until`, or keeps the entry it has when that lasts
+/// longer.
+fn revoke_key(entries: &mut Vec<(Revoked, u64)>, node: EndpointId, until: u64) {
+    let key = Revoked::Key(node);
+    let until = entries
+        .iter()
+        .filter(|(revoked, _)| *revoked == key)
+        .fold(until, |longest, (_, ends)| longest.max(*ends));
+    entries.retain(|(revoked, _)| *revoked != key);
+    entries.push((key, until));
+}
+
 fn verify_issuer(cert: &Cert, key: &SecretKey, network: &NetworkId, now: u64) -> Result<()> {
     cert.verify_issuer(network, &key.public(), now)
         .context("the issuer certificate isn't valid for this node")?;
@@ -514,6 +526,15 @@ impl Issuer {
         self.lock().peers()
     }
 
+    /// When the last certificate this issuer gave `node` ends, if it has a record of it.
+    pub fn cert_end(&self, node: EndpointId) -> Option<u64> {
+        self.lock()
+            .issued
+            .values()
+            .find(|issued| issued.node == node)
+            .map(|issued| issued.not_after)
+    }
+
     /// Signs the certificate an invite promised. An invite that left the name open keeps the
     /// one `node` has on record, or gives the one `proposed`, or the node's short id without
     /// one, with `-2`, `-3` and so on added when another machine has it or an open invite is
@@ -566,9 +587,8 @@ impl Issuer {
                     node.fmt_short()
                 );
             } else {
-                self.revise(&mut state, now, |entries| {
-                    entries.push((Revoked::Key(old), NEVER));
-                })?;
+                let until = holder.not_after;
+                self.revise(&mut state, now, |entries| revoke_key(entries, old, until))?;
             }
         }
         self.revise(&mut state, now, |entries| {
@@ -652,6 +672,13 @@ impl Issuer {
     /// Takes `name_or_node` off the record and revokes its key, so its certificates stop
     /// working everywhere once the new list spreads. Returns the node.
     pub fn revoke(&self, name_or_node: &str, now: u64) -> Result<EndpointId> {
+        self.revoke_until(name_or_node, NEVER, now)
+    }
+
+    /// Revokes like [`Issuer::revoke`], until `until` (unix seconds) only, for a key whose
+    /// certificates all end by then, as when its name went to another machine. The entry
+    /// drops off the list after that. A longer revocation of the same key stays as it is.
+    pub fn revoke_until(&self, name_or_node: &str, until: u64, now: u64) -> Result<EndpointId> {
         if self.issuer_cert.is_some() {
             bail!(
                 "revoking needs the network key: run `starmole revoke` on the node that holds it"
@@ -666,10 +693,7 @@ impl Issuer {
                 anyhow!("{name_or_node:?} is neither a name on record nor a node id")
             })?,
         };
-        self.revise(&mut state, now, |entries| {
-            entries.retain(|(revoked, _)| *revoked != Revoked::Key(node));
-            entries.push((Revoked::Key(node), NEVER));
-        })?;
+        self.revise(&mut state, now, |entries| revoke_key(entries, node, until))?;
         self.save(&state)?;
         Ok(node)
     }
@@ -1593,6 +1617,49 @@ mod tests {
         assert_eq!(issuer.peers(), [peer("a", second)]);
     }
 
+    fn revoked(issuer: &Issuer) -> Vec<(Revoked, u64)> {
+        issuer
+            .revocations()
+            .map(|list| list.body.entries)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_replaced_key_is_revoked_until_its_certificate_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let invite = issuer.invite(spec("a"), addr(), &[], 0).unwrap();
+        let old = node();
+        issuer.redeem(old, &invite.secret, None, &[], 0).unwrap();
+
+        let mut replace = spec("a");
+        replace.replace = true;
+        let invite = issuer.invite(replace, addr(), &[], DAY).unwrap();
+        issuer
+            .redeem(node(), &invite.secret, None, &[], DAY)
+            .unwrap();
+        assert_eq!(revoked(&issuer), [(Revoked::Key(old), 30 * DAY)]);
+
+        // The next list signed after that leaves it out.
+        let other = node();
+        issuer.revoke(&other.to_string(), 31 * DAY).unwrap();
+        assert_eq!(revoked(&issuer), [(Revoked::Key(other), NEVER)]);
+    }
+
+    #[test]
+    fn revoking_until_a_time_never_shortens_a_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = issuer(&dir);
+        let n = node();
+        issuer.revoke_until(&n.to_string(), DAY, 0).unwrap();
+        assert_eq!(revoked(&issuer), [(Revoked::Key(n), DAY)]);
+        issuer.revoke_until(&n.to_string(), 2 * DAY, 0).unwrap();
+        assert_eq!(revoked(&issuer), [(Revoked::Key(n), 2 * DAY)]);
+        issuer.revoke(&n.to_string(), 0).unwrap();
+        issuer.revoke_until(&n.to_string(), 3 * DAY, 0).unwrap();
+        assert_eq!(revoked(&issuer), [(Revoked::Key(n), NEVER)]);
+    }
+
     #[test]
     fn rejoining_keeps_one_name_per_node() {
         let dir = tempfile::tempdir().unwrap();
@@ -1641,8 +1708,7 @@ mod tests {
             .unwrap();
         let replaced = issuer.renew(n, &first, None, 2 * DAY).unwrap_err();
         assert!(replaced.to_string().contains("revoked"), "{replaced}");
-        let list = issuer.revocations().unwrap();
-        assert_eq!(list.body.entries, [(Revoked::Key(n), NEVER)]);
+        assert_eq!(revoked(&issuer), [(Revoked::Key(n), 30 * DAY)]);
     }
 
     /// `issuer`'s certificate, replaced by one lasting until `until`.

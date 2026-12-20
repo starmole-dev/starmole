@@ -179,8 +179,10 @@ within its limits, which is how machines signed with `starmole net sign` keep th
 
 ## Revocation
 
-The network key signs a revocation list: node keys that are no longer members, which stay
-on it until `starmole unrevoke` takes them off. A new list has a higher serial number and
+The network key signs a revocation list: node keys that are no longer members. A key
+`starmole revoke` puts there stays until `starmole unrevoke` takes it off. A key that lost
+its name to `invite --replace` only stays until its certificate would have ended, when it
+stops counting anyway. A new list has a higher serial number and
 replaces older ones. It spreads through the same sync as the certificates, and is pushed as
 soon as it changes. A machine that gets it drops the revoked certificates, removes their tun
 routes and closes their connections.

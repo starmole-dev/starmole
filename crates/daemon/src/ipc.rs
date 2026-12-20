@@ -93,6 +93,11 @@ pub enum Request {
     WhyRelayed {
         peer: String,
     },
+    /// When the newest certificate known for `node` ends, from what this node holds and
+    /// its issuer's records.
+    CertEnd {
+        node: EndpointId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +144,10 @@ pub enum Response {
     Error(String),
     /// One sentence each.
     WhyRelayed(Vec<String>),
+    /// Unix seconds; `None` when nothing is known of the node.
+    CertEnd {
+        not_after: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,6 +470,7 @@ mod tests {
             Request::Access,
             Request::IssuedBy { node },
             Request::FollowLog { limit: 5 },
+            Request::CertEnd { node },
         ];
         let status = Status {
             node,
@@ -549,6 +559,7 @@ mod tests {
             Response::IssuedBy { machines: 2 },
             Response::Error("error".into()),
             Response::WhyRelayed(vec!["why".into()]),
+            Response::CertEnd { not_after: Some(5) },
         ];
         for request in &requests {
             match request {
@@ -571,7 +582,8 @@ mod tests {
                 | Request::Access
                 | Request::IssuedBy { .. }
                 | Request::FollowLog { .. }
-                | Request::WhyRelayed { .. } => {}
+                | Request::WhyRelayed { .. }
+                | Request::CertEnd { .. } => {}
             }
         }
         for response in &responses {
@@ -593,7 +605,8 @@ mod tests {
                 | Response::Access(_)
                 | Response::IssuedBy { .. }
                 | Response::Error(_)
-                | Response::WhyRelayed(_) => {}
+                | Response::WhyRelayed(_)
+                | Response::CertEnd { .. } => {}
             }
         }
         (requests, responses)
@@ -603,7 +616,7 @@ mod tests {
     /// build may misread them: bump [`IPC_VERSION`] if it says to, and put the new digest here.
     const WIRE: (u32, &str) = (
         2,
-        "972bbde68b870838fe1eafd90ea24ff0507bb4f969b3216a12c270d2b2dcf67a",
+        "a9569a121c848c63853f46924d7e2d2f24d96415fe38e094b9d46d3acf2b8338",
     );
 
     #[test]

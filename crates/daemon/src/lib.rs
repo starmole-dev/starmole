@@ -944,6 +944,13 @@ impl Inner {
             Request::Resolve { peer } => Ok(Response::Resolved {
                 node: self.resolve(&peer)?,
             }),
+            Request::CertEnd { node } => {
+                let issued = self.issuer.get().and_then(|issuer| issuer.cert_end(node));
+                let held = self.policy.cache.not_after(&node);
+                Ok(Response::CertEnd {
+                    not_after: issued.max(held),
+                })
+            }
             Request::WhyRefused { peer } => {
                 let node = self.resolve(&peer)?;
                 if self.turned_away(node) {
@@ -1721,7 +1728,8 @@ fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool
         | Request::Policy
         | Request::Signed
         | Request::IssuedBy { .. }
-        | Request::Resolve { .. } => true,
+        | Request::Resolve { .. }
+        | Request::CertEnd { .. } => true,
         Request::OpenStream { .. }
         | Request::Reload
         | Request::TunUp

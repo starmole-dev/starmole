@@ -707,6 +707,10 @@ To move a name to a new machine, invite it with `--replace`. On home that revoke
 machine that had the name right away, before the new one joins. On an issuer without the
 network key it can't, so it prints the `starmole revoke` to run on home.
 
+The old key stays revoked until its certificate would have ended, and then drops off the
+revocation list, so reinstalling machines over and over doesn't make the list grow. A plain
+`starmole revoke` is for good, for a key that may have leaked.
+
 A reinstalled machine invited again without `--replace` ends up next to its old self under
 the same name. `starmole invite` mentions it when another machine holds the name, and once
 the new one has joined `starmole status` lists both with when each was last seen, plus the

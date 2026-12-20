@@ -403,6 +403,11 @@ impl CertCache {
         self.read().get(peer).map(|h| h.credential.clone())
     }
 
+    /// When `peer`'s credential ends.
+    pub fn not_after(&self, peer: &EndpointId) -> Option<u64> {
+        self.read().get(peer).map(|h| h.verified.not_after)
+    }
+
     /// Every credential held, for saving and handing on.
     pub fn credentials(&self) -> Vec<Credential> {
         self.read().values().map(|h| h.credential.clone()).collect()

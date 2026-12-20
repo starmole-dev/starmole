@@ -56,8 +56,13 @@ impl Admin {
     /// Revokes the machine's key, so its certificates stop working everywhere once the new
     /// list spreads. Returns its node id.
     pub async fn revoke(&self, peer: &str) -> Result<EndpointId> {
+        self.revoke_until(peer, u64::MAX).await
+    }
+
+    /// Revokes `peer` until `until` (unix seconds). See [`Issuer::revoke_until`].
+    pub async fn revoke_until(&self, peer: &str, until: u64) -> Result<EndpointId> {
         let node = self.resolve(peer).await?;
-        let revoke = |issuer: &Issuer| issuer.revoke(&node.to_string(), cert::now());
+        let revoke = |issuer: &Issuer| issuer.revoke_until(&node.to_string(), until, cert::now());
         // Revoking twice is the same as once, so it can start over on a newer list.
         self.sign(5, revoke).await
     }
