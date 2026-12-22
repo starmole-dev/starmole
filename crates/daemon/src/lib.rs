@@ -29,13 +29,13 @@ use iroh::endpoint::{
     ConnectOptions, Connection, ConnectionError, RecvStream, SendStream, WeakConnectionHandle,
 };
 use iroh::protocol::{DynProtocolHandler, ProtocolHandler};
-use iroh::{Endpoint, EndpointId};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use starmole_core::addr::overlay_addr;
 use starmole_core::cert::{self, CertError, Chain, Claims, Member, Revocations};
-use starmole_core::config::ExchangeConfig;
+use starmole_core::config::{AddressLookup, ExchangeConfig};
 pub use starmole_core::config::{Config, ConfigDir};
 use starmole_core::congestion::Congestion;
-use starmole_core::echo::{self, Echo};
+use starmole_core::echo::{self, Echo, PathKind};
 use starmole_core::enroll;
 use starmole_core::framing::{MAX_FRAME, read_frame, write_frame};
 use starmole_core::guard::{CLOSE_NOT_ALLOWED, Guarded};
@@ -264,6 +264,9 @@ struct Inner {
     exchange_config: Arc<RwLock<ExchangeConfig>>,
     /// Peer `addrs` from config.
     static_addrs: Option<MemoryLookup>,
+    /// Where members last connected from or were reached, when address lookup is off and
+    /// nothing else says. iroh forgets it a minute after the last connection.
+    met: Option<MemoryLookup>,
     /// ALPNs anyone may use, member or not.
     open: Vec<&'static [u8]>,
     /// Why renewing this node's certificate last failed, if it did.
@@ -437,6 +440,14 @@ impl Builder {
         let static_addrs = endpoint::add_static_addrs(&endpoint, &config)
             .inspect_err(|e| tracing::warn!("static peer addresses unavailable: {e:#}"))
             .ok();
+        let met = match endpoint.address_lookup() {
+            Ok(services) if config.network.address_lookup == AddressLookup::Off => {
+                let met = MemoryLookup::new();
+                services.add(met.clone());
+                Some(met)
+            }
+            _ => None,
+        };
         let tun = Tun::default();
         let services: Services = Arc::new(RwLock::new(config.services.clone()));
         let exchange_config = Arc::new(RwLock::new(config.exchange.clone()));
@@ -526,6 +537,7 @@ impl Builder {
             services,
             exchange_config,
             static_addrs,
+            met,
             open,
             renewal_error: Mutex::default(),
             ipc_clients: Mutex::default(),
@@ -1477,6 +1489,7 @@ impl Inner {
     /// then. Anyone can connect with as many keys as they like.
     fn track(&self, conn: &Connection) {
         let peer = conn.remote_id();
+        self.remember_addr(conn);
         let (seen, policy) = (self.last_seen.clone(), self.policy.clone());
         let mark = move || {
             if policy.is_member(&peer) {
@@ -1491,6 +1504,20 @@ impl Inner {
             closed.await;
             mark();
         });
+    }
+
+    /// Keeps the address of `conn`'s peer in [`Inner::met`] if it's a member with no `addrs` in
+    /// config. Only a hint for dialing: whoever answers there still has to prove its key.
+    fn remember_addr(&self, conn: &Connection) {
+        let peer = conn.remote_id();
+        let configured = |lookup: &MemoryLookup| lookup.get_endpoint_info(peer).is_some();
+        if let Some(met) = &self.met
+            && let PathKind::Direct(addr) = echo::selected_path(conn)
+            && self.policy.is_member(&peer)
+            && !self.static_addrs.as_ref().is_some_and(configured)
+        {
+            met.set_endpoint_info(EndpointAddr::new(peer).with_ip_addr(addr));
+        }
     }
 
     /// The member name in `peer`'s certificate, if this node holds a valid one.
