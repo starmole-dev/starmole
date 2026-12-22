@@ -19,7 +19,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{EndpointId, SecretKey};
@@ -35,6 +35,8 @@ use starmole_core::identity::{Credential, Source, Trust};
 use starmole_core::limits::STRANGER_FRAME;
 use starmole_core::membership::Membership;
 use starmole_core::naming;
+use starmole_core::network::NetworkId;
+use starmole_core::network_policy::AuthService;
 use starmole_core::policy::CertCache;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -269,17 +271,51 @@ impl ExchangeServer {
         }
     }
 
+    /// Signs `peer`, which signed in here, a certificate like `held`, the one it has, but with
+    /// `tags`, issued at `now`. It ends when that one does. The next sign-in goes by the new one.
+    pub(crate) fn retag(
+        &self,
+        peer: EndpointId,
+        held: &Chain,
+        tags: Vec<String>,
+        now: u64,
+    ) -> Result<Chain> {
+        let CertClaims::Member(member) = &held.member.body.claims else {
+            bail!("{} has no member certificate", peer.fmt_short());
+        };
+        let member = Member {
+            tags,
+            ..member.clone()
+        };
+        let service = self
+            .service(held.member.body.network)
+            .context("this node isn't an auth service any more")?;
+        self.sign(
+            peer,
+            member,
+            held.ends().saturating_sub(now),
+            now,
+            &service.cert,
+        )
+    }
+
+    /// What the network policy says of this node as an auth service for `network`.
+    fn service(&self, network: NetworkId) -> Option<AuthService> {
+        let me = self.key.public();
+        let policy = self
+            .membership
+            .policy()
+            .filter(|policy| policy.body().network == network)?;
+        let mut services = policy.body().auth.iter();
+        services.find(|service| service.node == me).cloned()
+    }
+
     /// What this node goes by for `hello`, if it's an auth service that takes it.
     fn terms(&self, hello: &Hello) -> Result<Terms, Refusal> {
         let me = self.key.public();
         let now = cert::now();
-        let policy = self
-            .membership
-            .policy()
-            .filter(|policy| policy.body().network == hello.network);
-        let service = policy
-            .as_ref()
-            .and_then(|policy| policy.body().auth.iter().find(|service| service.node == me))
+        let service = self
+            .service(hello.network)
             .ok_or_else(|| Refusal::new("this node isn't an auth service for that network"))?;
         let limits = service
             .cert

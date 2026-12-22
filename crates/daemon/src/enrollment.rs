@@ -4,7 +4,6 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use starmole_core::SecretKey;
 use starmole_core::cert::{self, Cert, Chain, Revocations};
 use starmole_core::config::ConfigDir;
 use starmole_core::enroll::{self, Invite, InviteSpec, Issuer};
@@ -12,6 +11,7 @@ use starmole_core::exchange::{self, Hello};
 use starmole_core::identity::Credential;
 use starmole_core::install;
 use starmole_core::network::NetworkId;
+use starmole_core::{EndpointId, SecretKey};
 
 use crate::ipc::Response;
 use crate::{Inner, Task};
@@ -109,16 +109,67 @@ impl Inner {
         self.issuer.set(issuer);
     }
 
-    /// Retags a member through this node's issuer. Its new certificate goes to the others
-    /// now; the member takes it from them, or installs it here if it's this node.
+    /// Retags a member through this node's issuer, or as the auth service it signed in at.
+    /// Its new certificate goes to the others now; the member takes it from them, or installs
+    /// it here if it's this node.
     pub(crate) async fn retag(&self, name_or_node: &str, tags: Vec<String>) -> Result<Chain> {
-        let chain = self.issuer.retag(name_or_node, tags)?;
+        let signed_in = self.signed_in_here(name_or_node)?;
+        let now = self.newer_than_held(name_or_node);
+        let chain = match signed_in {
+            Some((node, held)) => self.exchange.retag(node, &held, tags, now)?,
+            None => self.issuer.retag(name_or_node, tags, now)?,
+        };
         if chain.member.body.subject == self.endpoint.id() {
             self.install(&chain).await?;
         } else {
             self.membership.spread(Credential::Chain(chain.clone()))?;
         }
         Ok(chain)
+    }
+
+    /// The time to issue `name_or_node` a new certificate at: now, or right after the one it
+    /// has when this machine's clock isn't past that yet. The newest one counts, by the second.
+    fn newer_than_held(&self, name_or_node: &str) -> u64 {
+        let held = self
+            .resolve(name_or_node)
+            .ok()
+            .and_then(|node| self.policy.cache.credential(&node));
+        held.map_or(0, |held| held.issued() + 1).max(cert::now())
+    }
+
+    /// The machine and its certificate, if it got that by signing in here and isn't on record
+    /// with the issuer. Fails when somebody else signed the one it uses: members only take a
+    /// new one from the same signer, so one from here would change nothing.
+    fn signed_in_here(&self, name_or_node: &str) -> Result<Option<(EndpointId, Chain)>> {
+        let me = self.endpoint.id();
+        let Some(node) = self.resolve(name_or_node).ok().filter(|node| *node != me) else {
+            return Ok(None);
+        };
+        let chain = match self.policy.cache.credential(&node) {
+            Some(Credential::Chain(chain)) if chain.ends() > cert::now() => chain,
+            _ => return Ok(None),
+        };
+        let signer = chain.member.body.issuer;
+        if signer == *chain.member.body.network.public_key() {
+            bail!(
+                "{name_or_node}'s certificate was signed with the network key, so one from here \
+                 wouldn't replace it. Sign it a new one there with `starmole net sign`"
+            );
+        }
+        if signer != me {
+            let signer = self
+                .cert_name(&signer)
+                .unwrap_or_else(|| signer.fmt_short().to_string());
+            bail!(
+                "{name_or_node} got the certificate it uses from {signer}, so one from here \
+                 wouldn't replace it. Run `starmole retag` there"
+            );
+        }
+        let on_record = self
+            .issuer
+            .get()
+            .is_some_and(|issuer| issuer.peers().iter().any(|p| p.node == node));
+        Ok((!on_record).then_some((node, chain)))
     }
 
     /// Saves the newer certificate a peer passed on for this node, as after a retag.

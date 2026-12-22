@@ -1261,9 +1261,9 @@ impl Service {
     }
 
     /// Retags a node through the issuer. See [`Issuer::retag`].
-    pub fn retag(&self, name_or_node: &str, tags: Vec<String>) -> Result<Chain> {
+    pub fn retag(&self, name_or_node: &str, tags: Vec<String>, now: u64) -> Result<Chain> {
         let issuer = self.get().context("this node isn't an issuer")?;
-        issuer.retag(name_or_node, tags, cert::now())
+        issuer.retag(name_or_node, tags, now)
     }
 
     /// Takes a revocation list and policy the network key signed elsewhere, as `starmole

@@ -90,7 +90,8 @@ enum Command {
     },
     /// Take a node's key off the revocation list (on the node holding the network key)
     Unrevoke { node: EndpointId },
-    /// Give a node new tags, replacing the ones it has (on the issuer that invited it)
+    /// Give a node new tags, replacing the ones it has (on the issuer that invited it, or
+    /// the auth service it signed in at)
     Retag {
         /// The node, by name or node id
         node: String,

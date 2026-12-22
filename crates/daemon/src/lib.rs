@@ -262,6 +262,7 @@ struct Inner {
     services: Services,
     /// `[exchange]` from config, shared with the sign-in server.
     exchange_config: Arc<RwLock<ExchangeConfig>>,
+    exchange: ExchangeServer,
     /// Peer `addrs` from config.
     static_addrs: Option<MemoryLookup>,
     /// Where members last connected from or were reached, when address lookup is off and
@@ -459,6 +460,12 @@ impl Builder {
             ports_change_tx,
         )));
         let reach = reach::Own::new(endpoint.clone(), ports_change, _portmap.as_ref());
+        let exchange = ExchangeServer::new(
+            endpoint.secret_key().clone(),
+            membership.clone(),
+            policy.cache.clone(),
+            exchange_config.clone(),
+        );
         let mut handlers: accept::Handlers = vec![
             (reach::ALPN, guarded(reach.clone(), &shared)),
             (echo::ALPN, guarded(Echo, &shared)),
@@ -497,15 +504,7 @@ impl Builder {
             // Unguarded: joining nodes aren't members yet.
             (enroll::ALPN, Box::new(issuer.clone())),
             // Unguarded: machines sign in here to become members, or more than that.
-            (
-                starmole_core::exchange::ALPN,
-                Box::new(ExchangeServer::new(
-                    endpoint.secret_key().clone(),
-                    membership.clone(),
-                    policy.cache.clone(),
-                    exchange_config.clone(),
-                )),
-            ),
+            (starmole_core::exchange::ALPN, Box::new(exchange.clone())),
         ];
         for (alpn, protocol) in protocols {
             assert!(
@@ -536,6 +535,7 @@ impl Builder {
             tun,
             services,
             exchange_config,
+            exchange,
             static_addrs,
             met,
             open,

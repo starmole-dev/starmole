@@ -622,8 +622,13 @@ can only give tags its issuer certificate allows.
 This is how a machine that joined with a placeholder tag, like `pending`, gets its role
 once someone has looked at it.
 
-A laptop that signed in at an auth service loses its sign-in when retagged, since the new
-certificate replaces that one. Its user signs in again.
+A laptop that signed in at an auth service gets its new tags there, so run `starmole retag` on
+the auth service. It stays signed in, and its next sign-in keeps the new tags, plus any the
+verifier gives it. Run it on another machine and the command says where to go instead. When
+the auth service is also the machine that invited the laptop, its user has to sign in again.
+
+This is for machines you trust to use the certificate they're given. One you no longer trust may
+still have an older certificate with the old tags, so revoke it instead.
 
 ## Giving a machine a new address
 

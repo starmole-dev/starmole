@@ -208,6 +208,70 @@ async fn a_machine_signs_in_and_keeps_its_name_and_tags() {
     assert_eq!(body.not_after - body.not_before, 600);
 }
 
+/// The laptop's tags, user and the end of its certificate as `node` knows them.
+async fn laptop_at(m: &Mesh, node: &Node) -> (Vec<String>, Option<u64>) {
+    let Response::Status(status) = node.request(&Request::Status).await.unwrap() else {
+        panic!("no status")
+    };
+    let laptop = status
+        .peers
+        .into_iter()
+        .find(|p| p.node == m.laptop.key.public())
+        .unwrap();
+    (laptop.tags, laptop.expires)
+}
+
+#[tokio::test]
+async fn a_signed_in_machine_is_retagged_where_it_signed_in() {
+    let m = Mesh::start().await;
+    let (_, chain) = m.sign_in("test", "letmein", "42").await.unwrap();
+    m.laptop
+        .request(&Request::Install {
+            text: chain.to_text(),
+        })
+        .await
+        .unwrap();
+    let ends = Some(chain.member.body.not_after);
+    for _ in 0..100 {
+        if laptop_at(&m, &m.home).await.1 == ends {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(laptop_at(&m, &m.home).await.1, ends, "home never heard");
+    let retag = |tags: &[&str]| Request::Retag {
+        node: "laptop".into(),
+        tags: tags.iter().map(|t| t.to_string()).collect(),
+    };
+
+    // Home can sign what it likes, but nobody would go by it.
+    let err = m.home.request(&retag(&[])).await.unwrap_err().to_string();
+    assert!(err.contains("auth") && err.contains("there"), "{err}");
+    assert_eq!(laptop_at(&m, &m.home).await.0, ["laptop"]);
+
+    let err = m.auth.request(&retag(&["admin"])).await.unwrap_err();
+    assert!(format!("{err:#}").contains("admin"), "{err:#}");
+    // Twice in the same second as the sign-in, more or less: the last one counts.
+    m.auth.request(&retag(&["laptop"])).await.unwrap();
+    m.auth.request(&retag(&[])).await.unwrap();
+    let gone = (Vec::new(), ends);
+    for _ in 0..100 {
+        if laptop_at(&m, &m.home).await == gone {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(laptop_at(&m, &m.home).await, gone);
+    assert_eq!(laptop_at(&m, &m.auth).await, gone);
+
+    let (_, again) = m.sign_in("test", "letmein", "42").await.unwrap();
+    let Claims::Member(member) = &again.member.body.claims else {
+        panic!("not a member cert");
+    };
+    assert!(member.tags.is_empty(), "signing in brought it back");
+    assert_eq!(member.user.as_deref(), Some("alice"));
+}
+
 #[tokio::test]
 async fn the_verifier_decides_who_gets_in() {
     let m = Mesh::start().await;
