@@ -650,6 +650,9 @@ impl Membership {
     /// Swaps everything known with `peer`, unless it already knows the same.
     pub async fn sync_with(&self, peer: EndpointId) -> Result<Synced> {
         let ours = self.known().context("this node has no certificate")?;
+        if self.0.certs.is_blocked(&peer) {
+            bail!("{} was revoked", peer.fmt_short());
+        }
         let offer = Offer {
             network: ours.network,
             digest: ours.digest(),
@@ -1333,6 +1336,26 @@ mod tests {
         work.membership.sync_with(home.id()).await.unwrap();
         assert_eq!(work.membership.policy(), Some(net.policy(2)));
         assert!(!work.membership.update_policy(net.policy(1)).unwrap());
+    }
+
+    /// Also when it's the configured issuer, which is synced with whoever else is known.
+    #[tokio::test]
+    async fn a_key_revoked_for_good_is_not_synced_with() {
+        let (net, dir) = (Net::new(), tempfile::tempdir().unwrap());
+        let home = Node::start(&net, &dir, "home").await;
+        let work = Node::start(&net, &dir, "work").await;
+        work.reach(&home);
+        work.membership.sync_with(home.id()).await.unwrap();
+        let body = RevocationBody {
+            network: net.id,
+            serial: 1,
+            entries: vec![(Revoked::Key(home.id()), cert::FOR_GOOD)],
+        };
+        let list = RevocationList::sign(body, &net.key).unwrap();
+        work.membership.update_revocations(list).unwrap();
+        let err = work.membership.sync_with(home.id()).await.unwrap_err();
+        assert!(err.to_string().contains("revoked"), "{err:#}");
+        assert_eq!(home.membership.revocations(), None);
     }
 
     #[tokio::test]

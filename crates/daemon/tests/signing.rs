@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Net, Node, Setup, admin, introduce, reload, spawn};
+use common::{
+    Net, Node, Setup, admin, eventually_exec, exec_on, introduce, reload, restart, spawn,
+};
 use starmole::admin::Admin;
 use starmole::ipc::{Hello, Request, Response};
 use starmole_core::cert::{RevocationBody, RevocationList, Revoked};
@@ -330,4 +332,73 @@ async fn a_refused_policy_leaves_nothing_behind() {
     let held = held.lock().unwrap();
     let rules = &held.policy.as_ref().unwrap().body().rules;
     assert_eq!(*rules, [rule("theirs"), rule("mine")]);
+}
+
+/// A machine home lets in by a `[[peer]]` entry, and home, which has the network key.
+async fn listed(net: &Net) -> (Node, Node, String) {
+    let nas = spawn(Setup::default()).await;
+    let config = format!(
+        "[network]\nid = \"{}\"\n[[peer]]\nname = \"nas\"\nnode = \"{}\"\ncaps = [\"exec\"]\n",
+        net.id,
+        nas.id()
+    );
+    let home = spawn(Setup {
+        config: config.clone(),
+        cert: Some(&|k| net.sign_named(k, "home", &[], 3_600)),
+        network_key: Some(&net.key),
+        ..Setup::default()
+    })
+    .await;
+    introduce(&nas, &home);
+    introduce(&home, &nas);
+    (home, nas, config)
+}
+
+fn blocked(warnings: &[String]) -> bool {
+    warnings
+        .iter()
+        .any(|w| w.contains("[[peer]] nas") && w.contains("starmole unrevoke"))
+}
+
+#[tokio::test]
+async fn a_revoked_machine_stays_out_whatever_a_peer_entry_says() {
+    let net = Net::new();
+    let (home, nas, config) = listed(&net).await;
+    eventually_exec(&nas, &home.id()).await;
+    assert!(!blocked(&warnings(&home).await));
+
+    let admin_here = admin(&home).await;
+    admin_here.revoke("nas").await.unwrap();
+    assert!(exec_on(&nas, &home.id()).await.is_err());
+    assert!(blocked(&warnings(&home).await));
+    let dialed = exec_on(&home, "nas").await.unwrap_err().to_string();
+    assert!(dialed.contains("revoked"), "{dialed}");
+
+    reload(&home, &config).await;
+    assert!(exec_on(&nas, &home.id()).await.is_err(), "after a reload");
+    let home = restart(home).await;
+    introduce(&nas, &home);
+    assert!(exec_on(&nas, &home.id()).await.is_err(), "after a restart");
+    assert!(blocked(&warnings(&home).await));
+
+    let unrevoke = admin(&home).await.unrevoke(nas.key.public()).await;
+    unrevoke.unwrap();
+    eventually_exec(&nas, &home.id()).await;
+    assert!(!blocked(&warnings(&home).await));
+}
+
+/// As `invite --replace` does, which only ends the certificate that had the name.
+#[tokio::test]
+async fn a_revocation_that_ends_leaves_peer_entries_alone() {
+    let net = Net::new();
+    let (home, nas, _) = listed(&net).await;
+    let until = starmole_core::cert::now() + 3_600;
+    let admin = admin(&home).await;
+    admin.revoke_until("nas", until).await.unwrap();
+    eventually_exec(&nas, &home.id()).await;
+    assert!(!blocked(&warnings(&home).await));
+
+    // One for good after that still counts.
+    admin.revoke("nas").await.unwrap();
+    assert!(exec_on(&nas, &home.id()).await.is_err());
 }

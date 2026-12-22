@@ -389,8 +389,8 @@ async fn cert_end(socket: &Path, node: EndpointId) -> Option<u64> {
 }
 
 /// Cuts off `old`, the node whose name an invite just gave away, until its certificate ends
-/// (`until`), or for good when that isn't known. Only the network key can, so without it, or
-/// if it fails, this prints what to run.
+/// (`until`), or until it's unrevoked when that isn't known. Only the network key can, so
+/// without it, or if it fails, this prints what to run.
 async fn revoke_replaced(
     dir: &ConfigDir,
     socket: &Path,
@@ -406,7 +406,8 @@ async fn revoke_replaced(
         );
         return by_hand();
     }
-    let until = until.unwrap_or(u64::MAX);
+    // Never quite for good: that would also overrule `[[peer]]` entries.
+    let until = until.unwrap_or(cert::FOR_GOOD).min(cert::FOR_GOOD - 1);
     let revoked = async {
         admin(dir, socket)
             .await?

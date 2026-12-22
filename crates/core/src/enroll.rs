@@ -35,9 +35,6 @@ pub const ALPN: &[u8] = b"starmole/enroll/1";
 const TOKEN_PREFIX: &str = "starmole1:";
 /// Limit for a whole request, dial included.
 const TIMEOUT: Duration = Duration::from_secs(15);
-/// When a revoked key comes off the list: never. Certificates for it can come from any
-/// issuer and last any length, so nothing here knows when the last one has run out.
-const NEVER: u64 = u64::MAX;
 
 /// Longest [`InviteSpec::prefix`], leaving room in a 32-character name for a dash and a short
 /// node id.
@@ -732,7 +729,7 @@ impl Issuer {
                     node.fmt_short()
                 );
             } else {
-                let until = holder.not_after;
+                let until = holder.not_after.min(cert::FOR_GOOD - 1);
                 self.revise(&mut state, now, |entries| revoke_key(entries, old, until))?;
             }
         }
@@ -829,12 +826,13 @@ impl Issuer {
     /// Takes `name_or_node` off the record and revokes its key, so its certificates stop
     /// working everywhere once the new list spreads. Returns the node.
     pub fn revoke(&self, name_or_node: &str, now: u64) -> Result<EndpointId> {
-        self.revoke_until(name_or_node, NEVER, now)
+        self.revoke_until(name_or_node, cert::FOR_GOOD, now)
     }
 
     /// Revokes like [`Issuer::revoke`], until `until` (unix seconds) only, for a key whose
     /// certificates all end by then, as when its name went to another machine. The entry
-    /// drops off the list after that. A longer revocation of the same key stays as it is.
+    /// drops off the list after that, and until then a `[[peer]]` entry still lets the key in,
+    /// unlike with [`cert::FOR_GOOD`]. A longer revocation of the same key stays as it is.
     pub fn revoke_until(&self, name_or_node: &str, until: u64, now: u64) -> Result<EndpointId> {
         if self.issuer_cert.is_some() {
             bail!(
@@ -1808,7 +1806,7 @@ mod tests {
         // The next list signed after that leaves it out.
         let other = node();
         issuer.revoke(&other.to_string(), 31 * DAY).unwrap();
-        assert_eq!(revoked(&issuer), [(Revoked::Key(other), NEVER)]);
+        assert_eq!(revoked(&issuer), [(Revoked::Key(other), cert::FOR_GOOD)]);
     }
 
     #[test]
@@ -1822,7 +1820,7 @@ mod tests {
         assert_eq!(revoked(&issuer), [(Revoked::Key(n), 2 * DAY)]);
         issuer.revoke(&n.to_string(), 0).unwrap();
         issuer.revoke_until(&n.to_string(), 3 * DAY, 0).unwrap();
-        assert_eq!(revoked(&issuer), [(Revoked::Key(n), NEVER)]);
+        assert_eq!(revoked(&issuer), [(Revoked::Key(n), cert::FOR_GOOD)]);
     }
 
     fn several(uses: u32, prefix: Option<&str>) -> InviteSpec {
@@ -2327,13 +2325,16 @@ mod tests {
         let entries = issuer.revocations().unwrap().body.entries;
         assert_eq!(
             entries,
-            [(Revoked::Key(m), NEVER), (Revoked::Key(c), NEVER)]
+            [
+                (Revoked::Key(m), cert::FOR_GOOD),
+                (Revoked::Key(c), cert::FOR_GOOD)
+            ]
         );
 
         // Until the network key takes it off.
         issuer.unrevoke(m, 5 * 365 * DAY).unwrap();
         let entries = issuer.revocations().unwrap().body.entries;
-        assert_eq!(entries, [(Revoked::Key(c), NEVER)]);
+        assert_eq!(entries, [(Revoked::Key(c), cert::FOR_GOOD)]);
         let again = issuer.unrevoke(m, 5 * 365 * DAY).unwrap_err();
         assert!(again.to_string().contains("isn't revoked"), "{again}");
     }
@@ -2696,7 +2697,7 @@ mod tests {
         let stranger = node();
         assert_eq!(issuer.revoke(&stranger.to_string(), DAY).unwrap(), stranger);
         let entries = issuer.revocations().unwrap().body.entries;
-        assert_eq!(entries, [(Revoked::Key(stranger), NEVER)]);
+        assert_eq!(entries, [(Revoked::Key(stranger), cert::FOR_GOOD)]);
         assert!(issuer.revoke("nobody", DAY).is_err());
     }
 

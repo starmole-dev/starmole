@@ -35,6 +35,7 @@ impl Inner {
         warnings.extend(self.issuer_warning(now));
         warnings.extend(self.lost_revocations());
         warnings.extend(self.exposed_route_warnings(config));
+        warnings.extend(self.blocked_peers(config));
 
         let mut holders: BTreeMap<String, Vec<EndpointId>> = BTreeMap::new();
         for (node, identity) in self.policy.cache.members(now) {
@@ -154,6 +155,22 @@ impl Inner {
         enroll::let_back_in(&ours, &newest)
             .into_iter()
             .map(enroll::let_back_in_warning)
+            .collect()
+    }
+
+    /// One for each `[[peer]]` entry that doesn't let its machine in, as its key is revoked.
+    fn blocked_peers(&self, config: &Config) -> Vec<String> {
+        config
+            .peers
+            .iter()
+            .filter(|peer| self.policy.cache.is_blocked(&peer.node))
+            .map(|peer| {
+                format!(
+                    "[[peer]] {} is blocked: its key was revoked. Remove the entry or, to let \
+                     it in again, run `starmole unrevoke {}` where the network key is",
+                    peer.name, peer.node
+                )
+            })
             .collect()
     }
 

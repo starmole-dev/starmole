@@ -91,7 +91,8 @@ daemon hands it a stream to the peer.
 
 Before any protocol code runs, the daemon checks that the peer is a member: it has a valid
 certificate for this network, an SSH certificate from a CA in `[network] ssh_ca`, or it's
-listed in a `[[peer]]` entry. Unknown peers are dropped right after the handshake.
+listed in a `[[peer]]` entry. A key revoked with `starmole revoke` is none of these. Unknown
+peers are dropped right after the handshake.
 
 ### Certificates
 
@@ -186,7 +187,8 @@ its name to `invite --replace` only stays until its certificate would have ended
 stops counting anyway. A new list has a higher serial number and
 replaces older ones. It spreads through the same sync as the certificates, and is pushed as
 soon as it changes. A machine that gets it drops the revoked certificates, removes their tun
-routes and closes their connections.
+routes and closes their connections. A key revoked with `starmole revoke` is also blocked where
+a `[[peer]]` entry lists it, in both directions. One that only lost its name isn't.
 
 An issuer without the network key can't revoke, but it can move a name. Of two certificates
 for the same name from the same signer, the one issued later wins, and the other counts for

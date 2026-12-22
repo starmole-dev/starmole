@@ -88,7 +88,8 @@ Linux (see [setup](setup.md#8-the-tun-device-optional)) and root on macOS.
 ## `[[peer]]`
 
 Peers listed by node id, the way to connect machines without certificates. A listed peer is
-a member and gets its `caps` on top of anything `[[allow]]` grants.
+a member and gets its `caps` on top of anything `[[allow]]` grants, unless its key was revoked
+with `starmole revoke`.
 
 ```toml
 [[peer]]

@@ -692,6 +692,11 @@ Where a command takes a machine, the short id from `starmole status` works too, 
 Vega's key stays revoked for good, so a certificate somebody kept for it never works again.
 If you revoked the wrong machine, `starmole unrevoke <node id>` takes it back.
 
+That includes machines with a `[[peer]]` entry for vega: they turn it away too, and won't
+connect to it either. `starmole status` there warns about the entry until you remove it. A
+machine without a certificate of its own doesn't get the list, so there you have to remove the
+entry yourself.
+
 Sessions vega had open on other machines end with its connections. The same happens without
 a revocation when a machine loses the right to something: a rule is removed, its tags
 change, or its sign-in runs out. Its open shells, commands and forwards for that end within
@@ -714,7 +719,8 @@ haven't seen the new certificate yet.
 
 The old key stays revoked until its certificate would have ended, and then drops off the
 revocation list, so reinstalling machines over and over doesn't make the list grow. A plain
-`starmole revoke` is for good, for a key that may have leaked.
+`starmole revoke` is for good, for a key that may have leaked. `--replace` also leaves
+`[[peer]]` entries for the old key alone.
 
 A reinstalled machine invited again by the same issuer without `--replace` takes the name
 over too, since its certificate is newer. Invited by another issuer, it ends up next to its

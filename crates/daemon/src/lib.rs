@@ -99,7 +99,7 @@ const FOLLOW_POLL: Duration = Duration::from_millis(500);
 const SHORT_ID_MIN: usize = 6;
 
 /// The `[[peer]]` allowlist and the `[[allow]]` certificate policy, swapped on reload.
-/// A peer gets whatever either grants.
+/// A peer gets whatever either grants, unless its key was revoked for good.
 #[derive(Debug)]
 pub struct SharedPolicy {
     allowlist: RwLock<AllowlistPolicy>,
@@ -126,6 +126,9 @@ impl SharedPolicy {
 
 impl Policy for SharedPolicy {
     fn is_member(&self, peer: &EndpointId) -> bool {
+        if self.cache.is_blocked(peer) {
+            return false;
+        }
         self.allowlist
             .read()
             .expect("policy lock poisoned")
@@ -138,6 +141,9 @@ impl Policy for SharedPolicy {
     }
 
     fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
+        if self.cache.is_blocked(peer) {
+            return false;
+        }
         self.allowlist
             .read()
             .expect("policy lock poisoned")
@@ -1354,6 +1360,7 @@ impl Inner {
     /// new one is dialed next to it: whichever works first is used. The old one is never closed
     /// here, as the peer may only be slow or asleep, and sessions on it go on when it's back.
     async fn connection(&self, peer: EndpointId, alpn: &[u8]) -> Result<Connection> {
+        self.refuse_blocked(&peer)?;
         let key = (peer, alpn.to_vec());
         let open = self
             .conns
@@ -1397,6 +1404,13 @@ impl Inner {
         tokio::time::timeout(left.max(REDIAL), self.dial(peer, alpn))
             .await
             .map_err(|_| anyhow!("timed out connecting to {}", peer.fmt_short()))?
+    }
+
+    fn refuse_blocked(&self, peer: &EndpointId) -> Result<()> {
+        if self.policy.cache.is_blocked(peer) {
+            bail!("{} was revoked with `starmole revoke`", peer.fmt_short());
+        }
+        Ok(())
     }
 
     /// Whether `conn` answered in the last [`HEARD_FOR`].
@@ -1451,6 +1465,11 @@ impl Inner {
             .expect("conns lock poisoned")
             .insert(key, conn.clone());
         self.track(&conn);
+        // It may have been revoked while this was dialing, before there was one to close.
+        if let Err(e) = self.refuse_blocked(&peer) {
+            conn.close(CLOSE_NOT_ALLOWED.into(), b"not a member");
+            return Err(e);
+        }
         Ok(conn)
     }
 

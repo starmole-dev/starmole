@@ -1,7 +1,7 @@
 //! Who may do what. Services ask a [`Policy`] before every request.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -179,7 +179,7 @@ const MAX_RELAYED_BYTES: usize = 16 * 1024 * 1024;
 /// Peers' verified credentials, by node.
 pub struct CertCache {
     held: RwLock<HashMap<EndpointId, Held>>,
-    /// Bumped whenever the set of credentials or the signed rules change.
+    /// Bumped whenever the credentials, the blocked keys or the signed rules change.
     changed: watch::Sender<u64>,
     /// Set when the network requires sign-in.
     sign_in: RwLock<Option<SignIn>>,
@@ -188,6 +188,8 @@ pub struct CertCache {
     /// This machine's own credential, so rules can be checked for it as for a peer. Kept
     /// apart from `held`, which is what's known of others and passed on.
     own: RwLock<Option<(EndpointId, Held)>>,
+    /// Keys the network key revoked for good.
+    blocked: RwLock<HashSet<EndpointId>>,
 }
 
 /// A network's requirement that people sign in: from when, and at which auth services.
@@ -218,6 +220,7 @@ impl Default for CertCache {
             sign_in: RwLock::default(),
             signed_rules: RwLock::default(),
             own: RwLock::default(),
+            blocked: RwLock::default(),
         }
     }
 }
@@ -475,18 +478,37 @@ impl CertCache {
         identities(counting(&held, &own, now, |_| true)).collect()
     }
 
-    /// Notified with a new version whenever credentials are added, replaced or dropped.
+    /// Notified with a new version whenever credentials, blocked keys or signed rules change.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
     }
 
-    /// Forgets every credential known of others. This machine's own stays.
+    /// Forgets every credential known of others, and which keys are blocked. This machine's
+    /// own credential stays.
     pub fn clear(&self) {
+        let unblocked = self.set_blocked(HashSet::new());
         let mut held = self.write();
-        if !held.is_empty() {
+        if unblocked || !held.is_empty() {
             held.clear();
             self.bump();
         }
+    }
+
+    /// Whether the network key revoked `peer` for good, so nothing may let it in, a
+    /// `[[peer]]` entry included.
+    pub fn is_blocked(&self, peer: &EndpointId) -> bool {
+        self.blocked
+            .read()
+            .expect("cert cache lock poisoned")
+            .contains(peer)
+    }
+
+    /// Returns whether that changed anything.
+    fn set_blocked(&self, keys: HashSet<EndpointId>) -> bool {
+        let mut blocked = self.blocked.write().expect("cert cache lock poisoned");
+        let changed = *blocked != keys;
+        *blocked = keys;
+        changed
     }
 
     /// Drops credentials that have run out, so they stop being passed around. Returns
@@ -502,9 +524,10 @@ impl CertCache {
         dropped
     }
 
-    /// Drops credentials that no longer verify, after a revocation list or the network
-    /// changed.
+    /// Drops credentials that no longer verify and blocks the keys revoked for good, after a
+    /// revocation list or the network changed.
     pub fn revalidate(&self, trust: &Trust<'_>, now: u64) {
+        let blocked_changed = self.set_blocked(trust.revocations.for_good().collect());
         self.own
             .write()
             .expect("cert cache lock poisoned")
@@ -512,7 +535,7 @@ impl CertCache {
         let mut held = self.write();
         let before = held.len();
         held.retain(|peer, h| h.credential.verify(trust, peer, now).is_ok());
-        if held.len() != before {
+        if blocked_changed || held.len() != before {
             self.bump();
         }
     }

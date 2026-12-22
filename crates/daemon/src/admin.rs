@@ -53,10 +53,10 @@ impl Admin {
         })
     }
 
-    /// Revokes the machine's key, so its certificates stop working everywhere once the new
-    /// list spreads. Returns its node id.
+    /// Revokes the machine's key for good, so its certificates and any `[[peer]]` entries for
+    /// it stop working everywhere once the new list spreads. Returns its node id.
     pub async fn revoke(&self, peer: &str) -> Result<EndpointId> {
-        self.revoke_until(peer, u64::MAX).await
+        self.revoke_until(peer, cert::FOR_GOOD).await
     }
 
     /// Revokes `peer` until `until` (unix seconds). See [`Issuer::revoke_until`].

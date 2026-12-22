@@ -429,6 +429,10 @@ fn matches_any(patterns: &[String], value: &str) -> bool {
     })
 }
 
+/// When a key revoked for good comes off the list: never. Certificates for it can come from
+/// any issuer and last any length, so nothing knows when the last one has run out.
+pub const FOR_GOOD: u64 = u64::MAX;
+
 /// Something a [`RevocationList`] revokes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Revoked {
@@ -526,6 +530,18 @@ impl Revocations {
 
     pub fn list(&self) -> Option<&RevocationList> {
         self.list.as_ref()
+    }
+
+    /// The keys revoked [`FOR_GOOD`], which nothing lets in. The others only lost their
+    /// certificates.
+    pub(crate) fn for_good(&self) -> impl Iterator<Item = PublicKey> + '_ {
+        self.list
+            .iter()
+            .flat_map(|list| &list.body.entries)
+            .filter_map(|entry| match entry {
+                (Revoked::Key(key), FOR_GOOD) => Some(*key),
+                _ => None,
+            })
     }
 
     /// Fails if `key` is revoked, whatever credential it presents.
