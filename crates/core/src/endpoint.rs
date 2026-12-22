@@ -235,27 +235,38 @@ mod tests {
         let network = crate::testing::local_only();
         let bind = async || bind_again(key.clone(), &network, &file).await.unwrap();
 
-        // On loopback from here on, as the addresses come from the file.
-        std::fs::write(&file, "127.0.0.1:0\n[::1]:0\n").unwrap();
-        let first = bind().await;
-        let ports = first.bound_sockets();
-        assert!(ports.iter().all(|addr| addr.port() != 0), "{ports:?}");
-        first.close().await;
-        drop(first);
-        while std::net::UdpSocket::bind(ports[0]).is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let second = bind().await;
-        assert_eq!(second.bound_sockets(), ports);
-        second.close().await;
-        drop(second);
-
-        let taken = loop {
-            match std::net::UdpSocket::bind(ports[0]) {
-                Ok(taken) => break taken,
+        // Resolves once whoever had `addr` has let go of it.
+        let free = async |addr: SocketAddr| loop {
+            match std::net::UdpSocket::bind(addr) {
+                Ok(socket) => break socket,
                 Err(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
             }
         };
+
+        // Other tests take free ports all the time, sometimes these in between.
+        let mut tries = 0;
+        let ports = loop {
+            // On loopback, as the addresses come from the file.
+            std::fs::write(&file, "127.0.0.1:0\n[::1]:0\n").unwrap();
+            let first = bind().await;
+            let ports = first.bound_sockets();
+            assert!(ports.iter().all(|addr| addr.port() != 0), "{ports:?}");
+            first.close().await;
+            drop(first);
+            for port in &ports {
+                free(*port).await;
+            }
+            let second = bind().await;
+            let again = second.bound_sockets();
+            second.close().await;
+            if again == ports {
+                break ports;
+            }
+            tries += 1;
+            assert!(tries < 5, "{again:?} after {ports:?}");
+        };
+
+        let taken = free(ports[0]).await;
         let third = bind().await;
         assert!(!third.bound_sockets().contains(&ports[0]));
         third.close().await;
