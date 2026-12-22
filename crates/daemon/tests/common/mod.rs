@@ -66,11 +66,16 @@ impl Net {
 
     /// A member cert for `node` with `member`'s claims, valid for `ttl` seconds.
     pub fn sign_member(&self, node: &SecretKey, member: Member, ttl: u64) -> Chain {
+        self.sign_member_at(node, member, cert::now() - 60, ttl)
+    }
+
+    /// As [`Net::sign_member`], issued at `issued`: of two for one name, the newer counts.
+    pub fn sign_member_at(&self, node: &SecretKey, member: Member, issued: u64, ttl: u64) -> Chain {
         let body = CertBody::new(
             self.id,
             self.key.public(),
             node.public(),
-            cert::now() - 60,
+            issued,
             ttl,
             Claims::Member(member),
         );

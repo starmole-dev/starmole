@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use common::{Net, Node, Setup, admin, exec_on, introduce, restart, spawn, why_refused};
 use starmole::ipc::{Request, Response};
-use starmole_core::cert::{Chain, Claims, Member};
+use starmole_core::cert::{self, Chain, Claims, Member};
 use starmole_core::config::Config;
 use starmole_core::enroll::{self, Invite, InviteSpec};
 use starmole_core::testing::{bind, loopback_addr};
@@ -327,18 +327,21 @@ async fn delegated_issuer_has_home_renew_a_certificate_it_couldnt_sign() {
 async fn a_name_two_machines_hold_says_how_to_revoke_one() {
     let net = Net::new();
     let home = home(&net, 3_600).await;
-    let member = |name| {
-        let net = &net;
-        async move {
-            spawn(Setup {
-                config: format!("[network]\nid = \"{}\"\n", net.id),
-                cert: Some(&|k| net.sign_named(k, name, &["server"], 3_600)),
-                ..Setup::default()
-            })
-            .await
-        }
+    // Issued in the same second, or the newer would have the name.
+    let issued = cert::now() - 60;
+    let vega = async || {
+        let claims = || Member {
+            name: "vega".into(),
+            ..Member::default()
+        };
+        spawn(Setup {
+            config: format!("[network]\nid = \"{}\"\n", net.id),
+            cert: Some(&|k| net.sign_member_at(k, claims(), issued, 3_600)),
+            ..Setup::default()
+        })
+        .await
     };
-    let (old, new) = (member("vega").await, member("vega").await);
+    let (old, new) = (vega().await, vega().await);
     for node in [&old, &new] {
         introduce(node, &home);
         ping(node, &home.id()).await.unwrap();
