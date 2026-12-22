@@ -128,8 +128,9 @@ every certificate it holds, and then only the certificates the other side lacks,
 16,384. So a machine knows the node ids, names and tun addresses of members it has never
 talked to, and keeps knowing them across restarts, since it saves what it learned to
 `~/.config/starmole/peers`. A machine that knows no other members yet, such as a fresh one
-or one that lost that file, syncs with its issuer (`[network] issuer`) first. Every member
-does the same, so the issuer soon knows everyone. Whenever a machine learns about a new
+or one that lost that file, syncs with its issuer (`[network] issuer`) first, or without one
+with the auth service in `[credential.service]`. Every member does the same, so the issuer soon
+knows everyone. Whenever a machine learns about a new
 member or a revocation it syncs again right away, so news gets around to everyone in seconds, or
 a bit slower when many machines are off. If nobody answers, as when a laptop
 starts before its network is up, it tries again after a second, then two, and so on up to a
