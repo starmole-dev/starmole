@@ -67,7 +67,6 @@ fn everything_at_once_doesnt_lock_up() {
         let trust = Trust {
             network: &id,
             revocations: &Revocations::new(id),
-            ssh_cas: &[],
         };
         c.set_own(Some(own.clone()), &trust, &home, now).unwrap();
     }));
@@ -76,7 +75,6 @@ fn everything_at_once_doesnt_lock_up() {
         let trust = Trust {
             network: &id,
             revocations: &Revocations::new(id),
-            ssh_cas: &[],
         };
         let _ = c.insert(theirs.clone(), Source::Subject, &trust, &node, now);
         c.clear();
@@ -101,7 +99,6 @@ fn standing_gives_a_valid_certificates_tags_and_dates() {
     let trust = Trust {
         network: &id,
         revocations: &Revocations::new(id),
-        ssh_cas: &[],
     };
     let now = cert::now();
     let cache = CertCache::default();

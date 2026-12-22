@@ -15,7 +15,7 @@ use crate::audit;
 use crate::cert::{self, CertError, CertId, MAX_SKEW};
 use crate::config::{AllowRule, CapName, Config, Selector};
 use crate::forward::{ExposeRule, wide_rule_reaches};
-use crate::identity::{Credential, Identity, Signer, Source, Trust, Verified};
+use crate::identity::{Credential, Identity, Source, Trust, Verified};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Capability {
@@ -218,8 +218,8 @@ pub struct SignIn {
     pub auth: Vec<CertId>,
 }
 
-/// Whether a peer's user, groups and principals count, which they don't when the network
-/// requires sign-in and its credential isn't from an auth service.
+/// Whether a peer's user and groups count, which they don't when the network requires sign-in
+/// and its credential isn't from an auth service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum People {
     Count,
@@ -360,9 +360,9 @@ impl CertCache {
         *self.sign_in.write().expect("cert cache lock poisoned") = sign_in;
     }
 
-    /// Runs `f` on `peer`'s identity, whether its user, groups and principals count, and a
-    /// test of whether no other machine's credential has its name, if it has a credential
-    /// that counts at `now` (see [`CertCache::with_identity`]).
+    /// Runs `f` on `peer`'s identity, whether its user and groups count, and a test of
+    /// whether no other machine's credential has its name, if it has a credential that counts
+    /// at `now` (see [`CertCache::with_identity`]).
     pub fn with_people<T>(
         &self,
         peer: &EndpointId,
@@ -383,23 +383,21 @@ impl CertCache {
         Some(f(&entry.verified.identity, people, &unique_name))
     }
 
-    /// `peer`'s identity as rules see it: without user, groups and principals when they
-    /// don't count, as once the network requires sign-in and it hasn't signed in.
+    /// `peer`'s identity as rules see it: without user and groups when they don't
+    /// count, as once the network requires sign-in and it hasn't signed in.
     pub fn counted_identity(&self, peer: &EndpointId, now: u64) -> Option<Identity> {
         self.with_people(peer, now, |identity, people, _| {
             let mut identity = identity.clone();
             if people == People::Ignored {
                 identity.user = None;
                 identity.groups.clear();
-                identity.principals.clear();
             }
             identity
         })
     }
 
     /// The other machines holding a credential that counts with name `name`. More than one
-    /// means someone else claims the name too, as another issuer allowed any name or an SSH
-    /// CA can.
+    /// means someone else claims the name too, as another issuer allowed any name can.
     pub fn find_name(&self, name: &str, now: u64) -> Vec<EndpointId> {
         let held = self.read();
         let own = self.own();
@@ -665,7 +663,7 @@ fn counting<'a>(
     pick: impl Fn(&Held) -> bool,
 ) -> Vec<(EndpointId, &'a Held)> {
     let mut unnamed = Vec::new();
-    let mut newest: HashMap<(&str, Signer), Vec<(EndpointId, &Held)>> = HashMap::new();
+    let mut newest: HashMap<(&str, EndpointId), Vec<(EndpointId, &Held)>> = HashMap::new();
     let every = held.iter().chain(own.iter().map(|(node, h)| (node, h)));
     for (node, h) in every.filter(|(_, h)| h.valid_at(now) && pick(h)) {
         let name = h.verified.identity.name.as_str();
@@ -697,9 +695,9 @@ fn me(own: &Option<(EndpointId, Held)>) -> Option<EndpointId> {
 }
 
 impl Selector {
-    /// Whether this matches `peer`, with `identity` from its credential. Users, groups and
-    /// principals only match when `people` count, and names only when `unique_name` says no
-    /// other machine holds the same one, so an issuer allowed any name can't pose as another.
+    /// Whether this matches `peer`, with `identity` from its credential. Users and groups only
+    /// match when `people` count, and names only when `unique_name` says no other machine holds
+    /// the same one, so an issuer allowed any name can't pose as another.
     pub(crate) fn matches(
         &self,
         peer: &EndpointId,
@@ -711,7 +709,6 @@ impl Selector {
             Selector::Tag(tag) => identity.tags.contains(tag),
             Selector::Group(group) => people && identity.groups.contains(group),
             Selector::User(user) => people && identity.user.as_ref() == Some(user),
-            Selector::Principal(principal) => people && identity.principals.contains(principal),
             Selector::Name(name) => identity.name == *name && unique_name(),
             Selector::Node(node) => node == peer,
             Selector::Member => true,
@@ -1013,7 +1010,6 @@ mod tests {
                 Trust {
                     network: &self.id,
                     revocations,
-                    ssh_cas: &[],
                 }
             }
         }

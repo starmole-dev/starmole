@@ -36,10 +36,11 @@ Six places where something can plug in. The first three exist today, and the six
 
 ### 1. Getting this node's credential
 
-`[credential] helper` is a command that gets this node a credential, usually by signing its
-key somewhere you already sign SSH keys: Vault, step-ca, your own `ssh-keygen` CA.
-`starmole login` runs it and installs what it prints. See
-[setup](setup.md#signing-in-with-a-credential-helper).
+`[credential] helper` is a command that gets this node its proof for an auth service (seam 3),
+usually by signing its key somewhere you already sign SSH keys: Vault, step-ca, your own
+`ssh-keygen` CA. `starmole login` runs it and sends what it prints. In a network without an auth
+service, it installs what the helper prints instead. See
+[setup](setup.md#with-an-ssh-certificate-authority).
 
 The command gets:
 
@@ -49,12 +50,12 @@ The command gets:
 | `STARMOLE_NODE_ID` | this node's id |
 | `STARMOLE_NETWORK` | the network id, if one is set |
 
-It prints anything `starmole cert install` takes: an SSH certificate, or a certificate from
-the network key. Its stderr goes to your terminal, so it can ask you to sign in. A non-zero
+It prints the proof, like an SSH certificate, or without an auth service a certificate from the
+network key. Its stderr goes to your terminal, so it can ask you to sign in. A non-zero
 exit means it didn't work.
 
-The helper runs as you, with your browser and your tokens. The daemon never runs it and
-never holds what it signs in with.
+The helper runs as you, with your browser and your tokens. The daemon only runs it when
+`[credential] renew` is on, for servers nobody signs in at.
 
 ### 2. Offering something by name
 
@@ -79,9 +80,6 @@ The auth service runs a verifier for each kind of proof. That keeps OIDC, passke
 whatever else comes along on the auth services, which are few, while the other machines keep
 checking one kind of certificate. The auth service only has to be up when someone signs in. See
 [the exchange](#the-exchange) below.
-
-Machines that should work without an issuer can still trust an SSH CA directly with
-`[network] ssh_ca`.
 
 ### 4. Saying no (planned)
 

@@ -1,8 +1,7 @@
-//! Membership by credential: peers swap credentials (certificate chains, or SSH
-//! certificates from a trusted CA) on first contact (`starmole/cert/2`), and members keep
-//! each other up to date on every credential and the revocation list
-//! (`starmole/certsync/6`). What a node knows is saved, so names and access survive
-//! restarts.
+//! Membership by credential: peers swap credentials (certificate chains) on first contact
+//! (`starmole/cert/2`), and members keep each other up to date on every credential and the
+//! revocation list (`starmole/certsync/6`). What a node knows is saved, so names and access
+//! survive restarts.
 //!
 //! In `starmole/cert/2` the asker sends its network id and credential. The responder
 //! verifies it against the connection's peer, remembers it, and answers with its own. A
@@ -39,7 +38,6 @@ use crate::limits::STRANGER_FRAME;
 use crate::network::NetworkId;
 use crate::network_policy::NetworkPolicy;
 use crate::policy::CertCache;
-use crate::sshcert::SshCa;
 
 pub const ALPN: &[u8] = b"starmole/cert/2";
 /// Members swapping every credential they hold and their revocation list.
@@ -277,7 +275,6 @@ struct State {
     /// Without it, the node neither asks nor answers.
     own: Option<Credential>,
     revocations: Revocations,
-    ssh_cas: Vec<SshCa>,
     /// The newest network policy seen, passed on to others.
     policy: Option<NetworkPolicy>,
     /// The newest one this build understands, which it acts on.
@@ -322,7 +319,6 @@ impl State {
         Trust {
             network: &self.network,
             revocations: &self.revocations,
-            ssh_cas: &self.ssh_cas,
         }
     }
 }
@@ -346,17 +342,12 @@ impl Membership {
         }))
     }
 
-    /// Sets this node's network, own credential and trusted SSH CAs, on start and reload.
+    /// Sets this node's network and own credential, on start and reload.
     /// Credentials and revocations for a newly configured network are loaded from disk;
     /// learned credentials that no longer verify are dropped. Returns whether this node has
     /// a new credential. Peers need to see it from this node itself: when it comes from
     /// another signer than the old one, they don't take it from anybody else.
-    pub fn configure(
-        &self,
-        network: Option<NetworkId>,
-        own: Option<Credential>,
-        ssh_cas: Vec<SshCa>,
-    ) -> bool {
+    pub fn configure(&self, network: Option<NetworkId>, own: Option<Credential>) -> bool {
         let Some(network) = network else {
             *self.0.state.write().expect("membership lock poisoned") = None;
             self.0.certs.clear();
@@ -377,7 +368,6 @@ impl Membership {
                 network,
                 own,
                 revocations,
-                ssh_cas,
                 policy,
                 usable,
             });
@@ -628,9 +618,7 @@ impl Membership {
     /// Takes a credential this node made for another, like one its issuer just signed,
     /// and passes it on now.
     pub fn spread(&self, credential: Credential) -> Result<()> {
-        let subject = credential
-            .subject()
-            .context("the credential names no node")?;
+        let subject = credential.subject();
         {
             let state = self.0.state.read().expect("membership lock poisoned");
             let state = state.as_ref().context("this node has no network")?;
@@ -719,7 +707,7 @@ impl Membership {
     ) -> Result<()> {
         let mut seen = HashSet::new();
         recv_chunks(recv, |chunk: Vec<Credential>| {
-            let mut subjects = chunk.iter().filter_map(Credential::subject);
+            let mut subjects = chunk.iter().map(Credential::subject);
             if !subjects.all(|subject| seen.insert(subject)) {
                 bail!("peer sent two certificates for one machine");
             }
@@ -866,29 +854,26 @@ impl Membership {
             let trust = state.trust();
             let mut own = None;
             for credential in known.credentials.into_iter().take(MAX_CREDENTIALS) {
-                match credential.subject() {
-                    Some(subject) if subject != me => {
-                        let source = if from == Some(subject) {
-                            Source::Subject
-                        } else {
-                            Source::Relayed
-                        };
-                        let taken = self
-                            .0
-                            .certs
-                            .insert(credential, source, &trust, &subject, now);
-                        if from.is_some() && matches!(taken, Err(CertError::BadSignature)) {
-                            made_up = true;
-                            break;
-                        }
+                let subject = credential.subject();
+                if subject == me {
+                    let held = own.as_ref().or(state.own.as_ref());
+                    if newer_own(&credential, held, &trust, &me, now) {
+                        own = Some(credential);
                     }
-                    Some(_) => {
-                        let held = own.as_ref().or(state.own.as_ref());
-                        if newer_own(&credential, held, &trust, &me, now) {
-                            own = Some(credential);
-                        }
-                    }
-                    None => {}
+                    continue;
+                }
+                let source = if from == Some(subject) {
+                    Source::Subject
+                } else {
+                    Source::Relayed
+                };
+                let taken = self
+                    .0
+                    .certs
+                    .insert(credential, source, &trust, &subject, now);
+                if from.is_some() && matches!(taken, Err(CertError::BadSignature)) {
+                    made_up = true;
+                    break;
                 }
             }
             let new_own = own.is_some();
@@ -1136,9 +1121,8 @@ fn pick_random(peers: &[EndpointId], count: usize) -> Vec<EndpointId> {
 }
 
 /// Whether `credential`, passed on by a peer, should replace the certificate this node
-/// holds, as when its issuer retagged it. Only certificate chains replace chains: an SSH
-/// certificate comes from this node's own helper. Only its own issuer or the network key
-/// can, or another issuer could take the node over.
+/// holds, as when its issuer retagged it. Only its own issuer or the network key can, or
+/// another issuer could take the node over.
 fn newer_own(
     credential: &Credential,
     held: Option<&Credential>,
@@ -1146,11 +1130,10 @@ fn newer_own(
     me: &EndpointId,
     now: u64,
 ) -> bool {
-    let Some(held @ Credential::Chain(_)) = held else {
+    let Some(held) = held else {
         return false;
     };
-    matches!(credential, Credential::Chain(_))
-        && credential.replaces(held, Source::Relayed, trust.network)
+    credential.replaces(held, Source::Relayed, trust.network)
         && credential.verify(trust, me, now).is_ok()
 }
 
@@ -1403,11 +1386,7 @@ mod tests {
                 Arc::default(),
                 Some(dir.path().join(name)),
             );
-            membership.configure(
-                Some(net.id),
-                Some(Credential::Chain(net.chain(&key, name))),
-                vec![],
-            );
+            membership.configure(Some(net.id), Some(Credential::Chain(net.chain(&key, name))));
             let router = Router::builder(endpoint)
                 .accept(ALPN, membership.clone())
                 .accept(SYNC_ALPN, SyncHandler(membership.clone()))
@@ -1717,9 +1696,7 @@ mod tests {
             a.membership.check(b.id()).await.unwrap();
         }
         let new = delegated(&net, &laptop.key);
-        laptop
-            .membership
-            .configure(Some(net.id), Some(new.clone()), vec![]);
+        laptop.membership.configure(Some(net.id), Some(new.clone()));
         let held = |node: &Node| node.membership.0.certs.credential(&laptop.id());
         // It asks home to sync, and home asks it.
         home.membership.sync_with(laptop.id()).await.unwrap();
@@ -1727,7 +1704,7 @@ mod tests {
         let newer = delegated(&net, &laptop.key);
         laptop
             .membership
-            .configure(Some(net.id), Some(newer.clone()), vec![]);
+            .configure(Some(net.id), Some(newer.clone()));
         laptop.membership.sync_with(home.id()).await.unwrap();
         assert_eq!(held(&home), Some(newer.clone()), "asked");
     }
@@ -1757,7 +1734,6 @@ mod tests {
         let trust = Trust {
             network: &net.id,
             revocations: &revocations,
-            ssh_cas: &[],
         };
         let me = node.public();
         let held = tagged(&net, &node, &[], 60);
@@ -1837,14 +1813,14 @@ mod tests {
 
         let endpoint = bind_with(home.key.clone()).await;
         let again = Membership::new(endpoint, Arc::default(), Some(dir.path().join("home")));
-        again.configure(Some(net.id), None, vec![]);
+        again.configure(Some(net.id), None);
         assert!(again.0.certs.credential(&work.id()).is_some());
         assert!(again.0.certs.credential(&gone.public()).is_none());
         assert_eq!(again.revocations().unwrap().body.serial, 1);
         assert_eq!(again.policy().unwrap().body().version, 1);
 
         // Configured for another network, nothing carries over.
-        again.configure(Some(Net::new().id), None, vec![]);
+        again.configure(Some(Net::new().id), None);
         assert!(again.0.certs.credentials().is_empty());
     }
 
@@ -1872,7 +1848,7 @@ mod tests {
         // After a restart home still acts on the one it understood.
         let endpoint = bind_with(home.key.clone()).await;
         let again = Membership::new(endpoint, Arc::default(), Some(dir.path().join("home")));
-        again.configure(Some(net.id), None, vec![]);
+        again.configure(Some(net.id), None);
         assert_eq!(again.policy(), Some(net.policy(1)));
         assert_eq!(again.newest_policy(), Some(newer));
     }

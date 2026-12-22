@@ -46,7 +46,6 @@ operators = ["alice"]
 | `address_lookup` | `true` | Where machines publish and find each other's addresses. `true` uses n0's DNS service, `false` turns lookup off (peers need `addrs`, except ones that connected to this machine since it started), and `{ pkarr = "https://dns.example.com/pkarr", dns = "dns.example.com" }` uses your own `iroh-dns-server`. `dns` is optional. |
 | `port` | random | UDP port to listen on. A random one is kept across restarts while it's free. Only useful when peers dial this machine by address, or for a port forward on your router; port mapping over UPnP, PCP and NAT-PMP happens either way. |
 | `firewall` | `true` | Let the UDP port in through the host firewall, so peers behind strict NATs can connect directly. Needs root or `CAP_NET_ADMIN`, and `CAP_NET_RAW` where the firewall's rules match ipsets; on Linux it uses iptables, on macOS the application firewall. See [How it works](how-it-works.md#getting-through-nat). |
-| `ssh_ca` | none | SSH certificate authorities to accept user certificates from, as OpenSSH public key lines, like sshd's `TrustedUserCAKeys`. A machine with a valid certificate from one of them for its key is a member here; `principal:` rules decide what it may do. See [setup](setup.md#using-an-ssh-certificate-authority). |
 
 Every machine in a network should use the same `relays` and `address_lookup`.
 
@@ -58,7 +57,7 @@ edit these from the command line.
 
 | Key | What |
 |---|---|
-| `from` | Selectors, any of which may match: `tag:server`, `group:ops`, `user:alice@example.com`, `name:vega`, `principal:deploy` (a principal in an SSH certificate), `node:<node id>`, or `member` for any machine with a certificate this machine accepts. |
+| `from` | Selectors, any of which may match: `tag:server`, `group:ops`, `user:alice@example.com`, `name:vega`, `node:<node id>`, or `member` for any machine with a certificate this machine accepts. |
 | `caps` | `shell`, `exec`, `forward`, `tun`, and `service:<name>` to open one of this machine's [services](#servicesname), or `service:*` for all of them. `shell` includes `exec`. |
 | `as` | Local users shells and commands may run as, when the daemon runs as root. The first is the default; `starmole shell deploy@host` picks another. Root is allowed only when listed, as in `as = ["root"]`. A daemon running as a normal user runs everything as itself and ignores this. |
 
@@ -128,7 +127,7 @@ that offers them too.
 | Key | What |
 |---|---|
 | `connect` | Where connections go: `IP:PORT`, like `127.0.0.1:3000`, or the path of a Unix socket. |
-| `identity` | `true` to send who's connecting as one line of JSON before their data: `node`, and from their certificate `name`, `tags`, `user`, `groups`, `principals` and `ipv4`. A peer listed under `[[peer]]` without a certificate gets just `node`. Default `false`. Only use it with a program that expects the line, and that only listens on loopback or a Unix socket, so nobody else can send one. |
+| `identity` | `true` to send who's connecting as one line of JSON before their data: `node`, and from their certificate `name`, `tags`, `user`, `groups` and `ipv4`. A peer listed under `[[peer]]` without a certificate gets just `node`. Default `false`. Only use it with a program that expects the line, and that only listens on loopback or a Unix socket, so nobody else can send one. |
 
 ```toml
 [services.grafana]
@@ -183,7 +182,7 @@ On an auth service: how machines sign in. See [Extending starmole](extending.md#
 
 | Key | What |
 |---|---|
-| `helper` | A command `starmole login` runs, with `sh -c`, to get this machine a credential. It gets the machine's key as an OpenSSH public key on stdin and `STARMOLE_NODE_ID` and `STARMOLE_NETWORK` in its environment, and prints anything `starmole cert install` takes. When the network has an auth service, what it prints is the proof sent there instead. See [setup](setup.md#signing-in-with-a-credential-helper). |
+| `helper` | A command `starmole login` runs, with `sh -c`, to get this machine's proof for the auth service. It gets the machine's key as an OpenSSH public key on stdin and `STARMOLE_NODE_ID` and `STARMOLE_NETWORK` in its environment, and prints the proof. When the network has no auth service, it prints a certificate to install instead. See [setup](setup.md#with-an-ssh-certificate-authority). |
 | `renew` | `false` by default. When `true`, the daemon runs the helper and signs in by itself: when it has no certificate, and before the one it got runs out. For servers nobody signs in at. See [setup](setup.md#servers-that-sign-in-by-themselves). |
 
 ### `[credential.service]`

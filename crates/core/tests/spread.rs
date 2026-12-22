@@ -67,7 +67,7 @@ impl Net {
         self.lookup.add_endpoint_info(loopback_addr(&endpoint));
         endpoint.address_lookup().unwrap().add(self.lookup.clone());
         let membership = Membership::new(endpoint.clone(), Arc::default(), None);
-        membership.configure(Some(self.id), Some(self.sign(key.public(), name)), vec![]);
+        membership.configure(Some(self.id), Some(self.sign(key.public(), name)));
         let router = Router::builder(endpoint)
             .accept(ALPN, membership.clone())
             .accept(SYNC_ALPN, SyncHandler(membership.clone()))

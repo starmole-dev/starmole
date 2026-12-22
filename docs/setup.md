@@ -482,11 +482,11 @@ New fields may appear in later versions, so ignore the ones you don't know. `v` 
 for a change a program has to notice, and it's how to tell.
 
 A machine let in by a `[[peer]]` entry rather than a certificate only gets its `node`. Once the
-network requires sign-in, machines that haven't signed in get no `user`, `groups` or
-`principals`, the same as this machine's own rules see them.
-That's how a program can tell people apart without passwords of its own. Only point it at
-a program that expects the line and listens on loopback or a Unix socket, so nothing else
-can connect to it and send a line of its own.
+network requires sign-in, machines that haven't signed in get no `user` or `groups`, the
+same as this machine's own rules see them. That's how a program can tell people apart without
+passwords of its own. `principals` is always empty now. Only point it at a program that
+expects the line and listens on loopback or a Unix socket, so nothing else can connect to it and
+send a line of its own.
 
 ### One service from several machines
 
@@ -765,97 +765,22 @@ certificates, and a peer gets whatever either grants. Once every machine has a c
 and your `[[allow]]` rules cover what the `[[peer]]` entries granted, delete the entries and
 `starmole reload`.
 
-## Using an SSH certificate authority
-
-If you already hand out short-lived SSH certificates (Vault's SSH secrets engine, step-ca,
-Teleport, or plain `ssh-keygen -s`), starmole can use them. A machine's starmole key is an ed25519
-key like any SSH key, so your CA can sign it, and machines that trust the CA accept the
-certificate the way sshd does with `TrustedUserCAKeys`. Logins, roles and lifetimes stay
-in the system you already have; starmole only checks the result.
-
-On the machine that wants in, print its key in SSH form and have your CA sign it:
-
-```bash
-starmole id --ssh > ~/.ssh/starmole.pub
-ssh-keygen -s ca_key -I alice@example.com -n dev -V +10h ~/.ssh/starmole.pub   # or your CA's way
-starmole cert install - < ~/.ssh/starmole-cert.pub
-```
-
-```console
-ssh cert   alice@example.com
-principals dev
-signed by  SHA256:uNrLQaXuJEc/L69m1W+451+D0wcF/tc+vLyDQEx1Z0c
-expires    in 9h 59m
-```
-
-On the machines it should reach, trust the CA and say what each principal may do:
-
-```toml
-[network]
-id = "<network id>"
-ssh_ca = ["ssh-ed25519 AAAA… vault"]   # the CA's public key, as for TrustedUserCAKeys
-
-[[allow]]
-from = ["principal:dev"]
-caps = ["shell", "exec", "forward"]
-as = ["alice"]
-```
-
-The certificate's key id shows up as the machine's name in `starmole status` and `starmole log`.
-When it expires, peers drop it; nothing renews it, so getting back in means a fresh
-certificate from your CA, with whatever login that takes. `starmole revoke` works on these
-machines too.
-
-### Signing in with a credential helper
-
-Doing the three steps above every morning gets old. Put the signing in a command and `starmole
-login` does all of it:
-
-```toml
-[credential]
-helper = "vault login -method=oidc -no-print >&2 && vault write -field=signed_key ssh/sign/starmole public_key=-"
-```
-
-```console
-$ starmole login
-Complete the login via your OIDC provider. Launching browser to: …
-ssh cert   vault-oidc-alice
-principals alice
-signed by  SHA256:uNrLQaXuJEc/L69m1W+451+D0wcF/tc+vLyDQEx1Z0c
-expires    in 9h 59m
-installed /etc/starmole/ssh.cert
-```
-
-The helper gets the machine's key on stdin (what `starmole id --ssh` prints), and
-`STARMOLE_NODE_ID` and `STARMOLE_NETWORK` in its environment. Whatever it prints on stdout gets
-installed, so it can be any script that ends up with a certificate: your CA's CLI, an
-`ssh-keygen -s` on a box you trust, a curl to an internal service. What it prints on stderr
-goes to your terminal, which is where a browser sign-in or a prompt ends up.
-
-It runs as you, so it uses your tokens and your browser. With the daemon running as root,
-`starmole login`, `starmole cert install` and `starmole id --ssh` work without sudo for root and
-`[daemon] operators`: the daemon installs the certificate. You can put the helper in your
-own `~/.config/starmole/config.toml` or in the daemon's.
-
-The helper is the first of a few places I want things to plug in; [extending starmole](extending.md)
-has the rest.
-
-A few things to know:
-
-- Only user certificates for the machine's own key count. Certificates with critical
-  options such as `force-command` or `source-address` are refused, since starmole can't
-  enforce them the way sshd would.
-- An SSH certificate doesn't name a starmole network. Every machine that trusts the CA accepts
-  it, so use principals that mean something for starmole (a separate Vault role works well),
-  rather than ones your jump host also accepts.
-- A machine with both a starmole certificate and an SSH one uses the starmole one.
-
 ## Signing in at an auth service
 
-Trusting a CA on every machine works for a few machines. Past that, it's easier to have one
-machine check SSH certificates and hand out short starmole certificates in return: an auth
-service. The other machines only need to trust the network key, as before, and the rules
-match users and groups instead of principals.
+An invite gets a machine in. To also say who's using it, have people sign in: one machine, an
+auth service, checks a proof and hands out short starmole certificates with a user and groups.
+The other machines only need to trust the network key, as before.
+
+The proof can be an SSH certificate, a login at your
+[identity provider](#signing-in-at-your-identity-provider), or whatever a verifier of your own
+[takes](extending.md#the-exchange).
+
+### With an SSH certificate authority
+
+If you already hand out short-lived SSH certificates (Vault's SSH secrets engine, step-ca,
+Teleport, or plain `ssh-keygen -s`), starmole can use them as the proof. A machine's starmole key
+is an ed25519 key like any SSH key, so your CA can sign it. Logins, roles and lifetimes stay in
+the system you already have.
 
 On home, which holds the network key, make vega an auth service that may hand
 out users and the groups `alice` and `eng`, for up to 12 hours:
@@ -864,7 +789,7 @@ out users and the groups `alice` and `eng`, for up to 12 hours:
 starmole net auth add vega --kinds ssh --names '*' --users --groups alice,eng --max-ttl 12h
 ```
 
-On vega, point it at the CA:
+On vega, point it at the CA's public key, the file you'd give sshd as `TrustedUserCAKeys`:
 
 ```toml
 [exchange.verifiers]
@@ -875,9 +800,20 @@ ssh = "starmole-verify-ssh --ca /etc/starmole/user_ca.pub"
 in, from one of the CAs in the file, and turns its principals into groups, the first one
 also the user. The starmole certificate lasts no longer than the SSH one.
 
-On the laptop, keep the same `[credential] helper` as above and run `starmole login`. It
-finds the auth service in the network policy, sends the SSH certificate from the helper as
-the proof, and installs the certificate it gets back:
+An SSH certificate doesn't name a starmole network, so use principals that mean something for
+starmole (a separate Vault role works well) rather than ones your jump host also accepts. Only
+user certificates count, and ones with critical options such as `force-command` or
+`source-address` are refused, since starmole can't enforce them the way sshd would.
+
+On the laptop, put the command that signs its key in the config:
+
+```toml
+[credential]
+helper = "vault login -method=oidc -no-print >&2 && vault write -field=signed_key ssh/sign/starmole public_key=-"
+```
+
+`starmole login` then finds the auth service in the network policy, sends the SSH certificate
+from the helper as the proof, and installs the certificate it gets back:
 
 ```console
 $ starmole login
@@ -892,6 +828,19 @@ signed by issuer 51f8a2c9e3 (8d2e4f6a1c3b5d7e9f0a2c4e6b8d0f1a)
 expires   in 9h 59m
 installed /home/alice/.config/starmole/cert
 ```
+
+The helper gets the machine's key on stdin (what `starmole id --ssh` prints), and
+`STARMOLE_NODE_ID` and `STARMOLE_NETWORK` in its environment. Whatever it prints on stdout is the
+proof, so it can be any script that ends up with one: your CA's CLI, an `ssh-keygen -s` on a box
+you trust, a curl to an internal service. What it prints on stderr goes to your terminal, which
+is where a browser sign-in or a prompt ends up.
+
+It runs as you, so it uses your tokens and your browser. With the daemon running as root,
+`starmole login`, `starmole cert install` and `starmole id --ssh` work without sudo for root and
+`[daemon] operators`: the daemon installs the certificate. You can put the helper in your
+own `~/.config/starmole/config.toml` or in the daemon's.
+
+### What the certificate says
 
 The laptop keeps its name, and its tags if the auth service may hand them out (`--tags` on
 `net auth add`); the user and groups come from the sign-in. The name has to match `--names`,
@@ -1035,7 +984,7 @@ their users:
 sign-in required from 2026-12-01 00:00: run `starmole login` before then
 ```
 
-From the date, `user:`, `group:` and `principal:` rules only match certificates from an
+From the date, `user:` and `group:` rules only match certificates from an
 auth service. Names, tags, `node:` rules and `[[peer]]` entries keep working as before, so
 servers that rules match by tag don't notice. Leave out `--from` to require it right away,
 and `starmole net auth require --off` stops requiring it.
@@ -1184,6 +1133,14 @@ After upgrading to 0.3.1, restart the daemon before using `starmole` on that mac
 talk to each other when they're from the same side of this release. Machines on 0.3.0 and 0.3.1
 reach each other, but a revocation or a new machine can take minutes to get around until all of
 them are on 0.3.1.
+
+After 0.3.5, a machine no longer takes SSH certificates by itself: `[network] ssh_ca` and
+`principal:` rules are gone, and the daemon won't start with either in `config.toml`. If you use
+them, set up an [auth service](#with-an-ssh-certificate-authority) that takes `ssh`, let people
+sign in there, change the rules to `user:` or `group:`, and take both out of every config. Then
+`starmole reload` each machine and give it ten minutes before you upgrade it. With an SSH
+certificate still among what it has saved, the new version ignores all of that, revocations
+included, until it next syncs. An `ssh.cert` left in the config directory does nothing.
 
 Upgrade one machine first and check it still reaches the others before doing the rest.
 

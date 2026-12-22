@@ -27,7 +27,7 @@ pub mod policy;
 pub mod portmap;
 pub mod public_addrs;
 pub mod reach;
-pub mod sshcert;
+pub mod sshkey;
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 

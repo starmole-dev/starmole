@@ -43,12 +43,10 @@ network's key signs, so adding a machine doesn't mean editing every other machin
 - Invites: `starmole invite` on one machine, `starmole join` on the new one. Certificates renew
   themselves, and `starmole revoke` cuts a machine off everywhere within seconds.
 - Access rules by tag, group, user or name: `[[allow]] from = ["tag:admin"] caps = ["shell"]`.
-- Your SSH certificate authority works too: Vault, step-ca or `ssh-keygen -s` can sign a
-  machine's starmole key, and machines that list the CA accept it, with rules by principal.
-  `starmole login` runs your signing command and installs the result.
-- Auth services, when you outgrow that: machines sign in at one (`starmole login`) and get a
-  short certificate with their user and groups. You can require it from a date, and machines
-  keep their keys and names.
+- Auth services: people sign in at one of your machines (`starmole login`) and get a short
+  certificate with their user and groups, by your OpenID Connect provider or an SSH certificate
+  from Vault, step-ca or `ssh-keygen -s`. You can require it from a date, and machines keep their
+  keys and names.
 - `starmole log` lists who connected and what they did: shells and commands with the user and exit
   code, forwards and denials. The daemon's own log (journald) gets the same events.
 - `starmole access` shows what every machine may do on this one, and `starmole doctor` says

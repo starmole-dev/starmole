@@ -1,5 +1,5 @@
 //! Installing a credential for this node from its text form: a certificate chain from the
-//! network key, an issuer certificate, or an OpenSSH certificate.
+//! network key, or an issuer certificate.
 
 use std::path::PathBuf;
 
@@ -8,21 +8,23 @@ use anyhow::{Context, Result, bail};
 use crate::cert::{self, Cert, Chain, Revocations};
 use crate::config::ConfigDir;
 use crate::network::NetworkId;
-use crate::sshcert::SshCert;
+use crate::sshkey::is_certificate;
 use crate::{EndpointId, keyfile};
 
 /// A credential, by kind.
 #[derive(Debug)]
+#[expect(clippy::large_enum_variant, reason = "there's only ever one")]
 pub enum Installed {
     Chain(Chain),
     Issuer(Cert),
-    Ssh(SshCert),
 }
 
 /// The credential in `text`, if it parses.
 pub fn parse(text: &str) -> Result<Installed> {
-    if SshCert::looks_like(text) {
-        return Ok(Installed::Ssh(SshCert::from_openssh(text)?));
+    if is_certificate(text) {
+        bail!(
+            "an SSH certificate only counts as proof at an auth service that takes `ssh`; this network has none, or none this machine knows of"
+        );
     }
     if cert::is_issuer_text(text) {
         return Ok(Installed::Issuer(Cert::from_issuer_text(text)?));
@@ -31,8 +33,7 @@ pub fn parse(text: &str) -> Result<Installed> {
 }
 
 /// Checks the credential in `text` is for `me` in `network` and writes it to its file in
-/// `dir`, where a running daemon picks it up. Whether an SSH certificate's CA is trusted is
-/// up to each peer's `[network] ssh_ca`, so that isn't checked.
+/// `dir`, where a running daemon picks it up.
 pub fn install(
     dir: &ConfigDir,
     text: &str,
@@ -42,17 +43,6 @@ pub fn install(
     let now = cert::now();
     let credential = parse(text)?;
     let (path, contents) = match &credential {
-        Installed::Ssh(cert) => {
-            if cert.subject() != Some(*me) {
-                bail!(
-                    "the SSH certificate is for another key; sign the one `starmole id --ssh` prints"
-                );
-            }
-            if cert.valid_before() <= now {
-                bail!("the SSH certificate has expired");
-            }
-            (dir.ssh_cert_file(), cert.to_openssh())
-        }
         Installed::Issuer(cert) => {
             cert.verify_issuer(&need(network)?, me, now)
                 .context("the issuer certificate doesn't verify for this node and network")?;
@@ -137,5 +127,9 @@ mod tests {
         let dir = ConfigDir::new(tmp.path().to_path_buf());
         let me = SecretKey::generate().public();
         assert!(install(&dir, "hello\n", &me, None).is_err());
+
+        let ssh = "ssh-ed25519-cert-v01@openssh.com AAAA alice\n";
+        let err = install(&dir, ssh, &me, None).unwrap_err();
+        assert!(err.to_string().contains("auth service"), "{err}");
     }
 }

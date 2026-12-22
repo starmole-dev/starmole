@@ -90,9 +90,8 @@ daemon hands it a stream to the peer.
 ## Who may connect
 
 Before any protocol code runs, the daemon checks that the peer is a member: it has a valid
-certificate for this network, an SSH certificate from a CA in `[network] ssh_ca`, or it's
-listed in a `[[peer]]` entry. A key revoked with `starmole revoke` is none of these. Unknown
-peers are dropped right after the handshake.
+certificate for this network, or it's listed in a `[[peer]]` entry. A key revoked with `starmole
+revoke` is neither. Unknown peers are dropped right after the handshake.
 
 ### Certificates
 
@@ -106,10 +105,8 @@ network key can also sign an issuer certificate for another machine, with limits
 names, tags, groups, addresses and lifetimes it may hand out. A member certificate from that
 issuer travels with the issuer's certificate, and verifiers check both.
 
-A machine can also prove membership with an OpenSSH user certificate for its key, from a
-CA the verifying machine lists in `[network] ssh_ca`. Its key id becomes the machine's name
-and its principals what `principal:` rules match. Rules don't care which kind a member
-presented; both end up as the same set of claims.
+This is the only kind of certificate a machine accepts from another. Invites, SSH certificates and
+your identity provider are ways to get one.
 
 ### Learning each other's certificates
 
@@ -244,9 +241,8 @@ or less. Every other machine checks that certificate offline, like any other, so
 service only has to be up while someone signs in.
 
 **Requiring it.** `starmole net auth require --from 2027-01-01` changes what rules see. From
-that date, `user:`, `group:` and `principal:` only match on a certificate an auth service
-signed; names, tags, `node:` rules and `[[peer]]` entries keep working, so servers don't
-notice. Until then, machines log `policy.would_refuse`, once a minute per machine, for
+that date, `user:` and `group:` only match on a certificate an auth service signed; names, tags,
+`node:` rules and `[[peer]]` entries keep working, so servers don't notice. Until then, machines log `policy.would_refuse`, once a minute per machine, for
 connections that would be refused, and `starmole status` reminds people who haven't signed
 in. Leave out `--from` to require it right away. A machine with `[policy] follow = false`
 ignores all of this and keeps to its own rules.
@@ -334,7 +330,6 @@ or `/etc/starmole` for a daemon running as root:
 | `identity.key` | This machine's private key. |
 | `config.toml` | Settings and access rules. See [config.md](config.md). |
 | `cert` | This machine's certificate chain. |
-| `ssh.cert` | An SSH certificate for this machine's key, used when there's no `cert`. |
 | `peers` | Certificates and the revocation list learned from other members. |
 | `listen` | The UDP ports the daemon used last, so it takes the same ones after a restart. |
 | `connections.log` | Who connected and what they did; `starmole log` shows it. Moves to `connections.log.1` at 8 MiB. Long values are cut, and a flood of refusals is summed up in one line, so nobody can push the history out by being turned away a lot. |

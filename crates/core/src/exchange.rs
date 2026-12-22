@@ -18,7 +18,7 @@ use crate::config::ServiceHint;
 use crate::framing::{read_frame, write_frame};
 use crate::network::NetworkId;
 use crate::network_policy::NetworkPolicy;
-use crate::sshcert::{SshCert, openssh_public_key};
+use crate::sshkey::{is_certificate, openssh_public_key};
 
 pub const ALPN: &[u8] = b"starmole/exchange/1";
 
@@ -128,7 +128,7 @@ pub fn pick(
     let takes_ssh = kinds.iter().any(|kind| kind == "ssh");
     let kind = match with {
         Some(kind) => kind,
-        None if takes_ssh && SshCert::looks_like(proof) => "ssh",
+        None if takes_ssh && is_certificate(proof) => "ssh",
         None => kinds.first()?,
     };
     Some((node, kind.to_string()))

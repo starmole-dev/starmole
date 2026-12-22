@@ -412,12 +412,12 @@ impl ExchangeServer {
         let current = self
             .certs
             .with_identity(&peer, now, |_| ())
-            .and_then(|()| match self.certs.credential(&peer)? {
-                Credential::Chain(chain) => match chain.member.body.claims {
+            .and_then(|()| {
+                let Credential::Chain(chain) = self.certs.credential(&peer)?;
+                match chain.member.body.claims {
                     CertClaims::Member(member) => Some(member),
                     CertClaims::Issuer(_) => None,
-                },
-                Credential::Ssh(_) => None,
+                }
             })
             .unwrap_or_default();
         let mut tags = current.tags;
@@ -473,7 +473,6 @@ impl ExchangeServer {
         let trust = Trust {
             network: &network,
             revocations: &revocations,
-            ssh_cas: &[],
         };
         self.certs.insert(
             Credential::Chain(chain.clone()),

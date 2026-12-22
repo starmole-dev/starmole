@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 use starmole_core::EndpointId;
 use starmole_core::cert;
-use starmole_core::sshcert::{SshCa, SshCert};
+use starmole_verify_ssh::{SshCa, SshCert};
 
 #[derive(Deserialize)]
 struct First {

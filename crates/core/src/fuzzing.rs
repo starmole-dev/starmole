@@ -17,7 +17,6 @@ use crate::identity::{Credential, Source, Trust};
 use crate::membership;
 use crate::network::NetworkId;
 use crate::policy::{Capability, CertCache, CertPolicy, Policy};
-use crate::sshcert::SshCert;
 
 /// When every check happens.
 const NOW: u64 = 1_800_000_000;
@@ -95,40 +94,9 @@ pub fn messages(data: &[u8]) {
         _ => {
             let text = String::from_utf8_lossy(bytes);
             let _ = black_box((Chain::from_text(&text), Cert::from_issuer_text(&text)));
-            let _ = black_box((Invite::from_text(&text), SshCert::from_openssh(&text)));
+            let _ = black_box(Invite::from_text(&text));
         }
     }
-}
-
-/// An SSH certificate for an ed25519 key with whatever `data` says after the type.
-pub fn ssh_cert(data: &[u8]) {
-    let mut wire = Vec::with_capacity(data.len() + 36);
-    wire.extend_from_slice(&32u32.to_be_bytes());
-    wire.extend_from_slice(b"ssh-ed25519-cert-v01@openssh.com");
-    wire.extend_from_slice(data);
-    let text = format!("ssh-ed25519-cert-v01@openssh.com {}", base64(&wire));
-    if let Ok(cert) = SshCert::from_openssh(&text) {
-        let again = SshCert::from_openssh(&cert.to_openssh()).expect("reads what it wrote");
-        assert_eq!(cert, again);
-        take(&Arc::default(), Credential::Ssh(cert));
-    }
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::new();
-    for three in bytes.chunks(3) {
-        let n = three
-            .iter()
-            .chain([0, 0].iter())
-            .take(3)
-            .fold(0usize, |n, b| n << 8 | usize::from(*b));
-        for i in 0..4 {
-            let digit = DIGITS[n >> (18 - 6 * i) & 63];
-            text.push(if i <= three.len() { digit.into() } else { '=' });
-        }
-    }
-    text
 }
 
 /// A certificate from an issuer that puts whatever it likes in one, or in several for the same
@@ -163,19 +131,17 @@ fn take(certs: &Arc<CertCache>, credential: Credential) {
     let trust = Trust {
         network: &world.network,
         revocations: &revocations,
-        ssh_cas: &[],
     };
-    let peer = credential.subject().unwrap_or(world.network_key.public());
+    let peer = credential.subject();
     let _ = black_box((credential.issued(), credential.size()));
     for source in [Source::Relayed, Source::Subject] {
         let _ = certs.insert(credential.clone(), source, &trust, &peer, NOW);
     }
     look(certs, &world.config, &peer);
     certs.revalidate(&trust, NOW + 1);
-    if let Credential::Chain(chain) = &credential {
-        black_box((enroll::renew_at(chain), chain.ends(), chain.name().len()));
-        let _ = Chain::from_text(&chain.to_text()).expect("reads what it wrote");
-    }
+    let Credential::Chain(chain) = &credential;
+    black_box((enroll::renew_at(chain), chain.ends(), chain.name().len()));
+    let _ = Chain::from_text(&chain.to_text()).expect("reads what it wrote");
 }
 
 fn look(certs: &Arc<CertCache>, config: &Config, peer: &EndpointId) {
@@ -194,11 +160,6 @@ fn look(certs: &Arc<CertCache>, config: &Config, peer: &EndpointId) {
 
 /// Something real to start from for each target that has a hard time finding its way there.
 pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
-    use ssh_key::PrivateKey;
-    use ssh_key::certificate::{Builder, CertType};
-    use ssh_key::private::Ed25519Keypair;
-    use ssh_key::public::{Ed25519PublicKey, KeyData};
-
     fn sent(kinds: &[u8], message: &impl Serialize) -> Vec<u8> {
         let mut data = kinds.to_vec();
         data.extend(postcard::to_stdvec(message).unwrap());
@@ -225,16 +186,6 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
         issuer: Some(world.issuer.clone()),
     };
 
-    let ca = PrivateKey::from(Ed25519Keypair::from_seed(&[4; 32]));
-    let key = KeyData::Ed25519(Ed25519PublicKey(*peer.as_bytes()));
-    let mut ssh = Builder::new(vec![5; 16], key, NOW - 10, NOW + 10).unwrap();
-    ssh.cert_type(CertType::User).unwrap();
-    ssh.key_id("b").unwrap();
-    ssh.valid_principal("alice").unwrap();
-    ssh.extension("permit-pty", "").unwrap();
-    let wire = ssh.sign(&ca).unwrap();
-    let ssh = SshCert::from_openssh(&wire.to_openssh().unwrap()).unwrap();
-
     let mut text = vec![7];
     text.extend(chain.to_text().bytes());
     let mut seeds = membership::fuzz_seeds(world.network, &world.network_key, &chain)
@@ -247,14 +198,12 @@ pub fn seeds() -> Vec<(&'static str, Vec<u8>)> {
     ];
     seeds.extend([
         ("messages", sent(&[6], &Credential::Chain(chain))),
-        ("messages", sent(&[6], &Credential::Ssh(ssh.clone()))),
         ("messages", text),
         ("signed_certs", sent(&[], &member)),
         (
             "signed_certs",
             both.iter().flat_map(|body| sent(&[], body)).collect(),
         ),
-        ("ssh_cert", wire.to_bytes().unwrap()[36..].to_vec()),
     ]);
     seeds
 }

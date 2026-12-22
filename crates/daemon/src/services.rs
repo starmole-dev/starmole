@@ -172,11 +172,15 @@ impl ServiceServer {
             node: String,
             #[serde(flatten)]
             identity: Option<&'a Identity>,
+            /// Always empty: nothing sets it any more, but version 1 has it.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            principals: Option<[(); 0]>,
         }
         let identity = self.policy.cache.counted_identity(peer, cert::now());
         let mut line = serde_json::to_vec(&Line {
             v: IDENTITY_LINE_VERSION,
             node: peer.to_string(),
+            principals: identity.as_ref().map(|_| []),
             identity: identity.as_ref(),
         })
         .expect("identities always serialize");

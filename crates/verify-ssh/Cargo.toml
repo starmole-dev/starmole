@@ -11,8 +11,9 @@ homepage.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ssh-key.workspace = true
 starmole-core.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-ssh-key.workspace = true
 tempfile.workspace = true

@@ -1,18 +1,16 @@
 //! Who a peer is. A peer proves it with a [`Credential`]; verifying one gives an
-//! [`Identity`], which is what access rules match against, whatever kind of credential it
-//! came from.
+//! [`Identity`], which is what access rules match against.
 
 use std::cmp::Ordering;
 use std::net::Ipv4Addr;
 
 use ipnet::IpNet;
-
+use iroh::PublicKey;
 use serde::{Deserialize, Serialize};
 
 use crate::EndpointId;
 use crate::cert::{Cert, CertError, CertId, Chain, Member, Revocations};
 use crate::network::NetworkId;
-use crate::sshcert::{SshCa, SshCert};
 
 /// What rules can match about a peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -24,8 +22,6 @@ pub struct Identity {
     pub user: Option<String>,
     /// The person's groups.
     pub groups: Vec<String>,
-    /// An SSH certificate's principals.
-    pub principals: Vec<String>,
     /// Its address on the tun device.
     pub ipv4: Option<Ipv4Addr>,
     /// Subnets it may advertise on the tun device.
@@ -40,7 +36,6 @@ impl From<&Member> for Identity {
             tags: member.tags.clone(),
             user: member.user.clone(),
             groups: member.groups.clone(),
-            principals: Vec::new(),
             ipv4: member.ipv4,
             routes: member.routes.clone(),
         }
@@ -52,17 +47,14 @@ impl From<&Member> for Identity {
 pub struct Trust<'a> {
     pub network: &'a NetworkId,
     pub revocations: &'a Revocations,
-    /// SSH certificate authorities this node accepts user certificates from.
-    pub ssh_cas: &'a [SshCa],
 }
 
-/// Something a peer presents to prove who it is.
+/// Something a peer presents to prove who it is. There's one kind; it's an enum because that's
+/// how it's sent and saved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Credential {
     /// A certificate chain from this network's key.
     Chain(Chain),
-    /// An OpenSSH user certificate for the node's key, from a CA in `[network] ssh_ca`.
-    Ssh(SshCert),
 }
 
 /// A credential that checked out.
@@ -83,33 +75,13 @@ impl Credential {
         peer: &EndpointId,
         now: u64,
     ) -> Result<Verified, CertError> {
-        match self {
-            Self::Chain(chain) => {
-                let member = chain.verify(trust.network, peer, now, trust.revocations)?;
-                Ok(Verified {
-                    identity: Identity::from(member),
-                    not_after: chain.ends(),
-                    issued_under: chain.issuer.as_ref().map(Cert::id),
-                })
-            }
-            Self::Ssh(cert) => {
-                let claims = cert.verify(peer, now, trust.ssh_cas)?;
-                trust.revocations.check_key(peer)?;
-                Ok(Verified {
-                    identity: Identity {
-                        name: claims.key_id,
-                        tags: Vec::new(),
-                        user: None,
-                        groups: Vec::new(),
-                        principals: claims.principals,
-                        ipv4: None,
-                        routes: Vec::new(),
-                    },
-                    not_after: claims.not_after,
-                    issued_under: None,
-                })
-            }
-        }
+        let Self::Chain(chain) = self;
+        let member = chain.verify(trust.network, peer, now, trust.revocations)?;
+        Ok(Verified {
+            identity: Identity::from(member),
+            not_after: chain.ends(),
+            issued_under: chain.issuer.as_ref().map(Cert::id),
+        })
     }
 
     /// Its size in bytes, as it's sent and saved.
@@ -118,19 +90,15 @@ impl Credential {
     }
 
     /// The node it's for.
-    pub fn subject(&self) -> Option<EndpointId> {
-        match self {
-            Self::Chain(chain) => Some(chain.member.body.subject),
-            Self::Ssh(cert) => cert.subject(),
-        }
+    pub fn subject(&self) -> EndpointId {
+        let Self::Chain(chain) = self;
+        chain.member.body.subject
     }
 
     /// Unix time it was issued, to keep the newest of two for the same peer.
     pub fn issued(&self) -> u64 {
-        match self {
-            Self::Chain(chain) => chain.member.body.not_before,
-            Self::Ssh(cert) => cert.valid_after(),
-        }
+        let Self::Chain(chain) = self;
+        chain.member.body.not_before
     }
 
     /// Whether this should replace `held`, a valid credential kept for the same node.
@@ -141,22 +109,17 @@ impl Credential {
     /// sign a fresh certificate for someone else's key and push out theirs.
     pub fn replaces(&self, held: &Self, source: Source, network: &NetworkId) -> bool {
         let same_signer = self.signer() == held.signer();
-        let from_network_key = matches!(
-            self,
-            Self::Chain(chain) if chain.member.body.issuer == *network.public_key()
-        );
+        let from_network_key = self.signer() == *network.public_key();
         match source {
             Source::Subject => !same_signer || self.supersedes(held),
             Source::Relayed => (same_signer || from_network_key) && self.supersedes(held),
         }
     }
 
-    /// Who signed it: the issuer's key for a chain, the CA's fingerprint for an SSH cert.
-    pub(crate) fn signer(&self) -> Signer {
-        match self {
-            Self::Chain(chain) => Signer::Key(chain.member.body.issuer),
-            Self::Ssh(cert) => Signer::Ca(cert.ca_fingerprint()),
-        }
+    /// The key that signed it: the network key or an issuer's.
+    pub(crate) fn signer(&self) -> PublicKey {
+        let Self::Chain(chain) = self;
+        chain.member.body.issuer
     }
 
     /// Issued later, or in the same second and sorts after it. Every node then keeps the
@@ -167,13 +130,6 @@ impl Credential {
             order => order == Ordering::Greater,
         }
     }
-}
-
-/// Who signed a credential.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum Signer {
-    Key(iroh::PublicKey),
-    Ca(String),
 }
 
 /// Where a credential came from.

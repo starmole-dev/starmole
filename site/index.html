@@ -126,7 +126,7 @@
     <li class="step">
       <span class="step-label">02 · Certificates</span>
       <h3>Membership is signed</h3>
-      <p>The network key, or an issuer it limits, signs each machine a certificate with its name, tags and groups. Invite with a one-time token, trust your SSH CA, or let people sign in at your identity provider.</p>
+      <p>The network key, or an issuer it limits, signs each machine a certificate with its name, tags and groups. Invite with a one-time token, or let people sign in with an SSH certificate or at your identity provider.</p>
     </li>
     <li class="step">
       <span class="step-label">03 · Rules</span>
@@ -195,7 +195,7 @@ joined network 9a41c7f2b0... as vega</pre>
         <dt>Transport</dt><dd>QUIC via iroh, with hole punching and relay fallback</dd>
         <dt>Encryption</dt><dd>TLS 1.3 bound to node keys, with the hybrid post-quantum key exchange X25519MLKEM768; peers without it are refused</dd>
         <dt>Identity</dt><dd>An Ed25519 key per machine; the public key is its address</dd>
-        <dt>Membership</dt><dd>Certificates signed by your network key or an issuer it limits, or OpenSSH certificates from your CA</dd>
+        <dt>Membership</dt><dd>Certificates signed by your network key or an issuer it limits</dd>
         <dt>Sign-in</dt><dd>An auth service with verifiers for SSH certificates, OpenID Connect (device flow) or a program of your own</dd>
         <dt>Authorization</dt><dd><code>[[allow]]</code> rules on each machine, matching names, tags, users and groups</dd>
         <dt>Revocation</dt><dd>Signed lists passed from machine to machine</dd>

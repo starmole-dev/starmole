@@ -15,7 +15,6 @@ use url::Url;
 use crate::cert::Chain;
 use crate::congestion::Congestion;
 use crate::forward::{ExposeRule, LocalForward, SocksListen};
-use crate::sshcert::SshCa;
 use crate::{EndpointId, keyfile, network::NetworkId};
 
 /// The config directory of a daemon running as root.
@@ -95,11 +94,6 @@ impl ConfigDir {
     /// This node's certificate chain, as installed by `starmole cert install`.
     pub fn cert_file(&self) -> PathBuf {
         self.path.join("cert")
-    }
-
-    /// An OpenSSH certificate for this node's key, used when there's no `cert`.
-    pub fn ssh_cert_file(&self) -> PathBuf {
-        self.path.join("ssh.cert")
     }
 
     pub fn network_key(&self) -> PathBuf {
@@ -369,10 +363,6 @@ pub struct NetworkConfig {
     pub firewall: bool,
     /// The node that renews this node's certificate. `starmole join` sets it.
     pub issuer: Option<EndpointId>,
-    /// SSH certificate authorities whose user certificates for a node's key count as
-    /// membership, as OpenSSH public key lines.
-    #[serde(default)]
-    pub ssh_ca: Vec<SshCa>,
 }
 
 impl Default for NetworkConfig {
@@ -384,7 +374,6 @@ impl Default for NetworkConfig {
             port: None,
             firewall: true,
             issuer: None,
-            ssh_ca: Vec::new(),
         }
     }
 }
@@ -528,7 +517,7 @@ pub struct DaemonConfig {
 #[serde(deny_unknown_fields)]
 pub struct CredentialConfig {
     /// A command `starmole login` runs with this node's key as an OpenSSH public key on stdin,
-    /// printing a credential `starmole cert install` takes.
+    /// printing the proof for the auth service, or without one a certificate to install.
     pub helper: Option<String>,
     /// Whether the daemon runs the helper and signs in by itself, when it has no
     /// certificate and before the one it got that way runs out. For machines nobody signs
@@ -814,15 +803,12 @@ impl AllowRule {
 }
 
 /// Matches certificate claims: `tag:server`, `group:ops`, `user:alice@corp`,
-/// `name:laptop`, `principal:deploy` (from an SSH certificate), `node:<id>`, or `member` for
-/// anyone with a certificate this node accepts.
+/// `name:laptop`, `node:<id>`, or `member` for anyone with a certificate this node accepts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selector {
     Tag(String),
     Group(String),
     User(String),
-    /// A principal in an SSH certificate.
-    Principal(String),
     Name(String),
     Node(EndpointId),
     /// Any member: a peer with a certificate this node accepts.
@@ -846,7 +832,6 @@ impl FromStr for Selector {
             "group" => Self::Group(value),
             "user" => Self::User(value),
             "name" => Self::Name(value),
-            "principal" => Self::Principal(value),
             "node" => Self::Node(
                 value
                     .parse()
@@ -854,7 +839,7 @@ impl FromStr for Selector {
             ),
             other => {
                 return Err(format!(
-                    "selector {s:?}: unknown kind {other:?} (use tag, group, user, name, principal, node, or member alone)"
+                    "selector {s:?}: unknown kind {other:?} (use tag, group, user, name, node, or member alone)"
                 ));
             }
         })
@@ -867,7 +852,6 @@ impl fmt::Display for Selector {
             Self::Tag(v) => write!(f, "tag:{v}"),
             Self::Group(v) => write!(f, "group:{v}"),
             Self::User(v) => write!(f, "user:{v}"),
-            Self::Principal(v) => write!(f, "principal:{v}"),
             Self::Name(v) => write!(f, "name:{v}"),
             Self::Node(id) => write!(f, "node:{id}"),
             Self::Member => f.write_str("member"),
@@ -986,7 +970,7 @@ mod tests {
         let n = node();
         let c = Config::parse(&format!(
             "[network]\nid = \"{}\"\n\n\
-             [[allow]]\nfrom = [\"tag:server\", \"group:ops\", \"user:alice@corp\", \"name:laptop\", \"principal:deploy\", \"node:{n}\"]\ncaps = [\"shell\", \"exec\"]\n",
+             [[allow]]\nfrom = [\"tag:server\", \"group:ops\", \"user:alice@corp\", \"name:laptop\", \"node:{n}\"]\ncaps = [\"shell\", \"exec\"]\n",
             node()
         ))
         .unwrap();
@@ -998,7 +982,6 @@ mod tests {
                 Selector::Group("ops".into()),
                 Selector::User("alice@corp".into()),
                 Selector::Name("laptop".into()),
-                Selector::Principal("deploy".into()),
                 Selector::Node(n),
             ]
         );
@@ -1032,13 +1015,11 @@ mod tests {
     }
 
     #[test]
-    fn ssh_cas_parse_and_must_be_keys() {
-        let ca = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILUqS+QUzXBluRRYUEY4cLEoyhVxJlIRvZCEvrNw5B9F vault";
-        let c = Config::parse(&format!("[network]\nssh_ca = [\"{ca}\"]\n")).unwrap();
-        assert_eq!(c.network.ssh_ca.len(), 1);
-        assert_eq!(c.network.ssh_ca[0].to_string(), ca);
-        let err = Config::parse("[network]\nssh_ca = [\"ssh-ed25519 nope\"]\n").unwrap_err();
-        assert!(format!("{err:#}").contains("OpenSSH public key"), "{err:#}");
+    fn ssh_cas_and_principals_are_refused_since_they_count_for_nothing() {
+        let err = Config::parse("[network]\nssh_ca = [\"ssh-ed25519 AAAA\"]\n").unwrap_err();
+        assert!(format!("{err:#}").contains("ssh_ca"), "{err:#}");
+        let err = "principal:dev".parse::<Selector>().unwrap_err();
+        assert!(err.contains("principal"), "{err}");
     }
 
     #[test]
@@ -1707,14 +1688,7 @@ mod tests {
 
     #[test]
     fn selectors_and_caps_print_as_written() {
-        for text in [
-            "tag:a",
-            "group:b",
-            "user:c@d",
-            "principal:e",
-            "name:f",
-            "member",
-        ] {
+        for text in ["tag:a", "group:b", "user:c@d", "name:f", "member"] {
             assert_eq!(text.parse::<Selector>().unwrap().to_string(), text);
         }
         for text in [

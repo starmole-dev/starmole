@@ -57,7 +57,6 @@ impl Bad {
         let trust = Trust {
             network: &network,
             revocations: &Revocations::new(network),
-            ssh_cas: &[],
         };
         let credential = Credential::Chain(chain);
         cache

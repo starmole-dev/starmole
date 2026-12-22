@@ -300,7 +300,7 @@ enum AuthCommand {
         /// Node name or id
         node: String,
     },
-    /// Require sign-in at an auth service for users, groups and principals to count
+    /// Require sign-in at an auth service for users and groups to count
     Require {
         /// From this date (2026-12-01, local midnight) or time (2026-12-01T09:00:00+01:00);
         /// right away if left out
@@ -330,8 +330,8 @@ enum PeerCommand {
 enum AllowCommand {
     /// Add a rule and reload the daemon
     Add {
-        /// Who: tag:admin, group:ops, user:alice, name:laptop, principal:deploy, node:<id>, or
-        /// member for anyone with a certificate
+        /// Who: tag:admin, group:ops, user:alice, name:laptop, node:<id>, or member for
+        /// anyone with a certificate
         #[arg(long, value_delimiter = ',', required = true)]
         from: Vec<String>,
         /// What they may do: shell, exec, forward, tun, service:<name>
@@ -426,7 +426,7 @@ async fn cli() -> Result<()> {
             let node = this_node(&dir, &socket).await?.id;
             println!(
                 "{}",
-                starmole_core::sshcert::openssh_public_key(&node, "starmole")
+                starmole_core::sshkey::openssh_public_key(&node, "starmole")
             );
             Ok(())
         }

@@ -46,8 +46,8 @@ pub struct PolicyBody {
     pub needs_format: u32,
     #[serde(default)]
     pub auth: Vec<AuthService>,
-    /// Unix time from which people must sign in at an auth service for their user, groups and
-    /// principals to count. `None` when they needn't.
+    /// Unix time from which people must sign in at an auth service for their user and groups
+    /// to count. `None` when they needn't.
     #[serde(default)]
     pub require_sign_in: Option<u64>,
     /// Rules for the machines that take signed rules, in order.

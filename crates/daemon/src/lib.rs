@@ -31,7 +31,7 @@ use iroh::endpoint::{
 use iroh::protocol::{DynProtocolHandler, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use starmole_core::addr::overlay_addr;
-use starmole_core::cert::{self, CertError, Chain, Claims, Member, Revocations};
+use starmole_core::cert::{self, Chain, Claims, Member, Revocations};
 use starmole_core::config::{AddressLookup, ExchangeConfig};
 pub use starmole_core::config::{Config, ConfigDir};
 use starmole_core::congestion::Congestion;
@@ -49,7 +49,6 @@ use starmole_core::policy::{AllowlistPolicy, CertCache, CertPolicy, Policy};
 use starmole_core::portmap::{self, PortMap};
 use starmole_core::public_addrs;
 use starmole_core::reach::{self, Reach};
-use starmole_core::sshcert::{SshCa, SshCert};
 use starmole_core::{endpoint, keyfile, limits};
 use starmole_proto_fwd::ForwardServer;
 use starmole_proto_shell::account::Account;
@@ -180,29 +179,6 @@ fn guarded<P: ProtocolHandler>(
     policy: &Arc<dyn Policy>,
 ) -> Box<dyn DynProtocolHandler> {
     Box::new(Guarded::new(handler, policy.clone()))
-}
-
-/// This node's credential: its certificate chain, or else an SSH certificate for its key.
-fn own_credential(
-    dir: &ConfigDir,
-    me: &EndpointId,
-    network: Option<NetworkId>,
-) -> Option<Credential> {
-    own_chain(dir, me, network)
-        .map(Credential::Chain)
-        .or_else(|| own_ssh_cert(dir, me).map(Credential::Ssh))
-}
-
-fn own_ssh_cert(dir: &ConfigDir, me: &EndpointId) -> Option<SshCert> {
-    let path = dir.ssh_cert_file();
-    let text = std::fs::read_to_string(&path).ok()?;
-    SshCert::from_openssh(&text)
-        .and_then(|cert| match cert.subject() {
-            Some(subject) if subject == *me => Ok(cert),
-            _ => Err(CertError::WrongSubject),
-        })
-        .inspect_err(|e| tracing::warn!("ignoring {}: {e}", path.display()))
-        .ok()
 }
 
 /// This node's certificate chain from `cert` in the config directory, if there is one
@@ -452,8 +428,7 @@ impl Builder {
         let membership = Membership::new(endpoint.clone(), certs, Some(dir.known_peers()));
         membership.configure(
             config.network.id,
-            own_credential(&dir, &endpoint.id(), config.network.id),
-            config.network.ssh_ca.clone(),
+            own_chain(&dir, &endpoint.id(), config.network.id).map(Credential::Chain),
         );
         membership.set_issuer(config.first_contact());
         membership.set_follow(config.policy.follow);
@@ -724,17 +699,11 @@ fn watch_certs(inner: Weak<Inner>, mut changes: tokio::sync::watch::Receiver<u64
 /// How often `config.toml` and the certificates are checked for changes.
 const CONFIG_POLL: Duration = Duration::from_secs(2);
 
-/// Takes up changes to `config.toml`, `cert`, `ssh.cert` and `issuer.cert`. See
-/// [`Inner::refresh`].
+/// Takes up changes to `config.toml`, `cert` and `issuer.cert`. See [`Inner::refresh`].
 fn watch_config(inner: Weak<Inner>) -> Task {
     Task(tokio::spawn(async move {
         let stamp = |dir: &ConfigDir| {
-            let files = [
-                dir.config_file(),
-                dir.cert_file(),
-                dir.ssh_cert_file(),
-                dir.issuer_cert(),
-            ];
+            let files = [dir.config_file(), dir.cert_file(), dir.issuer_cert()];
             files.map(|path| {
                 // The inode too: in the Nix store every file is from 1970.
                 let meta = std::fs::metadata(path).ok()?;
@@ -1071,11 +1040,11 @@ impl Inner {
             Err(e) => e,
         };
         tracing::warn!("keeping the config as it was, config.toml can't be used: {error:#}");
-        let (network, ssh_cas) = {
+        let network = {
             let config = self.config.read().expect("config lock poisoned");
-            (config.network.id, config.network.ssh_ca.clone())
+            config.network.id
         };
-        self.use_certificate(network, ssh_cas);
+        self.use_certificate(network);
         self.use_issuer_cert(network);
         self.certs_changed();
         if self.tun.is_up() {
@@ -1092,9 +1061,9 @@ impl Inner {
     }
 
     /// Reads this node's certificate again, for use in `network`.
-    fn use_certificate(&self, network: Option<NetworkId>, ssh_cas: Vec<SshCa>) {
-        let own = own_credential(&self.dir, &self.endpoint.id(), network);
-        if self.membership.configure(network, own, ssh_cas) {
+    fn use_certificate(&self, network: Option<NetworkId>) {
+        let own = own_chain(&self.dir, &self.endpoint.id(), network).map(Credential::Chain);
+        if self.membership.configure(network, own) {
             self.show_new_certificate();
         }
         self.cert_changed.notify_one();
@@ -1121,7 +1090,7 @@ impl Inner {
             endpoint::update_static_addrs(lookup, &old, &config);
         }
         self.policy.set(&config);
-        self.use_certificate(config.network.id, config.network.ssh_ca.clone());
+        self.use_certificate(config.network.id);
         self.membership.set_issuer(config.first_contact());
         self.membership.set_follow(config.policy.follow);
         self.membership.set_signed_rules(config.policy.signed_rules);
@@ -1158,12 +1127,10 @@ impl Inner {
 
     /// The claims in this node's own certificate.
     pub(crate) fn own_member(&self) -> Option<Member> {
-        match self.membership.own()?.1 {
-            Credential::Chain(chain) => match chain.member.body.claims {
-                Claims::Member(member) => Some(member),
-                Claims::Issuer(_) => None,
-            },
-            Credential::Ssh(_) => None,
+        let Credential::Chain(chain) = self.membership.own()?.1;
+        match chain.member.body.claims {
+            Claims::Member(member) => Some(member),
+            Claims::Issuer(_) => None,
         }
     }
 
@@ -1727,11 +1694,8 @@ impl Inner {
     fn sign_in_due(&self, follow: bool) -> Option<u64> {
         let policy = self.membership.policy().filter(|_| follow)?;
         let from = policy.body().require_sign_in?;
-        let signed_in = match self.membership.own()?.1 {
-            Credential::Chain(chain) => policy.signed_in(&chain),
-            Credential::Ssh(_) => false,
-        };
-        (!signed_in).then_some(from)
+        let Credential::Chain(chain) = self.membership.own()?.1;
+        (!policy.signed_in(&chain)).then_some(from)
     }
 }
 

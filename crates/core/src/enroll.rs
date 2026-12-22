@@ -1314,9 +1314,7 @@ impl Service {
     /// as every new one goes to all the members, onto the disk and into the log.
     fn renewed_just_now(&self, node: EndpointId, network: NetworkId) -> Option<Chain> {
         let issuer = self.get().filter(|issuer| issuer.network == network)?;
-        let Credential::Chain(held) = self.membership.credential(&node)? else {
-            return None;
-        };
+        let Credential::Chain(held) = self.membership.credential(&node)?;
         let (body, now) = (&held.member.body, cert::now());
         let fresh = AGAIN_AFTER.min(held.ends().saturating_sub(body.not_before) / 4);
         (body.issuer == issuer.key.public() && now < body.not_before + fresh).then_some(held)
@@ -2775,7 +2773,7 @@ mod tests {
         let network = issuer.network();
         let server = bind().await;
         let membership = Membership::new(server.clone(), Arc::default(), None);
-        membership.configure(Some(network), None, vec![]);
+        membership.configure(Some(network), None);
         let service = Service::new(membership);
         service.set(Some(issuer));
 

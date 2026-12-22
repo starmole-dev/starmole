@@ -8,12 +8,15 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+base64 = "0.22"
 bytes = "1"
 libfuzzer-sys = "0.4"
+ssh-key = "=0.7.0-rc.12"
 starmole-core = { path = "../crates/core" }
 starmole-proto-fwd = { path = "../crates/proto-fwd" }
 starmole-proto-shell = { path = "../crates/proto-shell" }
 starmole-proto-tun = { path = "../crates/proto-tun" }
+starmole-verify-ssh = { path = "../crates/verify-ssh" }
 
 [lib]
 path = "src/lib.rs"

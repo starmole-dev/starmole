@@ -115,7 +115,7 @@ impl Inner {
     }
 
     fn own_certificate_warning(&self, now: u64) -> Option<String> {
-        let Some((_, credential)) = self.membership.own() else {
+        let Some((_, Credential::Chain(chain))) = self.membership.own() else {
             let saved = std::fs::read_to_string(self.dir.cert_file())
                 .ok()
                 .and_then(|text| Chain::from_text(&text).ok());
@@ -130,13 +130,9 @@ impl Inner {
         };
         let failed = self.renewal_error.lock().expect("renewal lock poisoned");
         let error = failed.as_ref()?;
-        let not_after = match &credential {
-            Credential::Chain(chain) => chain.ends(),
-            Credential::Ssh(ssh) => ssh.valid_before(),
-        };
         Some(format!(
             "this machine's certificate runs out in {} and getting a new one failed: {error}",
-            human(not_after.saturating_sub(now))
+            human(chain.ends().saturating_sub(now))
         ))
     }
 
@@ -205,12 +201,11 @@ impl Inner {
     /// How many machines, this one included, hold a certificate `node` issued: what stops
     /// working when `node` is revoked.
     pub(crate) fn issued_by(&self, node: EndpointId) -> usize {
-        let issued = |credential: &Credential| match credential {
-            Credential::Chain(chain) => chain
+        let issued = |Credential::Chain(chain): &Credential| {
+            chain
                 .issuer
                 .as_ref()
-                .is_some_and(|issuer| issuer.body.subject == node),
-            Credential::Ssh(_) => false,
+                .is_some_and(|issuer| issuer.body.subject == node)
         };
         let own = self.membership.own().is_some_and(|(_, own)| issued(&own));
         let others = self.policy.cache.credentials();

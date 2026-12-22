@@ -18,7 +18,6 @@ use starmole_core::exchange::{self, Hello};
 use starmole_core::install::{self, Installed};
 use starmole_core::network::NetworkId;
 use starmole_core::network_policy::NetworkPolicy;
-use starmole_core::sshcert::SshCert;
 use starmole_core::{EndpointId, SecretKey, keyfile};
 
 use crate::ThisNode;
@@ -182,8 +181,8 @@ pub struct InviteArgs {
 
 #[derive(Subcommand)]
 pub enum CertCommand {
-    /// Verify a certificate for this node and install it: from `starmole net sign`, an issuer
-    /// certificate, or an OpenSSH certificate for the key `starmole id --ssh` prints
+    /// Verify a certificate for this node and install it: from `starmole net sign`, or an
+    /// issuer certificate
     Install {
         /// The certificate text, or - for stdin
         cert: String,
@@ -624,7 +623,8 @@ pub async fn run(dir: &ConfigDir, socket: &Path, command: CertCommand) -> Result
     }
 }
 
-/// Runs `[credential] helper` and installs the credential it prints.
+/// Signs in with the proof `[credential] helper` prints, or installs what it prints when there's
+/// no auth service.
 pub async fn login(dir: &ConfigDir, socket: &Path, with: Option<String>) -> Result<()> {
     // Someone next to a system daemon may have no config of their own.
     let own = dir.load_config()?.credential;
@@ -731,7 +731,7 @@ impl Drop for EchoOff {
 async fn install_text(dir: &ConfigDir, socket: &Path, node: &ThisNode, text: &str) -> Result<()> {
     if node.local {
         let (installed, path) = install::install(dir, text, &node.id, node.network)?;
-        report(dir, &installed, &path);
+        report(&installed, &path);
         match ipc::request(socket, &Request::Refresh).await {
             Ok(Response::Done) => eprintln!("the running daemon has read it"),
             _ => eprintln!("a running daemon picks it up within a few seconds"),
@@ -743,7 +743,7 @@ async fn install_text(dir: &ConfigDir, socket: &Path, node: &ThisNode, text: &st
     };
     match ipc::request(socket, &request).await? {
         Response::Installed { path } => {
-            report(dir, &install::parse(text)?, Path::new(&path));
+            report(&install::parse(text)?, Path::new(&path));
             Ok(())
         }
         other => bail!("unexpected response: {other:?}"),
@@ -751,32 +751,20 @@ async fn install_text(dir: &ConfigDir, socket: &Path, node: &ThisNode, text: &st
 }
 
 /// Prints what was installed and where.
-fn report(dir: &ConfigDir, installed: &Installed, path: &Path) {
+fn report(installed: &Installed, path: &Path) {
     let description = match installed {
         Installed::Chain(chain) => describe(chain),
         Installed::Issuer(cert) => describe_issuer(cert),
-        Installed::Ssh(cert) => describe_ssh(cert),
     };
     print!("{description}");
     eprintln!("installed {}", path.display());
-    if matches!(installed, Installed::Ssh(_)) && dir.cert_file().exists() {
-        eprintln!(
-            "note: {} is used instead while it's valid",
-            dir.cert_file().display()
-        );
-    }
 }
 
 fn show(dir: &ConfigDir, text: Option<&str>) -> Result<()> {
     let text = match text {
         Some(text) => read_arg(text)?,
         None => {
-            let (path, ssh_path) = (dir.cert_file(), dir.ssh_cert_file());
-            let path = if !path.exists() && ssh_path.exists() {
-                ssh_path
-            } else {
-                path
-            };
+            let path = dir.cert_file();
             std::fs::read_to_string(&path).with_context(|| {
                 format!(
                     "no certificate at {}; see `starmole cert install`",
@@ -785,9 +773,6 @@ fn show(dir: &ConfigDir, text: Option<&str>) -> Result<()> {
             })?
         }
     };
-    if SshCert::looks_like(&text) {
-        return show_ssh(dir, &text);
-    }
     if cert::is_issuer_text(&text) {
         print!("{}", describe_issuer(&Cert::from_issuer_text(&text)?));
         return Ok(());
@@ -803,35 +788,6 @@ fn show(dir: &ConfigDir, text: Option<&str>) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn show_ssh(dir: &ConfigDir, text: &str) -> Result<()> {
-    let cert = SshCert::from_openssh(text)?;
-    print!("{}", describe_ssh(&cert));
-    if let Ok(key) = super::load_identity(dir) {
-        let state = match (
-            cert.subject() == Some(key.public()),
-            cert.valid_before() > cert::now(),
-        ) {
-            (false, _) => "for another node",
-            (true, false) => "expired",
-            (true, true) => "for this node",
-        };
-        println!("{:<10} {state}", "key");
-    }
-    Ok(())
-}
-
-fn describe_ssh(cert: &SshCert) -> String {
-    [
-        ("ssh cert", cert.key_id().to_string()),
-        ("principals", cert.principals().join(", ")),
-        ("signed by", cert.ca_fingerprint()),
-        ("expires", expiry(cert.valid_before())),
-    ]
-    .iter()
-    .map(|(label, value)| format!("{label:<10} {value}\n"))
-    .collect()
 }
 
 /// `-` reads stdin; anything else is the text itself.
