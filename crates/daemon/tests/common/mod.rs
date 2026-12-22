@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
@@ -211,6 +212,16 @@ pub async fn start(net: &Net, cert: Option<&dyn Fn(&SecretKey) -> Chain>, extra:
         ..Setup::default()
     })
     .await
+}
+
+/// A free port on loopback, never the same one twice. It's below the ones the system picks
+/// for others, so no other test gets it before it's used.
+pub fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(20_000);
+    std::iter::repeat_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
+        .take(10_000)
+        .find(|port| std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok())
+        .expect("a free port")
 }
 
 /// Lets `a` dial `b` over loopback without address lookup.

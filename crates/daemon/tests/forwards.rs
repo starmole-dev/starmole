@@ -1,8 +1,11 @@
 //! Forwards and SOCKS proxies configured in `config.toml`, run by the daemon.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use common::free_port;
 use iroh::SecretKey;
 use iroh::address_lookup::MemoryLookup;
 use starmole::ipc::{self, ForwardStatus, Request, Response};
@@ -69,15 +72,6 @@ async fn target_server() -> SocketAddr {
     addr
 }
 
-async fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 async fn exchange(mut tcp: TcpStream, msg: &[u8]) -> Vec<u8> {
     tcp.write_all(msg).await.unwrap();
     tcp.shutdown().await.unwrap();
@@ -125,7 +119,7 @@ fn a_config(b_key: &SecretKey, extra: &str) -> String {
 #[tokio::test]
 async fn configured_forward_reaches_target_behind_peer() {
     let target = target_server().await;
-    let port = free_port().await;
+    let port = free_port();
     let p = Pair::new(
         &[target],
         &format!("forward = [\"{port}:127.0.0.1:{}\"]", target.port()),
@@ -145,7 +139,7 @@ async fn configured_forward_reaches_target_behind_peer() {
 #[tokio::test]
 async fn configured_socks_proxy() {
     let target = target_server().await;
-    let port = free_port().await;
+    let port = free_port();
     let _p = Pair::new(&[target], &format!("socks = \"{port}\"")).await;
 
     let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -168,7 +162,7 @@ async fn configured_socks_proxy() {
 #[tokio::test]
 async fn denied_destination_closes_the_local_connection() {
     let target = target_server().await;
-    let port = free_port().await;
+    let port = free_port();
     // B exposes nothing.
     let _p = Pair::new(
         &[],
@@ -202,7 +196,7 @@ async fn busy_port_shows_in_status_and_is_retried() {
 #[tokio::test]
 async fn reload_retargets_adds_and_removes_forwards() {
     let (first, second) = (target_server().await, target_server().await);
-    let (port, other_port) = (free_port().await, free_port().await);
+    let (port, other_port) = (free_port(), free_port());
     let p = Pair::new(
         &[first, second],
         &format!("forward = [\"{port}:127.0.0.1:{}\"]", first.port()),
@@ -237,7 +231,7 @@ async fn reload_retargets_adds_and_removes_forwards() {
 #[tokio::test]
 async fn edited_config_applies_without_a_reload() {
     let target = target_server().await;
-    let port = free_port().await;
+    let port = free_port();
     let p = Pair::new(&[target], "").await;
     let config = p.a.dir.path().join("config.toml");
 

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Net, Node, echo_server, introduce, reload, start};
+use common::{Net, Node, echo_server, free_port, introduce, reload, start};
 use starmole::ipc::{self, Request, Response};
 use starmole::services;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -213,11 +213,7 @@ async fn control_planes(names: &[(&'static str, &str)]) -> (Vec<Node>, Node, std
         .await;
         planes.push(plane);
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let laptop = start(
         &net,
         Some(&|k| net.sign_named(k, "laptop", &["laptop"], 3_600)),
@@ -291,11 +287,7 @@ async fn an_open_service_reaches_a_peer_entry_by_its_node() {
     let app = says("vega").await;
     let vega = start(&net, None, "").await;
     let laptop = start(&net, None, "").await;
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let entry = |name: &str, node: &Node, caps: &str| {
         format!(
             "[[peer]]\nname = \"{name}\"\nnode = \"{}\"\ncaps = [{caps}]\n",
