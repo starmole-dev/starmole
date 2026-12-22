@@ -1134,7 +1134,7 @@ talk to each other when they're from the same side of this release. Machines on 
 reach each other, but a revocation or a new machine can take minutes to get around until all of
 them are on 0.3.1.
 
-After 0.3.5, a machine no longer takes SSH certificates by itself: `[network] ssh_ca` and
+Since 0.4.0, a machine no longer takes SSH certificates by itself: `[network] ssh_ca` and
 `principal:` rules are gone, and the daemon won't start with either in `config.toml`. If you use
 them, set up an [auth service](#with-an-ssh-certificate-authority) that takes `ssh`, let people
 sign in there, change the rules to `user:` or `group:`, and take both out of every config. Then
