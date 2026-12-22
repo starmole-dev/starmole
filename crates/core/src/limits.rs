@@ -27,6 +27,9 @@ const STREAM_ROOM: u32 = 4 * 1024 * 1024;
 const DIALED_WINDOW: VarInt = VarInt::from_u32(256 * 1024 * 1024);
 /// The same for all the connections a member opened here, together.
 const MEMBER_BUDGET: u32 = 256 * 1024 * 1024;
+/// What this machine may have sent on a connection that somebody else opened without the other
+/// side saying it arrived. As much as one stream.
+const UNCONFIRMED: u64 = STREAM_ROOM as u64;
 /// Connections a member may have open here. It needs one per protocol, and a few more while
 /// old ones that lost their network run out.
 pub const MEMBER_CONNECTIONS: usize = 32;
@@ -59,6 +62,7 @@ pub fn only_mine(config: QuicTransportConfigBuilder) -> QuicTransportConfigBuild
 pub fn stranger() -> QuicTransportConfigBuilder {
     dialed()
         .receive_window(STRANGER_ROOM.into())
+        .send_window(UNCONFIRMED)
         .max_concurrent_bidi_streams(1u32.into())
         .max_concurrent_uni_streams(0u32.into())
 }

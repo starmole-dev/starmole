@@ -13,8 +13,9 @@ use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use serde::{Deserialize, Serialize};
 use starmole_core::config::{Service, ServiceAddr};
-use starmole_core::framing::{read_frame, write_frame};
+use starmole_core::framing::{read_frame, read_frame_within, write_frame};
 use starmole_core::identity::Identity;
+use starmole_core::limits::STRANGER_FRAME;
 use starmole_core::policy::{self, Capability, Policy};
 use starmole_core::{audit, cert};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -79,10 +80,13 @@ impl ServiceServer {
         peer: EndpointId,
         mut stream: impl AsyncRead + AsyncWrite + Unpin,
     ) -> Result<()> {
-        let request: Request = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut stream))
-            .await
-            .context("timed out waiting for a service request")??
-            .context("stream closed before a service request")?;
+        let request: Request = tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            read_frame_within(&mut stream, STRANGER_FRAME),
+        )
+        .await
+        .context("timed out waiting for a service request")??
+        .context("stream closed before a service request")?;
         let name = match request {
             Request::List => {
                 let names = self.offered(&peer);

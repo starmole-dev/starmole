@@ -336,6 +336,21 @@ impl Chain {
         revocations: &Revocations,
     ) -> Result<&Member, CertError> {
         let member_cert = &self.member;
+        let root = network.public_key();
+        // Who signed comes before the signatures, since anyone can sign with a key of their own
+        // and checking that costs time.
+        if member_cert.body.network != *network {
+            return Err(CertError::WrongNetwork);
+        }
+        let trusted = match &self.issuer {
+            None => member_cert.body.issuer == *root,
+            Some(issuer) => {
+                issuer.body.issuer == *root && issuer.body.subject == member_cert.body.issuer
+            }
+        };
+        if !trusted {
+            return Err(CertError::UntrustedIssuer);
+        }
         member_cert.check(network, now)?;
         let Claims::Member(member) = &member_cert.body.claims else {
             return Err(CertError::NotAMember);
@@ -345,23 +360,13 @@ impl Chain {
         }
         revocations.check(member_cert)?;
 
-        let root = network.public_key();
-        match &self.issuer {
-            None if member_cert.body.issuer == *root => {}
-            None => return Err(CertError::UntrustedIssuer),
-            Some(issuer_cert) => {
-                issuer_cert.check(network, now)?;
-                let Claims::Issuer(limits) = &issuer_cert.body.claims else {
-                    return Err(CertError::NotAnIssuer);
-                };
-                if issuer_cert.body.issuer != *root
-                    || issuer_cert.body.subject != member_cert.body.issuer
-                {
-                    return Err(CertError::UntrustedIssuer);
-                }
-                revocations.check(issuer_cert)?;
-                limits.allow(member_cert, member)?;
-            }
+        if let Some(issuer_cert) = &self.issuer {
+            issuer_cert.check(network, now)?;
+            let Claims::Issuer(limits) = &issuer_cert.body.claims else {
+                return Err(CertError::NotAnIssuer);
+            };
+            revocations.check(issuer_cert)?;
+            limits.allow(member_cert, member)?;
         }
         Ok(member)
     }
@@ -757,6 +762,14 @@ mod tests {
             issuer: None,
         };
         assert_eq!(verify(&chain, &net, &node), Err(CertError::UntrustedIssuer));
+
+        // Known before its signature is checked, which would cost time.
+        let mut unsigned = chain;
+        unsigned.member.body.not_after += 1;
+        assert_eq!(
+            verify(&unsigned, &net, &node),
+            Err(CertError::UntrustedIssuer)
+        );
     }
 
     #[test]

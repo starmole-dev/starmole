@@ -220,6 +220,10 @@ async fn call(
     Ok(chain)
 }
 
+/// How long a machine that renews over and over gets the same certificate, or a quarter of its
+/// lifetime if that's shorter.
+const AGAIN_AFTER: u64 = 60;
+
 /// Starts an issuer state file with [`State::many`] in it. Read as the start of an older
 /// file, it's a count of billions of invites, so no older file starts this way.
 const STATE_V2: [u8; 5] = [0xff, 0xff, 0xff, 0xff, 2];
@@ -1289,6 +1293,18 @@ impl Service {
         Ok(())
     }
 
+    /// The certificate this issuer gave `node` moments ago. One that asks again gets the same,
+    /// as every new one goes to all the members, onto the disk and into the log.
+    fn renewed_just_now(&self, node: EndpointId, network: NetworkId) -> Option<Chain> {
+        let issuer = self.get().filter(|issuer| issuer.network == network)?;
+        let Credential::Chain(held) = self.membership.credential(&node)? else {
+            return None;
+        };
+        let (body, now) = (&held.member.body, cert::now());
+        let fresh = AGAIN_AFTER.min(held.ends().saturating_sub(body.not_before) / 4);
+        (body.issuer == issuer.key.public() && now < body.not_before + fresh).then_some(held)
+    }
+
     fn publish(&self, issuer: &Issuer) {
         if let Some(list) = issuer.revocations()
             && let Err(e) = self.membership.update_revocations(list)
@@ -1308,6 +1324,14 @@ impl Service {
         let request: Request = read_frame_or::<_, _, OlderRequest>(&mut recv, STRANGER_FRAME)
             .await?
             .context("peer closed without a request")?;
+        if let Request::Renew { network, .. } = &request
+            && let Some(chain) = self.renewed_just_now(node, *network)
+        {
+            write_frame(&mut send, &Reply::Enrolled(Box::new(chain))).await?;
+            send.finish()?;
+            send.stopped().await?;
+            return Ok(());
+        }
         let result = match self.get() {
             Some(issuer) => {
                 let members = self.membership.identities();
@@ -2755,8 +2779,21 @@ mod tests {
         let lookup = iroh::address_lookup::MemoryLookup::new();
         lookup.add_endpoint_info(loopback_addr(&server));
         client.address_lookup().unwrap().add(lookup);
-        let renewed = renew(&client, server.id(), network, chain).await.unwrap();
+        let renewed = renew(&client, server.id(), network, chain.clone())
+            .await
+            .unwrap();
         assert_eq!(renewed.member.body.subject, client.id());
+        // Asking again right away gives the same one, whichever it shows.
+        for held in [&chain, &renewed] {
+            let again = renew(&client, server.id(), network, held.clone());
+            assert_eq!(again.await.unwrap(), renewed);
+        }
+        let other = bind().await;
+        let lookup = iroh::address_lookup::MemoryLookup::new();
+        lookup.add_endpoint_info(loopback_addr(&server));
+        other.address_lookup().unwrap().add(lookup);
+        let err = renew(&other, server.id(), network, renewed).await;
+        assert!(err.is_err(), "somebody else's certificate");
 
         let err = join(&client, &invite).await.unwrap_err();
         assert!(format!("{err:#}").contains("refused"), "{err:#}");

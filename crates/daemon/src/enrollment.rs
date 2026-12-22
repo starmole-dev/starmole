@@ -269,7 +269,7 @@ impl Inner {
             }
             (Some((_, Credential::Ssh(ssh))), Some(helper)) => {
                 let (after, before) = (ssh.valid_after(), ssh.valid_before());
-                (after + before.saturating_sub(after) * 2 / 3, helper)
+                (after + before.saturating_sub(after) / 3 * 2, helper)
             }
             (None, Some(helper)) => {
                 let wait = self.wait_for_the_clock().await;

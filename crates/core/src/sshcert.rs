@@ -156,8 +156,14 @@ impl SshCert {
         if now >= cert.valid_before() {
             return Err(CertError::Expired);
         }
+        // Who signed comes before the signature, since anyone can sign with a key of their own
+        // and checking that costs time.
+        let signer = cert.signature_key().fingerprint(HashAlg::Sha256);
+        if !cas.iter().any(|ca| *ca.fingerprint() == signer) {
+            return Err(CertError::UntrustedSshCa);
+        }
         cert.validate_at(now, cas.iter().map(SshCa::fingerprint))
-            .map_err(|_| CertError::UntrustedSshCa)?;
+            .map_err(|_| CertError::BadSignature)?;
         if let Some(option) = cert.critical_options().keys().next() {
             return Err(CertError::UnsupportedSshOption(option.clone()));
         }
@@ -266,6 +272,22 @@ mod tests {
         }
     }
 
+    /// `cert` with its signature changed.
+    fn tampered(cert: &SshCert) -> SshCert {
+        let line = cert.to_openssh();
+        let (kind, data) = line.split_once(' ').unwrap();
+        let data = data.split(' ').next().unwrap();
+        // The signature is the last 64 bytes, so this is well inside it.
+        let at = data.len() - 70;
+        let other = if data.as_bytes()[at] == b'A' {
+            "B"
+        } else {
+            "A"
+        };
+        let data = format!("{}{other}{}", &data[..at], &data[at + 1..]);
+        SshCert::from_openssh(&format!("{kind} {data}")).unwrap()
+    }
+
     #[test]
     fn refuses_what_it_should() {
         let ((key, ca), (_, other_ca), node) = (ca(1), ca(2), node());
@@ -280,6 +302,16 @@ mod tests {
             Err(CertError::UntrustedSshCa)
         );
         assert_eq!(cert.verify(&node, NOW, &[]), Err(CertError::UntrustedSshCa));
+
+        let made_up = tampered(&cert);
+        assert_eq!(
+            made_up.verify(&node, NOW, trusted),
+            Err(CertError::BadSignature)
+        );
+        assert_eq!(
+            made_up.verify(&node, NOW, &[]),
+            Err(CertError::UntrustedSshCa)
+        );
         assert_eq!(
             cert.verify(&node, NOW + 3_600, trusted),
             Err(CertError::Expired)

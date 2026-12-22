@@ -189,7 +189,7 @@ async fn send_chunks<T: Serialize>(
 /// more than [`MAX_CREDENTIALS`] items.
 async fn recv_chunks<T: DeserializeOwned>(
     recv: &mut RecvStream,
-    mut take: impl FnMut(Vec<T>),
+    mut take: impl FnMut(Vec<T>) -> Result<()>,
 ) -> Result<()> {
     let mut total = 0;
     loop {
@@ -203,8 +203,18 @@ async fn recv_chunks<T: DeserializeOwned>(
         if total > MAX_CREDENTIALS {
             bail!("peer sent more than {MAX_CREDENTIALS} credentials");
         }
-        take(chunk);
+        take(chunk)?;
     }
+}
+
+async fn recv_fingerprints(recv: &mut RecvStream) -> Result<HashSet<Fingerprint>> {
+    let mut all = HashSet::new();
+    recv_chunks(recv, |chunk: Vec<Fingerprint>| {
+        all.extend(chunk);
+        Ok(())
+    })
+    .await?;
+    Ok(all)
 }
 
 /// Opens a sync.
@@ -380,7 +390,7 @@ impl Membership {
         if fresh {
             self.0.certs.clear();
             if let Some((known, usable)) = self.load() {
-                self.merge(known, None);
+                let _ = self.merge(known, None);
                 self.restore_usable(usable);
             }
         }
@@ -477,6 +487,11 @@ impl Membership {
     /// Machines with a valid certificate, this one included, and what it says about them.
     pub fn identities(&self) -> Vec<(EndpointId, Identity)> {
         self.0.certs.members_and_own(cert::now())
+    }
+
+    /// The credential this node holds for `peer`, another machine.
+    pub(crate) fn credential(&self, peer: &EndpointId) -> Option<Credential> {
+        self.0.certs.credential(peer)
     }
 
     /// The newest revocation list this node has.
@@ -680,11 +695,9 @@ impl Membership {
             let head: Head = read_frame(&mut recv)
                 .await?
                 .context("peer closed without replying")?;
-            self.take(peer, ours.network, Some(head), Vec::new());
-            let mut theirs = HashSet::new();
-            recv_chunks(&mut recv, |chunk: Vec<Fingerprint>| theirs.extend(chunk)).await?;
-            let take = |chunk| self.take(peer, ours.network, None, chunk);
-            recv_chunks(&mut recv, take).await?;
+            self.take(peer, ours.network, Some(head), Vec::new())?;
+            let theirs = recv_fingerprints(&mut recv).await?;
+            self.recv_credentials(&mut recv, peer, ours.network).await?;
             send_chunks(&mut send, ours.missing_from(&theirs)).await?;
             send.finish()?;
             send.stopped().await?;
@@ -697,6 +710,24 @@ impl Membership {
         synced
     }
 
+    /// Takes the credentials `peer` sends in a sync, one for each machine at most.
+    async fn recv_credentials(
+        &self,
+        recv: &mut RecvStream,
+        peer: EndpointId,
+        network: NetworkId,
+    ) -> Result<()> {
+        let mut seen = HashSet::new();
+        recv_chunks(recv, |chunk: Vec<Credential>| {
+            let mut subjects = chunk.iter().filter_map(Credential::subject);
+            if !subjects.all(|subject| seen.insert(subject)) {
+                bail!("peer sent two certificates for one machine");
+            }
+            self.take(peer, network, None, chunk)
+        })
+        .await
+    }
+
     /// Takes what `peer` sent in a sync: its revocation list and policy, or credentials.
     fn take(
         &self,
@@ -704,7 +735,7 @@ impl Membership {
         network: NetworkId,
         head: Option<Head>,
         credentials: Vec<Credential>,
-    ) {
+    ) -> Result<()> {
         let (revocations, policy) = head.map_or((None, None), |h| (h.revocations, h.policy));
         let known = Known {
             network,
@@ -712,7 +743,8 @@ impl Membership {
             revocations,
             policy,
         };
-        self.merge(known, Some(peer));
+        self.merge(known, Some(peer))
+            .context("peer passed on a certificate it can't have checked")
     }
 
     /// Syncs with a few members now, before the network key signs a new revocation list or
@@ -806,13 +838,17 @@ impl Membership {
     /// Takes the revocation list and credentials from `known`, keeping whichever credential
     /// per node was issued last. Credentials that don't verify are skipped. The one for
     /// `from`, the peer it came from, is that machine's own choice.
-    fn merge(&self, known: Known, from: Option<EndpointId>) {
+    ///
+    /// Stops and fails at a bad signature from a peer. Peers check those before they pass a
+    /// certificate on, so it's making them up, and each costs time to check.
+    fn merge(&self, known: Known, from: Option<EndpointId>) -> Result<(), CertError> {
         let me = self.0.endpoint.id();
         let before = self.certs_version();
+        let mut made_up = false;
         let (revoked, new_policy, new_own) = {
             let mut state = self.0.state.write().expect("membership lock poisoned");
             let Some(state) = state.as_mut().filter(|s| s.network == known.network) else {
-                return;
+                return Ok(());
             };
             let new_policy = known.policy.is_some_and(|policy| {
                 state.take_policy(policy).unwrap_or_else(|e| {
@@ -837,10 +873,14 @@ impl Membership {
                         } else {
                             Source::Relayed
                         };
-                        let _ = self
+                        let taken = self
                             .0
                             .certs
                             .insert(credential, source, &trust, &subject, now);
+                        if from.is_some() && matches!(taken, Err(CertError::BadSignature)) {
+                            made_up = true;
+                            break;
+                        }
                     }
                     Some(_) => {
                         let held = own.as_ref().or(state.own.as_ref());
@@ -877,6 +917,10 @@ impl Membership {
         if revoked || new_policy || learned {
             self.sync_soon();
         }
+        if made_up {
+            return Err(CertError::BadSignature);
+        }
+        Ok(())
     }
 
     /// Goes back to acting on the policy saved as the one in use, when the newest one known
@@ -1038,10 +1082,11 @@ impl Membership {
     async fn serve_sync(&self, conn: &Connection) -> Result<()> {
         let peer = conn.remote_id();
         let (mut send, mut recv) = conn.accept_bi().await?;
-        let offer: Offer = tokio::time::timeout(TIMEOUT, read_frame(&mut recv))
-            .await
-            .context("timed out waiting for sync")??
-            .context("peer closed without syncing")?;
+        let offer: Offer =
+            tokio::time::timeout(TIMEOUT, read_frame_within(&mut recv, STRANGER_FRAME))
+                .await
+                .context("timed out waiting for sync")??
+                .context("peer closed without syncing")?;
         let ours = self.known().context("this node has no certificate")?;
         if offer.network != ours.network {
             bail!("peer is in another network");
@@ -1057,14 +1102,12 @@ impl Membership {
             let head: Head = read_frame(&mut recv)
                 .await?
                 .context("peer closed without syncing")?;
-            self.take(peer, ours.network, Some(head), Vec::new());
-            let mut theirs = HashSet::new();
-            recv_chunks(&mut recv, |chunk: Vec<Fingerprint>| theirs.extend(chunk)).await?;
+            self.take(peer, ours.network, Some(head), Vec::new())?;
+            let theirs = recv_fingerprints(&mut recv).await?;
             write_frame(&mut send, &ours.head()).await?;
             send_chunks(&mut send, ours.fingerprints()).await?;
             send_chunks(&mut send, ours.missing_from(&theirs)).await?;
-            let take = |chunk| self.take(peer, ours.network, None, chunk);
-            recv_chunks(&mut recv, take).await?;
+            self.recv_credentials(&mut recv, peer, ours.network).await?;
             send.finish()?;
             anyhow::Ok(())
         };
@@ -1439,7 +1482,8 @@ mod tests {
         );
         for chunk in many.chunks(1_000) {
             home.membership
-                .take(home.id(), net.id, None, chunk.to_vec());
+                .take(home.id(), net.id, None, chunk.to_vec())
+                .unwrap();
         }
 
         assert_eq!(
@@ -1452,6 +1496,50 @@ mod tests {
             work.membership.sync_with(home.id()).await.unwrap(),
             Synced::Same
         );
+    }
+
+    /// Checking a signature takes time, and one frame has room for thousands of them.
+    #[tokio::test]
+    async fn a_peer_that_makes_certificates_up_is_cut_off() {
+        let (net, dir) = (Net::new(), tempfile::tempdir().unwrap());
+        let home = Node::start(&net, &dir, "home").await;
+        let work = Node::start(&net, &dir, "work").await;
+        work.reach(&home);
+        let real = |name: &str| net.chain(&SecretKey::generate(), name);
+        let mut made_up = real("vega");
+        made_up.member.body.not_after += 1;
+        let (before, after) = (real("before"), real("after"));
+        let subject = |chain: &Chain| chain.member.body.subject;
+        let chunk = [&before, &made_up, &after].map(|c| Credential::Chain(c.clone()));
+        let took = home
+            .membership
+            .take(work.id(), net.id, None, chunk.to_vec());
+        assert!(took.is_err());
+        let holds = |chain: &Chain| home.membership.credential(&subject(chain)).is_some();
+        assert!(holds(&before) && !holds(&made_up) && !holds(&after));
+
+        // Nor does one get far that sends the same machine's again and again.
+        let conn = endpoint::ask(work.router.endpoint(), home.id(), SYNC_ALPN)
+            .await
+            .unwrap();
+        work.membership.sync_with(home.id()).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let offer = Offer {
+            network: net.id,
+            digest: [0; 32],
+        };
+        write_frame(&mut send, &offer).await.unwrap();
+        let _: Answer = read_frame(&mut recv).await.unwrap().unwrap();
+        let ours = work.membership.known().unwrap();
+        write_frame(&mut send, &ours.head()).await.unwrap();
+        send_chunks(&mut send, ours.fingerprints()).await.unwrap();
+        for _ in 0..2 {
+            let chunk = vec![Credential::Chain(after.clone())];
+            write_frame(&mut send, &chunk).await.unwrap();
+        }
+        let closed = tokio::time::timeout(TIMEOUT, conn.closed()).await;
+        assert!(closed.is_ok(), "home goes on listening");
+        assert!(holds(&after));
     }
 
     #[tokio::test]
@@ -1655,7 +1743,7 @@ mod tests {
             revocations: Some(net.revoke(1, &gone)),
             policy: Some(net.policy(1)),
         };
-        home.membership.merge(known, None);
+        home.membership.merge(known, None).unwrap();
         assert!(home.knows(&work));
 
         let endpoint = bind_with(home.key.clone()).await;
