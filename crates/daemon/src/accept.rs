@@ -23,11 +23,15 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     /// Congestion control for connections on `alpn`; `None` for the QUIC default.
     fn congestion_for(&self, alpn: &[u8]) -> Option<Congestion>;
 
-    /// Whether `peer` is a member, and so gets a member's limits.
+    /// Whether nothing reads datagrams on `alpn`.
+    fn no_datagrams(&self, alpn: &[u8]) -> bool;
+
+    /// Whether `peer` is a member.
     fn is_member(&self, peer: &EndpointId) -> bool;
 
-    /// Called with each connection a handler accepted, before the handler runs.
-    fn accepted(&self, conn: &Connection);
+    /// Called with each connection a handler accepted, before the handler runs. Gives it the
+    /// room it needs, or returns false to turn it away.
+    fn accepted(&self, conn: &Connection) -> bool;
 }
 
 pub(crate) struct Acceptor {
@@ -59,7 +63,7 @@ impl Acceptor {
     }
 }
 
-/// Starmole's own protocols that take anyone. None of them uses datagrams.
+/// Starmole's own protocols that take anyone.
 const OPEN: [&[u8]; 3] = [membership::ALPN, enroll::ALPN, exchange::ALPN];
 /// Connections from strangers kept on each of [`OPEN`].
 const MAX_STRANGERS: usize = 128;
@@ -129,10 +133,10 @@ async fn handle(
         return;
     };
     let open = OPEN.contains(&alpn);
-    if hooks.is_member(&conn.remote_id()) {
-        limits::allow_member(&conn);
-    } else if open {
-        strangers.add(alpn, &conn, hooks.as_ref());
+    if open {
+        if !hooks.is_member(&conn.remote_id()) {
+            strangers.add(alpn, &conn, hooks.as_ref());
+        }
         // The others read one stream.
         if alpn == exchange::ALPN {
             limits::allow_streams(&conn);
@@ -141,8 +145,11 @@ async fn handle(
         limits::allow_streams(&conn);
         limits::allow_one_way_streams(&conn);
     }
-    hooks.accepted(&conn);
-    let served = if open {
+    if !hooks.accepted(&conn) {
+        conn.close(0u32.into(), b"too many connections");
+        return;
+    }
+    let served = if hooks.no_datagrams(alpn) {
         tokio::select! {
             served = handler.accept(conn.clone()) => served,
             never = discard_datagrams(conn) => match never {},
@@ -233,8 +240,13 @@ mod tests {
             true
         }
 
-        fn accepted(&self, conn: &Connection) {
+        fn no_datagrams(&self, _alpn: &[u8]) -> bool {
+            false
+        }
+
+        fn accepted(&self, conn: &Connection) -> bool {
             let _ = self.0.send(conn.clone());
+            true
         }
     }
 
@@ -250,7 +262,13 @@ mod tests {
             *peer == self.0 && self.1.load(Ordering::Relaxed)
         }
 
-        fn accepted(&self, _conn: &Connection) {}
+        fn no_datagrams(&self, _alpn: &[u8]) -> bool {
+            false
+        }
+
+        fn accepted(&self, _conn: &Connection) -> bool {
+            true
+        }
     }
 
     /// Keeps connections until the peer closes them.

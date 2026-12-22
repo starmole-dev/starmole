@@ -5,7 +5,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::{
-    Controller, ControllerFactory, ControllerMetrics, QuicTransportConfig, RttEstimator,
+    Controller, ControllerFactory, ControllerMetrics, QuicTransportConfig,
+    QuicTransportConfigBuilder, RttEstimator,
 };
 use noq_proto::congestion::{Bbr3Config, CubicConfig};
 use serde::Deserialize;
@@ -38,11 +39,15 @@ impl Congestion {
         }
     }
 
-    /// A member's transport settings, see [`limits`], with this congestion controller.
+    /// Transport settings for dialing, see [`limits::dialed`], with this congestion
+    /// controller.
     pub fn transport_config(self) -> QuicTransportConfig {
-        limits::dialed()
-            .congestion_controller_factory(self.factory())
-            .build()
+        self.build(limits::dialed())
+    }
+
+    /// `config` with this congestion controller.
+    pub fn build(self, config: QuicTransportConfigBuilder) -> QuicTransportConfig {
+        config.congestion_controller_factory(self.factory()).build()
     }
 }
 

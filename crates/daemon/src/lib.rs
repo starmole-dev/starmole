@@ -19,7 +19,7 @@ mod tun;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -50,7 +50,7 @@ use starmole_core::portmap::{self, PortMap};
 use starmole_core::public_addrs;
 use starmole_core::reach::{self, Reach};
 use starmole_core::sshcert::{SshCa, SshCert};
-use starmole_core::{endpoint, keyfile};
+use starmole_core::{endpoint, keyfile, limits};
 use starmole_proto_fwd::ForwardServer;
 use starmole_proto_shell::account::Account;
 use starmole_proto_shell::exec::ExecServer;
@@ -254,6 +254,9 @@ struct Inner {
     /// The accepted connections, by stable id, whose peer was allowed what they're for when
     /// last checked.
     entitled: Mutex<HashSet<usize>>,
+    /// What connections members opened here got of their peer's budget, by stable id. See
+    /// [`limits::allow_member`].
+    rooms: Mutex<HashMap<usize, (EndpointId, u32)>>,
     /// Unix time each peer's last connection was open, since the daemon started.
     last_seen: Arc<Mutex<HashMap<EndpointId, u64>>>,
     forwards: Forwards,
@@ -293,6 +296,31 @@ fn needed_for(alpn: &[u8]) -> Option<Capability> {
         Some(Capability::Tun)
     } else {
         None
+    }
+}
+
+/// Starmole's own protocols, except the tun one, which has datagrams and streams both ways.
+/// On these, whoever dialed opens the streams, two-way ones, and nobody sends datagrams.
+const PLAIN: [&[u8]; 10] = [
+    membership::ALPN,
+    membership::SYNC_ALPN,
+    enroll::ALPN,
+    starmole_core::exchange::ALPN,
+    echo::ALPN,
+    reach::ALPN,
+    starmole_proto_shell::ALPN,
+    starmole_proto_shell::exec::ALPN,
+    starmole_proto_fwd::ALPN,
+    services::ALPN,
+];
+
+/// Whether a connection on `alpn` can use more than a stranger's room: those that carry
+/// people's data, and protocols added with [`Builder::serve`]. A tunnel's packets go in
+/// datagrams, and the rest only ask small things.
+fn wants_room(alpn: &[u8]) -> bool {
+    match needed_for(alpn) {
+        Some(needs) => needs != Capability::Tun,
+        None => !PLAIN.contains(&alpn),
     }
 }
 
@@ -530,6 +558,7 @@ impl Builder {
             heard: Mutex::default(),
             accepted: Mutex::default(),
             entitled: Mutex::default(),
+            rooms: Mutex::default(),
             last_seen: Arc::default(),
             forwards: Forwards::default(),
             tun,
@@ -731,6 +760,8 @@ fn watch_config(inner: Weak<Inner>) -> Task {
     }))
 }
 
+static OVER_LIMIT: LazyLock<starmole_core::audit::Throttle> = LazyLock::new(Default::default);
+
 /// The daemon's side of the acceptor. Weak, so the accept loop doesn't keep it alive.
 struct InnerHooks(Weak<Inner>);
 
@@ -745,16 +776,54 @@ impl Hooks for InnerHooks {
             .is_some_and(|inner| inner.policy.is_member(peer))
     }
 
-    fn accepted(&self, conn: &Connection) {
-        if let Some(inner) = self.0.upgrade() {
-            inner.track(conn);
+    fn no_datagrams(&self, alpn: &[u8]) -> bool {
+        PLAIN.contains(&alpn)
+    }
+
+    fn accepted(&self, conn: &Connection) -> bool {
+        let Some(inner) = self.0.upgrade() else {
+            return false;
+        };
+        let peer = conn.remote_id();
+        {
             let mut accepted = inner.accepted.lock().expect("accepted lock poisoned");
-            accepted.retain(|weak| weak.upgrade().is_some());
+            let mut theirs = 0;
+            accepted.retain(|weak| {
+                let live = weak.upgrade().filter(|conn| conn.close_reason().is_none());
+                let Some(live) = live else {
+                    return false;
+                };
+                if live.remote_id() == peer {
+                    theirs += 1;
+                }
+                true
+            });
+            if theirs >= limits::MEMBER_CONNECTIONS && inner.policy.is_member(&peer) {
+                if OVER_LIMIT.allow(&peer) {
+                    tracing::warn!(
+                        target: starmole_core::audit::TARGET,
+                        event = "connection.limit",
+                        %peer,
+                        limit = limits::MEMBER_CONNECTIONS,
+                        "refused a connection: too many open"
+                    );
+                }
+                return false;
+            }
             accepted.push(conn.weak_handle());
-            drop(accepted);
-            // Noted now, so a right that goes before the next check still ends the session.
-            inner.close_unentitled();
         }
+        // An id is used again once its connection is gone.
+        let id = conn.stable_id();
+        inner
+            .entitled
+            .lock()
+            .expect("entitled lock poisoned")
+            .remove(&id);
+        inner.rooms.lock().expect("rooms lock poisoned").remove(&id);
+        inner.track(conn);
+        // Noted now, so a right that goes before the next check still ends the session.
+        inner.close_unentitled();
+        true
     }
 }
 
@@ -1161,19 +1230,32 @@ impl Inner {
     /// ran out. Sessions are allowed once, when they start, so this is what ends them.
     ///
     /// A connection from a peer that was never allowed is left alone: each request on it is
-    /// refused with the reason, which closing it would cut short.
+    /// refused with the reason, which closing it would cut short. One that is allowed gets
+    /// more room, see [`limits::allow_member`].
     fn close_unentitled(&self) {
         let live = self.live_accepted();
         let mut entitled = self.entitled.lock().expect("entitled lock poisoned");
         entitled.retain(|id| live.iter().any(|conn| conn.stable_id() == *id));
+        let mut rooms = self.rooms.lock().expect("rooms lock poisoned");
+        rooms.retain(|id, _| live.iter().any(|conn| conn.stable_id() == *id));
         for conn in live {
-            let Some(needs) = needed_for(conn.alpn()) else {
+            let (peer, id) = (conn.remote_id(), conn.stable_id());
+            let needs = needed_for(conn.alpn());
+            let allowed = match &needs {
+                Some(needs) => self.policy.authorize(&peer, needs),
+                None => self.policy.is_member(&peer),
+            };
+            if allowed && wants_room(conn.alpn()) && !rooms.contains_key(&id) {
+                let theirs = rooms.values().filter(|(owner, _)| *owner == peer);
+                let taken = theirs.map(|(_, room)| room).sum();
+                rooms.insert(id, (peer, limits::allow_member(&conn, taken)));
+            }
+            let Some(needs) = needs else {
                 continue;
             };
-            let peer = conn.remote_id();
-            if self.policy.authorize(&peer, &needs) {
-                entitled.insert(conn.stable_id());
-            } else if entitled.remove(&conn.stable_id()) {
+            if allowed {
+                entitled.insert(id);
+            } else if entitled.remove(&id) {
                 tracing::info!(
                     peer = %peer.fmt_short(),
                     "closing connection: no longer allowed {needs:?}"
@@ -1445,10 +1527,21 @@ impl Inner {
             self.membership.learn_peer(peer).await;
         }
         let introduced = started.elapsed();
-        let mut options = ConnectOptions::new();
-        if let Some(congestion) = self.congestion_for(alpn) {
-            options = options.with_transport_config(congestion.transport_config());
-        }
+        let room = if wants_room(alpn) {
+            limits::dialed()
+        } else {
+            limits::stranger()
+        };
+        let config = if PLAIN.contains(&alpn) {
+            limits::only_mine(room)
+        } else if alpn == starmole_proto_tun::ALPN {
+            // Its routes come on a stream of its own.
+            room.max_concurrent_uni_streams(1u32.into())
+        } else {
+            room
+        };
+        let congestion = self.congestion_for(alpn).unwrap_or(Congestion::Cubic);
+        let options = ConnectOptions::new().with_transport_config(congestion.build(config));
         let dial = async {
             anyhow::Ok(
                 self.endpoint

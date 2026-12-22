@@ -1,4 +1,4 @@
-//! What strangers can make a daemon use, measured from outside: it runs in a process of its
+//! What others can make a daemon use, measured from outside: it runs in a process of its
 //! own, with a limit on its memory that ends it when passed.
 #![cfg(target_os = "linux")]
 
@@ -10,13 +10,30 @@ use std::time::Duration;
 
 use common::*;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use iroh::{Endpoint, EndpointAddr, TransportAddr};
-use starmole_core::testing::{bind, loopback_addr};
-use starmole_core::{enroll, exchange, membership};
+use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
+use starmole::services;
+use starmole_core::testing::{bind, bind_with, loopback_addr};
+use starmole_core::{echo, enroll, exchange, membership, reach};
 
 const OPEN: [&[u8]; 3] = [membership::ALPN, enroll::ALPN, exchange::ALPN];
 /// How much memory the daemon may use in all. It starts out at about 40 MB.
 const LIMIT_MB: u64 = 512;
+/// Every protocol a daemon has.
+const ALL: [&[u8]; 11] = [
+    membership::ALPN,
+    enroll::ALPN,
+    exchange::ALPN,
+    membership::SYNC_ALPN,
+    echo::ALPN,
+    reach::ALPN,
+    starmole_proto_shell::ALPN,
+    starmole_proto_shell::exec::ALPN,
+    starmole_proto_fwd::ALPN,
+    starmole_proto_tun::ALPN,
+    services::ALPN,
+];
+/// The secret key of a machine the daemon knows.
+const MEMBER: [u8; 32] = [7; 32];
 /// Connections to each protocol in one attack, more than the daemon keeps.
 const CONNECTIONS: usize = 200;
 
@@ -27,8 +44,14 @@ async fn daemon_process() {
         return;
     }
     let net = Net::new();
+    let member = SecretKey::from_bytes(&MEMBER).public();
+    let caps = std::env::var("STARMOLE_TEST_CAPS").unwrap();
     let node = spawn(Setup {
-        config: format!("[network]\nid = \"{}\"\n", net.id),
+        config: format!(
+            "[network]\nid = \"{}\"\n\
+             [[peer]]\nname = \"vega\"\nnode = \"{member}\"\ncaps = {caps}\n",
+            net.id
+        ),
         cert: Some(&|k| net.sign(k, &[])),
         issuer_cert: Some(&|k| any_issuer(&net.key, k)),
         ..Setup::default()
@@ -48,7 +71,8 @@ struct Server {
 }
 
 impl Server {
-    fn start() -> Self {
+    /// `caps` is what the member may do there.
+    fn start(caps: &str) -> Self {
         let run = format!(
             "ulimit -c 0; ulimit -d {}; exec \"$0\" daemon_process --exact --nocapture",
             LIMIT_MB * 1024
@@ -57,6 +81,7 @@ impl Server {
             .args(["-c", &run])
             .arg(std::env::current_exe().unwrap())
             .env("STARMOLE_TEST_DAEMON", "1")
+            .env("STARMOLE_TEST_CAPS", caps)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
@@ -96,6 +121,8 @@ enum Attack {
     /// Messages of `.0` bytes that never finish.
     Messages(u32),
     Datagrams,
+    /// Datagrams with nothing in them, which a limit in bytes doesn't count.
+    EmptyDatagrams,
 }
 
 /// Keeps what an attack sent from being taken back.
@@ -113,6 +140,12 @@ async fn attack(ep: Endpoint, addr: EndpointAddr, alpn: &[u8], attack: Attack) -
         let size = conn.max_datagram_size()?;
         for _ in 0..2 << 20 >> 10 {
             conn.send_datagram_wait(vec![0; size].into()).await.ok()?;
+        }
+        return Some((conn, streams));
+    }
+    if let Attack::EmptyDatagrams = attack {
+        for _ in 0..100_000 {
+            conn.send_datagram_wait(vec![].into()).await.ok()?;
         }
         return Some((conn, streams));
     }
@@ -154,9 +187,10 @@ async fn strangers_cant_run_a_daemon_out_of_memory() {
         Attack::Messages(64 << 10),
         Attack::Messages(1 << 20),
         Attack::Datagrams,
+        Attack::EmptyDatagrams,
     ] {
         // On every protocol at once, without a break.
-        let server = Server::start();
+        let server = Server::start("[]");
         let start = server.mb().unwrap();
         let mut attacks = tokio::task::JoinSet::new();
         let mut stranger = bind().await;
@@ -196,7 +230,7 @@ async fn strangers_cant_run_a_daemon_out_of_memory() {
 #[tokio::test(flavor = "multi_thread")]
 async fn single_bytes_dont_keep_whole_buffers() {
     const QUIET: Duration = Duration::from_millis(300);
-    let server = Server::start();
+    let server = Server::start("[]");
     let junk = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let Some(TransportAddr::Ip(ip)) = server.addr.addrs.first() else {
         panic!("no address")
@@ -236,5 +270,34 @@ async fn single_bytes_dont_keep_whole_buffers() {
         let what = String::from_utf8_lossy(alpn);
         println!("{what}: {} streams, {grew} MB more", streams.len());
         assert!(grew < 30, "{what}: {grew} MB for 1,500 bytes");
+    }
+}
+
+/// With every right there is and with none, on every protocol.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_cant_run_a_daemon_out_of_memory() {
+    const EVERYTHING: &str = "[\"shell\", \"exec\", \"forward\", \"tun\", \"service:*\"]";
+    for caps in ["[]", EVERYTHING] {
+        for kind in [
+            Attack::OneWay,
+            Attack::Messages(64 << 10),
+            Attack::Messages(1 << 20),
+            Attack::Datagrams,
+            Attack::EmptyDatagrams,
+        ] {
+            let server = Server::start(caps);
+            let start = server.mb().unwrap();
+            let mut attacks = tokio::task::JoinSet::new();
+            let member = bind_with(SecretKey::from_bytes(&MEMBER)).await;
+            for n in 0..10 * ALL.len() {
+                let alpn = ALL[n % ALL.len()];
+                attacks.spawn(attack(member.clone(), server.addr.clone(), alpn, kind));
+            }
+            let held: Vec<_> = attacks.join_all().await;
+            let now = server.mb();
+            println!("{caps} {kind:?}: {start} MB, then {now:?}");
+            assert!(now.is_some(), "{caps} {kind:?}: the daemon is gone");
+            drop(held);
+        }
     }
 }

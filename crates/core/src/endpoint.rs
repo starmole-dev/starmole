@@ -5,13 +5,16 @@ use std::path::Path;
 
 use anyhow::Result;
 use iroh::address_lookup::{DnsAddressLookup, MemoryLookup, PkarrPublisher, PkarrResolver};
-use iroh::endpoint::{AfterHandshakeOutcome, Builder, Connection, EndpointHooks, VarInt, presets};
+use iroh::endpoint::{
+    AfterHandshakeOutcome, Builder, ConnectOptions, Connection, EndpointHooks, VarInt, presets,
+};
 use iroh::{Endpoint, EndpointAddr, RelayMap, RelayMode, SecretKey, TransportAddr};
 use noq_proto::crypto::rustls::HandshakeData;
 use rustls::NamedGroup;
 
 use crate::config::{AddressLookup, Config, NetworkConfig, Relay};
 use crate::congestion::Congestion;
+use crate::limits;
 
 /// Maps configured relays to an iroh [`RelayMode`]. `"default"` expands to n0's
 /// production relays.
@@ -99,6 +102,19 @@ pub async fn bind_again(
         }
     }
     Ok(endpoint)
+}
+
+/// Connects to `peer` on `alpn` to ask one small thing. Whoever that is gets no more room here
+/// than a stranger who connects does.
+pub async fn ask(
+    endpoint: &Endpoint,
+    peer: impl Into<EndpointAddr>,
+    alpn: &[u8],
+) -> Result<Connection> {
+    let config = Congestion::Cubic.build(limits::only_mine(limits::stranger()));
+    let options = ConnectOptions::new().with_transport_config(config);
+    let connecting = endpoint.connect_with_opts(peer, alpn, options).await?;
+    Ok(connecting.await?)
 }
 
 /// Closes peer connections whose key exchange wasn't the post-quantum hybrid

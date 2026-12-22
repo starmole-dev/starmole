@@ -273,6 +273,22 @@ impl Linked {
 const COUNT: &str = "for i in 1 2 3 4 5 6 7 8; do echo $i; sleep 1; done";
 const COUNTED: &[u8] = b"1\n2\n3\n4\n5\n6\n7\n8\n";
 
+/// Finding out that a quiet connection still works takes one round trip. Without an answer it
+/// would take a second and then a new connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_connection_is_used_again_at_once() {
+    let linked = linked().await;
+    let mut fastest = Duration::MAX;
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let start = Instant::now();
+        linked.home.exec(&linked.vega, "true").await.unwrap();
+        fastest = fastest.min(start.elapsed());
+    }
+    assert!(fastest < Duration::from_millis(700), "{fastest:?}");
+    linked.end().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_link_keeps_its_sessions() {
     let linked = linked().await;

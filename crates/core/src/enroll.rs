@@ -20,6 +20,7 @@ use crate::cert::{
     self, Cert, CertBody, CertError, Chain, Claims, IssuerLimits, MAX_SKEW, Member, RevocationBody,
     RevocationList, Revocations, Revoked,
 };
+use crate::endpoint;
 use crate::framing::{read_frame, read_frame_or, write_frame};
 use crate::identity::{Credential, Identity};
 use crate::limits::STRANGER_FRAME;
@@ -191,7 +192,7 @@ async fn call(
     request: &Request,
 ) -> Result<Chain> {
     let exchange = async {
-        let conn = endpoint.connect(issuer, ALPN).await?;
+        let conn = endpoint::ask(endpoint, issuer, ALPN).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         write_frame(&mut send, request).await?;
         send.finish()?;

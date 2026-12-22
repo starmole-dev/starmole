@@ -135,13 +135,28 @@ async fn a_stranger_that_says_nothing_is_let_go() {
     waiting.join_all().await;
 }
 
-/// The limits are for strangers: a member keeps QUIC's usual 100 streams and their windows.
+/// Room for many streams goes to a member that may do something with it. One that may do
+/// nothing gets about what a stranger does.
 #[tokio::test]
-async fn members_keep_their_room() {
+async fn members_get_room_for_what_they_may_do() {
+    let (allowed, taken) = room_for("[\"exec\"]").await;
+    assert!(
+        allowed == 100 && taken > 20 << 20,
+        "{allowed} streams took {taken} bytes"
+    );
+    let (refused, taken) = room_for("[]").await;
+    assert!(
+        refused <= 8 && taken < 1 << 20,
+        "{refused} streams took {taken} bytes"
+    );
+}
+
+/// The streams and bytes a member with `caps` can leave with a daemon that doesn't read them.
+async fn room_for(caps: &str) -> (usize, usize) {
     let net = Net::new();
     let key = iroh::SecretKey::generate();
     let peer = format!(
-        "[[peer]]\nname = \"vega\"\nnode = \"{}\"\ncaps = []\n",
+        "[[peer]]\nname = \"vega\"\nnode = \"{}\"\ncaps = {caps}\n",
         key.public()
     );
     let node = start(&net, Some(&|k| net.sign(k, &[])), &peer).await;
@@ -153,9 +168,32 @@ async fn members_keep_their_room() {
         )
         .await
         .unwrap();
-    let (streams, taken) = fill(&conn, true).await;
-    assert!(
-        streams == 100 && taken > 20 << 20,
-        "{streams} streams took {taken} bytes"
+    fill(&conn, true).await
+}
+
+#[tokio::test]
+async fn a_member_gets_a_limited_number_of_connections() {
+    let net = Net::new();
+    let key = iroh::SecretKey::generate();
+    let peer = format!(
+        "[[peer]]\nname = \"vega\"\nnode = \"{}\"\ncaps = []\n",
+        key.public()
     );
+    let node = start(&net, Some(&|k| net.sign(k, &[])), &peer).await;
+    let member: Endpoint = starmole_core::testing::bind_with(key).await;
+    let mut open = Vec::new();
+    for _ in 0..=starmole_core::limits::MEMBER_CONNECTIONS {
+        let addr = loopback_addr(node.daemon.endpoint());
+        let conn = member.connect(addr, starmole_core::echo::ALPN).await;
+        open.push(conn.unwrap());
+    }
+    let last = open.pop().unwrap();
+    assert!(closed_within(&last, Duration::from_secs(5)).await);
+    assert!(open.iter().all(|conn| conn.close_reason().is_none()));
+    // A place that's given back can be used again.
+    open.pop().unwrap().close(0u32.into(), b"done");
+    tokio::time::sleep(QUIET).await;
+    let addr = loopback_addr(node.daemon.endpoint());
+    let again = member.connect(addr, starmole_core::echo::ALPN).await;
+    assert!(!closed_within(&again.unwrap(), QUIET).await);
 }

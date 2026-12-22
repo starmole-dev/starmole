@@ -31,6 +31,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::cert::{self, CertError, RevocationList, Revocations};
 use crate::config::AllowRule;
+use crate::endpoint;
 use crate::framing::{read_frame, read_frame_within, write_frame};
 use crate::identity::{Credential, Identity, Source, Trust};
 use crate::keyfile;
@@ -661,7 +662,7 @@ impl Membership {
         if !self.introduced(&peer) {
             self.check(peer).await?;
         }
-        let conn = tokio::time::timeout(TIMEOUT, self.0.endpoint.connect(peer, SYNC_ALPN))
+        let conn = tokio::time::timeout(TIMEOUT, endpoint::ask(&self.0.endpoint, peer, SYNC_ALPN))
             .await
             .map_err(|_| anyhow::anyhow!("timed out"))??;
         let swap = async {
@@ -977,7 +978,7 @@ impl Membership {
             }
         };
         let network = hello.network;
-        let conn = self.0.endpoint.connect(peer, ALPN).await?;
+        let conn = endpoint::ask(&self.0.endpoint, peer, ALPN).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         write_frame(&mut send, &hello).await?;
         send.finish()?;
