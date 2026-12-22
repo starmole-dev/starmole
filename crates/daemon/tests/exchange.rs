@@ -3,9 +3,16 @@
 mod common;
 
 use common::{Net, Node, Setup, admin, eventually_exec, exec_on, introduce, reload, spawn};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use starmole::ipc::{self, Request, Response};
-use starmole_core::cert::{Chain, Claims, IssuerLimits, Member};
-use starmole_core::exchange::{self, Hello};
+use starmole_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Member};
+use starmole_core::exchange::{self, Hello, Step};
+use starmole_core::framing::{read_frame, write_frame};
+use starmole_core::network::NetworkId;
+use starmole_core::testing::bind;
+use starmole_core::{EndpointId, SecretKey};
 
 /// Takes proof `letmein`, says hello, asks for a code and wants `42`. A proof ending in
 /// `as=NAME` names the machine; one with `unattended` gets a short certificate right away.
@@ -327,6 +334,79 @@ async fn a_machine_with_no_certificate_signs_in_at_the_service_in_its_config() {
         "never got both a certificate and the policy (certificate: {})",
         fresh.path().join("cert").exists()
     );
+}
+
+/// A machine with no certificate, told to sign in at something that isn't starmole's auth
+/// service and answers each sign-in with what `sign` makes for the machine's key. Returns the
+/// machine and how many sign-ins there were.
+async fn signs_in_at(
+    net: &Net,
+    sign: impl Fn(EndpointId) -> Chain + Send + 'static,
+) -> (Node, Arc<AtomicUsize>) {
+    let endpoint = bind().await;
+    endpoint.set_alpns(vec![exchange::ALPN.to_vec()]);
+    let config = format!(
+        "[credential]\nhelper = \"echo proof\"\nrenew = true\n\
+         [credential.service]\nnode = \"{}\"\nkinds = [\"test\"]\naddrs = [\"127.0.0.1:{}\"]\n",
+        endpoint.id(),
+        endpoint.bound_sockets()[0].port()
+    );
+    let sign_ins = Arc::new(AtomicUsize::new(0));
+    let count = sign_ins.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let conn = incoming.await.unwrap();
+            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                let _: Hello = read_frame(&mut recv).await.unwrap().unwrap();
+                count.fetch_add(1, Ordering::Relaxed);
+                let done = Step::Done(Box::new(sign(conn.remote_id())));
+                write_frame(&mut send, &done).await.unwrap();
+                send.finish().unwrap();
+            }
+        }
+    });
+    let node = common::start(net, None, &config).await;
+    for _ in 0..100 {
+        if sign_ins.load(Ordering::Relaxed) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // Long enough to save what it got, and to try again if it's going to right away.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    (node, sign_ins)
+}
+
+/// A certificate for `node`, issued at `from` by the network key `key`.
+fn issued(key: &SecretKey, node: EndpointId, from: u64) -> Chain {
+    let member = Claims::Member(Member {
+        name: "fresh".into(),
+        ..Member::default()
+    });
+    let network = NetworkId::new(key.public());
+    let body = CertBody::new(network, key.public(), node, from, 3_600, member);
+    Chain {
+        member: Cert::sign(body, key).unwrap(),
+        issuer: None,
+    }
+}
+
+#[tokio::test]
+async fn a_certificate_from_outside_the_network_is_refused_and_not_asked_for_again_at_once() {
+    let net = Net::new();
+    let other = SecretKey::generate();
+    let (node, sign_ins) = signs_in_at(&net, move |id| issued(&other, id, cert::now())).await;
+    assert!(!node.path().join("cert").exists());
+    assert_eq!(sign_ins.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_certificate_is_kept_when_the_machines_clock_is_behind() {
+    let net = Net::new();
+    let key = net.key.clone();
+    let (node, sign_ins) = signs_in_at(&net, move |id| issued(&key, id, cert::now() + 3_600)).await;
+    assert_eq!(saved_cert(&node).name(), "fresh");
+    assert_eq!(sign_ins.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

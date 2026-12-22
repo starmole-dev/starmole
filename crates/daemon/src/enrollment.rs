@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use starmole_core::SecretKey;
-use starmole_core::cert::{self, Cert, Chain};
+use starmole_core::cert::{self, Cert, Chain, Revocations};
 use starmole_core::config::ConfigDir;
 use starmole_core::enroll::{self, Invite, InviteSpec, Issuer};
 use starmole_core::exchange::{self, Hello};
@@ -301,6 +301,12 @@ impl Inner {
             },
         )
         .await?;
+        // As of when it was issued if this machine's clock is behind: it's kept, and counts
+        // once the clock is right.
+        let now = cert::now().max(chain.member.body.not_before);
+        chain
+            .verify(&network, &me, now, &Revocations::new(network))
+            .context("the auth service sent a certificate that doesn't verify")?;
         self.install(&chain).await
     }
 
