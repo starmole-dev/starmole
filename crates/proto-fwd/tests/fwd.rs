@@ -127,6 +127,16 @@ async fn peer_without_forward_cap_is_denied() {
 }
 
 #[tokio::test]
+async fn peer_without_forward_cap_doesnt_learn_which_names_exist() {
+    let h = Harness::new(r#"["shell"]"#, r#"["127.0.0.1:80"]"#).await;
+    let err = connect_through(&mut h.stream().await, "nowhere.invalid", 80)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ConnectError::Denied), "{err}");
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn closed_port_reports_failure() {
     let closed = TcpListener::bind("127.0.0.1:0")
         .await

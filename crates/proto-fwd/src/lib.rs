@@ -17,7 +17,8 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use serde::{Deserialize, Serialize};
 use starmole_core::audit;
-use starmole_core::framing::{FrameError, read_frame, write_frame};
+use starmole_core::framing::{FrameError, read_frame, read_frame_within, write_frame};
+use starmole_core::limits::STRANGER_FRAME;
 use starmole_core::policy::{self, Capability, Policy};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -74,13 +75,16 @@ pub async fn serve(
     mut send: SendStream,
     mut recv: RecvStream,
 ) -> Result<()> {
-    let request: ForwardRequest = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut recv))
-        .await
-        .context("timed out waiting for forward request")??
-        .context("stream closed before forward request")?;
+    let request: ForwardRequest = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        read_frame_within(&mut recv, STRANGER_FRAME),
+    )
+    .await
+    .context("timed out waiting for forward request")??
+    .context("stream closed before forward request")?;
     let target = format!("{}:{}", request.host, request.port);
 
-    let (mut tcp, addr) = match connect_allowed(peer, policy, &request).await {
+    let (mut tcp, addr) = match connect_allowed(peer, policy, &request, &target).await {
         Ok(connected) => connected,
         Err(reply) => {
             write_frame(&mut send, &reply).await?;
@@ -114,7 +118,23 @@ async fn connect_allowed(
     peer: EndpointId,
     policy: &dyn Policy,
     request: &ForwardRequest,
+    target: &str,
 ) -> Result<(TcpStream, SocketAddr), ForwardReply> {
+    let denied = |addrs: &[SocketAddr]| {
+        tracing::warn!(
+            target: audit::TARGET,
+            event = "forward.denied",
+            %peer,
+            target,
+            ?addrs,
+            "forward denied"
+        );
+        ForwardReply::Denied
+    };
+    // Before looking the name up, which would tell anyone whether it exists here.
+    if !policy.authorize(&peer, &Capability::AnyForward) {
+        return Err(denied(&[]));
+    }
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((request.host.as_str(), request.port))
         .await
         .map_err(|e| ForwardReply::Error(format!("resolving {}: {e}", request.host)))?
@@ -125,15 +145,7 @@ async fn connect_allowed(
         .filter(|addr| policy.authorize(&peer, &Capability::Forward(*addr)))
         .collect();
     if allowed.is_empty() {
-        tracing::warn!(
-            target: audit::TARGET,
-            event = "forward.denied",
-            %peer,
-            target = %format_args!("{}:{}", request.host, request.port),
-            ?addrs,
-            "forward denied"
-        );
-        return Err(ForwardReply::Denied);
+        return Err(denied(&addrs));
     }
 
     let mut last_error = String::new();
