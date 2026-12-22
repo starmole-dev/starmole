@@ -1230,6 +1230,95 @@ impl ProtocolHandler for SyncHandler {
     }
 }
 
+/// Reads `data` as each message of the two protocols here.
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_messages(data: &[u8]) {
+    use crate::fuzzing::message;
+
+    let Some((kind, bytes)) = data.split_first() else {
+        return;
+    };
+    match kind % 7 {
+        0 => drop(message::<Hello>(bytes)),
+        1 => drop(message::<Reply>(bytes)),
+        2 => drop(message::<Offer>(bytes)),
+        3 => drop(message::<Answer>(bytes)),
+        4 => drop(message::<Vec<Fingerprint>>(bytes)),
+        5 => {
+            if let Some(credentials) = message::<Vec<Credential>>(bytes) {
+                credentials.iter().map(fingerprint).for_each(drop);
+            }
+        }
+        _ => {
+            if let Some(head) = message::<Head>(bytes) {
+                signed_digest(head.revocations.as_ref(), head.policy.as_ref());
+                if let Some(policy) = head.policy {
+                    policy.understood();
+                    for rule in &policy.body().rules {
+                        let _ = (rule.parse(), rule.to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Something real for [`fuzz_messages`] to start from.
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_seeds(
+    network: NetworkId,
+    network_key: &iroh::SecretKey,
+    chain: &cert::Chain,
+) -> Vec<Vec<u8>> {
+    use crate::cert::{RevocationBody, Revoked};
+    use crate::network_policy::{AuthService, PolicyBody, SignedRule};
+
+    let peer = chain.member.body.subject;
+    let revocations = RevocationBody {
+        network,
+        serial: 1,
+        entries: vec![
+            (Revoked::Key(peer), 5),
+            (Revoked::Cert(chain.member.id()), 6),
+        ],
+    };
+    let rule = SignedRule {
+        on: vec!["tag:a".into()],
+        from: vec!["name:b".into()],
+        caps: vec!["exec".into(), "service:web".into()],
+        users: vec!["alice".into()],
+        until: Some(7),
+    };
+    let policy = PolicyBody {
+        network,
+        version: 1,
+        needs_format: 1,
+        auth: vec![AuthService {
+            node: peer,
+            kinds: vec!["ssh".into()],
+            cert: chain.issuer.clone().expect("signed by an issuer"),
+        }],
+        require_sign_in: Some(1),
+        rules: vec![rule],
+    };
+    let head = Head {
+        revocations: Some(RevocationList::sign(revocations, network_key).unwrap()),
+        policy: Some(NetworkPolicy::sign(policy, network_key).unwrap()),
+    };
+    let credential = Credential::Chain(chain.clone());
+    let hello = Hello {
+        network,
+        credential: credential.clone(),
+    };
+    let with_kind = |kind: u8, message: Vec<u8>| [vec![kind], message].concat();
+    vec![
+        with_kind(0, encode(&hello)),
+        with_kind(4, encode(&vec![fingerprint(&credential); 3])),
+        with_kind(5, encode(&vec![credential; 2])),
+        with_kind(6, encode(&head)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use iroh::SecretKey;

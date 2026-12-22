@@ -140,6 +140,23 @@ enum Reply {
     Refused(String),
 }
 
+/// Reads `data` as each message here.
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_messages(data: &[u8]) {
+    use crate::fuzzing::message;
+
+    match data.split_first() {
+        Some((0, bytes)) => drop(message::<Reply>(bytes)),
+        Some((1, bytes)) => {
+            if let Ok(older) = postcard::from_bytes::<OlderRequest>(bytes) {
+                let _ = format!("{:?}", Request::from(older));
+            }
+        }
+        Some((_, bytes)) => drop(message::<Request>(bytes)),
+        None => {}
+    }
+}
+
 /// When `chain` is due for renewal: two thirds into the time it counts.
 pub fn renew_at(chain: &Chain) -> u64 {
     let start = chain.member.body.not_before;

@@ -11,6 +11,8 @@ pub mod enroll;
 pub mod exchange;
 pub mod forward;
 pub mod framing;
+#[cfg(fuzzing)]
+pub mod fuzzing;
 pub mod guard;
 pub mod hex;
 pub mod identity;

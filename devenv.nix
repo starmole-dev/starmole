@@ -20,6 +20,7 @@
     [
       cargo-nextest
       cargo-deny
+      cargo-fuzz
       # Local relay for integration tests and the phase 4 self-hosted setup.
       iroh-relay
       # Renders docs/ for the website (scripts/build-docs.sh).
@@ -48,6 +49,15 @@
 
   scripts.bench-tun.exec = ''
     cargo build --release -p starmole-cli && TUN_BENCH=1 scripts/tun-netns-test.sh target/release/starmole
+  '';
+
+  # `fuzz messages` for a minute, or `fuzz messages -max_total_time=3600`. Targets are in fuzz/.
+  scripts.fuzz.exec = ''
+    target="$1"
+    shift
+    RUSTFLAGS="--cfg fuzzing" cargo run -q --manifest-path fuzz/Cargo.toml --example seeds \
+      --target-dir fuzz/target/seeds \
+      && cargo fuzz run --sanitizer none "$target" -- -max_total_time=60 -max_len=66000 "$@"
   '';
 
   # Symbols and frame pointers so BENCH_PERF=dir gives readable profiles.

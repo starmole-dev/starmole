@@ -26,7 +26,10 @@ pub struct Net {
 
 impl Net {
     pub fn new() -> Self {
-        let key = SecretKey::generate();
+        Self::of(SecretKey::generate())
+    }
+
+    pub fn of(key: SecretKey) -> Self {
         let id = NetworkId::new(key.public());
         Self { key, id }
     }

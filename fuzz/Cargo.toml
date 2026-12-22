@@ -1,0 +1,63 @@
+[package]
+name = "starmole-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bytes = "1"
+libfuzzer-sys = "0.4"
+starmole-core = { path = "../crates/core" }
+starmole-proto-fwd = { path = "../crates/proto-fwd" }
+starmole-proto-shell = { path = "../crates/proto-shell" }
+starmole-proto-tun = { path = "../crates/proto-tun" }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "messages"
+path = "fuzz_targets/messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_cert"
+path = "fuzz_targets/ssh_cert.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signed_certs"
+path = "fuzz_targets/signed_certs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sessions"
+path = "fuzz_targets/sessions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tun"
+path = "fuzz_targets/tun.rs"
+test = false
+doc = false
+bench = false
+
+# Not part of the workspace in the parent directory.
+[workspace]
+
+[profile.release]
+debug = "line-tables-only"
+# What would only panic in a debug build should be found too.
+debug-assertions = true
+overflow-checks = true
