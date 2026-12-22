@@ -1,5 +1,6 @@
 //! Who may do what. Services ask a [`Policy`] before every request.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::SocketAddr;
@@ -13,7 +14,7 @@ use crate::audit;
 use crate::cert::{self, CertError, CertId, MAX_SKEW};
 use crate::config::{AllowRule, CapName, Config, Selector};
 use crate::forward::{ExposeRule, wide_rule_reaches};
-use crate::identity::{Credential, Identity, Source, Trust, Verified};
+use crate::identity::{Credential, Identity, Signer, Source, Trust, Verified};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Capability {
@@ -284,7 +285,8 @@ impl CertCache {
         Ok(identity)
     }
 
-    /// Runs `f` on `peer`'s identity, if it has a credential that hasn't expired at `now`.
+    /// Runs `f` on `peer`'s identity, if it has a credential that counts at `now`: one that
+    /// hasn't expired, and whose name its signer hasn't given to another key since.
     pub fn with_identity<T>(
         &self,
         peer: &EndpointId,
@@ -293,7 +295,7 @@ impl CertCache {
     ) -> Option<T> {
         let held = self.read();
         let own = self.own();
-        let entry = entry(&held, &own, peer).filter(|h| h.valid_at(now))?;
+        let entry = counted(&held, &own, peer, now)?;
         Some(f(&entry.verified.identity))
     }
 
@@ -340,8 +342,8 @@ impl CertCache {
     }
 
     /// Runs `f` on `peer`'s identity, whether its user, groups and principals count, and a
-    /// test of whether no other valid credential has its name, if it has a credential that
-    /// hasn't expired at `now`.
+    /// test of whether no other machine's credential has its name, if it has a credential
+    /// that counts at `now` (see [`CertCache::with_identity`]).
     pub fn with_people<T>(
         &self,
         peer: &EndpointId,
@@ -350,25 +352,14 @@ impl CertCache {
     ) -> Option<T> {
         let held = self.read();
         let own = self.own();
-        let entry = entry(&held, &own, peer).filter(|h| h.valid_at(now))?;
+        let entry = counted(&held, &own, peer, now)?;
         let sign_in = self.sign_in.read().expect("cert cache lock poisoned");
-        let signed_in = |sign_in: &SignIn| {
-            entry
-                .verified
-                .issued_under
-                .is_some_and(|id| sign_in.auth.contains(&id))
-        };
-        let people = match sign_in.as_ref() {
-            None => People::Count,
-            Some(sign_in) if signed_in(sign_in) => People::Count,
-            Some(sign_in) if now < sign_in.from => People::CountUntil(sign_in.from),
-            Some(_) => People::Ignored,
-        };
+        let people = people(sign_in.as_ref(), entry, now);
         let name = &entry.verified.identity.name;
         let unique_name = || {
-            !held.iter().any(|(other, h)| {
-                other != peer && h.verified.identity.name == *name && h.valid_at(now)
-            })
+            counting(&held, &own, now, |h| h.verified.identity.name == *name)
+                .iter()
+                .all(|(node, _)| node == peer || Some(*node) == me(&own))
         };
         Some(f(&entry.verified.identity, people, &unique_name))
     }
@@ -387,25 +378,27 @@ impl CertCache {
         })
     }
 
-    /// The nodes holding a valid credential with name `name`. More than one means someone
-    /// else claims the name too, as an issuer allowed any name or an SSH CA can.
+    /// The other machines holding a credential that counts with name `name`. More than one
+    /// means someone else claims the name too, as another issuer allowed any name or an SSH
+    /// CA can.
     pub fn find_name(&self, name: &str, now: u64) -> Vec<EndpointId> {
-        self.read()
-            .iter()
-            .filter(|(_, h)| h.verified.identity.name == name && h.valid_at(now))
-            .map(|(peer, _)| *peer)
+        let held = self.read();
+        let own = self.own();
+        counting(&held, &own, now, |h| h.verified.identity.name == name)
+            .into_iter()
+            .map(|(node, _)| node)
+            .filter(|node| Some(*node) != me(&own))
             .collect()
     }
 
-    /// Whether a machine other than `but` has a valid certificate named `name`, this one
-    /// included.
+    /// Whether a machine other than `but` has a certificate that counts named `name`, this
+    /// one included.
     pub fn name_taken(&self, name: &str, but: EndpointId, now: u64) -> bool {
         let held = self.read();
         let own = self.own();
-        let own = own.iter().map(|(node, held)| (node, held));
-        held.iter()
-            .chain(own)
-            .any(|(node, h)| *node != but && h.verified.identity.name == name && h.valid_at(now))
+        counting(&held, &own, now, |h| h.verified.identity.name == name)
+            .iter()
+            .any(|(node, _)| *node != but)
     }
 
     /// `peer`'s credential, for handing on to others.
@@ -413,11 +406,11 @@ impl CertCache {
         self.read().get(peer).map(|h| h.credential.clone())
     }
 
-    /// `peer`'s tags, and when its credential was issued and ends, while it's valid at `now`.
+    /// `peer`'s tags, and when its credential was issued and ends, while it counts at `now`.
     pub fn standing(&self, peer: &EndpointId, now: u64) -> Option<Standing> {
         let held = self.read();
         let own = self.own();
-        let entry = entry(&held, &own, peer).filter(|h| h.valid_at(now))?;
+        let entry = counted(&held, &own, peer, now)?;
         Some(Standing {
             tags: entry.verified.identity.tags.clone(),
             issued: entry.credential.issued(),
@@ -435,41 +428,51 @@ impl CertCache {
         self.read().values().map(|h| h.credential.clone()).collect()
     }
 
-    /// Nodes with a credential valid at `now`, and their identities.
+    /// Other nodes with a credential that counts at `now`, and their identities.
     pub fn members(&self, now: u64) -> Vec<(EndpointId, Identity)> {
-        self.read()
-            .iter()
-            .filter(|(_, h)| h.valid_at(now))
-            .map(|(peer, h)| (*peer, h.verified.identity.clone()))
+        let held = self.read();
+        let own = self.own();
+        let me = me(&own);
+        identities(counting(&held, &own, now, |_| true))
+            .filter(|(node, _)| Some(*node) != me)
             .collect()
     }
 
     /// Other machines whose credential matches any of `from` at `now`, with their names, the
     /// same way rules match them.
     pub fn matching(&self, from: &[Selector], now: u64) -> Vec<(EndpointId, String)> {
-        let peers: Vec<EndpointId> = self.read().keys().copied().collect();
-        peers
+        let held = self.read();
+        let own = self.own();
+        let sign_in = self.sign_in.read().expect("cert cache lock poisoned");
+        let me = me(&own);
+        let others: Vec<_> = counting(&held, &own, now, |_| true)
             .into_iter()
-            .filter_map(|peer| {
-                self.with_people(&peer, now, |identity, people, unique_name| {
-                    let count = people != People::Ignored;
-                    from.iter()
-                        .any(|s| s.matches(&peer, identity, count, unique_name))
-                        .then(|| (peer, identity.name.clone()))
-                })
-                .flatten()
+            .filter(|(node, _)| Some(*node) != me)
+            .collect();
+        let mut holders: HashMap<&str, usize> = HashMap::new();
+        for (_, h) in &others {
+            *holders
+                .entry(h.verified.identity.name.as_str())
+                .or_default() += 1;
+        }
+        others
+            .iter()
+            .filter_map(|(peer, h)| {
+                let identity = &h.verified.identity;
+                let count = people(sign_in.as_ref(), h, now) != People::Ignored;
+                let unique_name = || holders[identity.name.as_str()] == 1;
+                from.iter()
+                    .any(|s| s.matches(peer, identity, count, &unique_name))
+                    .then(|| (*peer, identity.name.clone()))
             })
             .collect()
     }
 
-    /// [`CertCache::members`], and this node when its own credential is valid.
+    /// [`CertCache::members`], and this node when its own credential counts.
     pub fn members_and_own(&self, now: u64) -> Vec<(EndpointId, Identity)> {
-        let own = self
-            .own()
-            .as_ref()
-            .filter(|(_, h)| h.valid_at(now))
-            .map(|(node, h)| (*node, h.verified.identity.clone()));
-        self.members(now).into_iter().chain(own).collect()
+        let held = self.read();
+        let own = self.own();
+        identities(counting(&held, &own, now, |_| true)).collect()
     }
 
     /// Notified with a new version whenever credentials are added, replaced or dropped.
@@ -571,6 +574,87 @@ fn entry<'a>(
 ) -> Option<&'a Held> {
     held.get(peer)
         .or_else(|| own.as_ref().filter(|(me, _)| me == peer).map(|(_, h)| h))
+}
+
+/// What's held for `peer`, if it counts at `now` (see [`counting`]).
+fn counted<'a>(
+    held: &'a HashMap<EndpointId, Held>,
+    own: &'a Option<(EndpointId, Held)>,
+    peer: &EndpointId,
+    now: u64,
+) -> Option<&'a Held> {
+    let entry = entry(held, own, peer).filter(|h| h.valid_at(now))?;
+    let name = &entry.verified.identity.name;
+    if name.is_empty() {
+        return Some(entry);
+    }
+    let issued = entry.credential.issued();
+    let signer = entry.credential.signer();
+    let superseded = held.values().chain(own.iter().map(|(_, h)| h)).any(|h| {
+        h.credential.issued() > issued
+            && h.valid_at(now)
+            && h.verified.identity.name == *name
+            && h.credential.signer() == signer
+    });
+    (!superseded).then_some(entry)
+}
+
+fn people(sign_in: Option<&SignIn>, entry: &Held, now: u64) -> People {
+    let signed_in = |sign_in: &SignIn| {
+        entry
+            .verified
+            .issued_under
+            .is_some_and(|id| sign_in.auth.contains(&id))
+    };
+    match sign_in {
+        None => People::Count,
+        Some(sign_in) if signed_in(sign_in) => People::Count,
+        Some(sign_in) if now < sign_in.from => People::CountUntil(sign_in.from),
+        Some(_) => People::Ignored,
+    }
+}
+
+/// The credentials `pick` chooses that count at `now`, others' and this machine's own: valid,
+/// and issued last of those with the same name from the same signer (all of them, when issued
+/// in the same second). An issuer that gives a name to a new key, as when a machine was
+/// reinstalled, so takes it from the old key, which then counts for nothing until its
+/// certificate runs out.
+fn counting<'a>(
+    held: &'a HashMap<EndpointId, Held>,
+    own: &'a Option<(EndpointId, Held)>,
+    now: u64,
+    pick: impl Fn(&Held) -> bool,
+) -> Vec<(EndpointId, &'a Held)> {
+    let mut unnamed = Vec::new();
+    let mut newest: HashMap<(&str, Signer), Vec<(EndpointId, &Held)>> = HashMap::new();
+    let every = held.iter().chain(own.iter().map(|(node, h)| (node, h)));
+    for (node, h) in every.filter(|(_, h)| h.valid_at(now) && pick(h)) {
+        let name = h.verified.identity.name.as_str();
+        if name.is_empty() {
+            unnamed.push((*node, h));
+            continue;
+        }
+        let kept = newest.entry((name, h.credential.signer())).or_default();
+        let kept_issued = kept.first().map(|(_, k)| k.credential.issued());
+        match kept_issued.map(|issued| h.credential.issued().cmp(&issued)) {
+            Some(Ordering::Less) => {}
+            Some(Ordering::Equal) => kept.push((*node, h)),
+            Some(Ordering::Greater) | None => *kept = vec![(*node, h)],
+        }
+    }
+    unnamed.extend(newest.into_values().flatten());
+    unnamed
+}
+
+fn identities(counting: Vec<(EndpointId, &Held)>) -> impl Iterator<Item = (EndpointId, Identity)> {
+    counting
+        .into_iter()
+        .map(|(node, h)| (node, h.verified.identity.clone()))
+}
+
+/// This machine's node, when it has a credential.
+fn me(own: &Option<(EndpointId, Held)>) -> Option<EndpointId> {
+    own.as_ref().map(|(me, _)| *me)
 }
 
 impl Selector {
@@ -938,6 +1022,29 @@ mod tests {
             node
         }
 
+        /// A node holding a cert with `member`'s claims from a new issuer allowed any name, as
+        /// someone else claiming a name would.
+        fn admit_elsewhere(net: &Net, member: Member) -> EndpointId {
+            let node = node();
+            let now = cert::now();
+            let chain = issued_by(net, &SecretKey::generate(), "*", node, member, now - 60);
+            insert(net, chain, node, now);
+            node
+        }
+
+        fn insert(net: &Net, chain: Chain, node: EndpointId, now: u64) {
+            let revocations = Revocations::new(net.id);
+            net.certs
+                .insert(
+                    Credential::Chain(chain),
+                    Source::Subject,
+                    &net.trust(&revocations),
+                    &node,
+                    now,
+                )
+                .unwrap();
+        }
+
         fn policy(net: &Net, rules: &str) -> CertPolicy {
             let config = Config::parse(&format!(
                 "[network]\nid = \"{}\"\n{rules}\n[expose]\nforward = [\"127.0.0.1:22\"]\nroutes = [\"192.168.1.0/24\"]\n",
@@ -1033,9 +1140,27 @@ mod tests {
 
         /// A chain for `node` named `ci-x`, signed by an issuer limited to `ci-*`.
         fn from_issuer(net: &Net, issuer: &SecretKey, node: EndpointId, not_before: u64) -> Chain {
+            let member = Member {
+                name: "ci-x".into(),
+                ..Member::default()
+            };
+            issued_by(net, issuer, "ci-*", node, member, not_before)
+        }
+
+        /// A chain for `node` with `member`'s claims, valid for an hour, signed by an issuer
+        /// allowed the names `names` and any tags.
+        fn issued_by(
+            net: &Net,
+            issuer: &SecretKey,
+            names: &str,
+            node: EndpointId,
+            member: Member,
+            not_before: u64,
+        ) -> Chain {
             let limits = IssuerLimits {
                 max_ttl: 86_400,
-                names: vec!["ci-*".into()],
+                names: vec![names.into()],
+                tags: vec!["*".into()],
                 ..IssuerLimits::default()
             };
             let issuer_body = CertBody::new(
@@ -1052,10 +1177,7 @@ mod tests {
                 node,
                 not_before,
                 3_600,
-                Claims::Member(Member {
-                    name: "ci-x".into(),
-                    ..Member::default()
-                }),
+                Claims::Member(member),
             );
             Chain {
                 member: Cert::sign(body, issuer).unwrap(),
@@ -1247,7 +1369,7 @@ mod tests {
             let p = policy(&net, "[[allow]]\nfrom = [\"name:n\"]\ncaps = [\"exec\"]");
             let real = admit(&net, tagged(&[]));
             assert!(p.authorize(&real, &Capability::Exec));
-            let impostor = admit(&net, tagged(&[]));
+            let impostor = admit_elsewhere(&net, tagged(&[]));
             assert!(!p.authorize(&impostor, &Capability::Exec));
             assert!(!p.authorize(&real, &Capability::Exec));
         }
@@ -1257,7 +1379,7 @@ mod tests {
             let net = net();
             let real = admit(&net, tagged(&[]));
             assert_eq!(net.certs.find_name("n", cert::now()), [real]);
-            let impostor = admit(&net, tagged(&[]));
+            let impostor = admit_elsewhere(&net, tagged(&[]));
             let mut holders = net.certs.find_name("n", cert::now());
             holders.sort();
             let mut both = [real, impostor];
@@ -1269,7 +1391,7 @@ mod tests {
         fn matching_finds_machines_as_rules_would() {
             let net = net();
             let cp = admit(&net, tagged(&["cp"]));
-            admit(&net, tagged(&["laptop"]));
+            admit_elsewhere(&net, tagged(&["laptop"]));
             let now = cert::now();
             let tag = [Selector::Tag("cp".into())];
             assert_eq!(net.certs.matching(&tag, now), [(cp, "n".to_string())]);
@@ -1280,6 +1402,93 @@ mod tests {
                     .matching(&[Selector::Name("n".into())], now)
                     .is_empty()
             );
+        }
+
+        #[test]
+        fn a_name_its_signer_gives_a_new_key_leaves_the_old_key_nothing() {
+            let net = net();
+            let p = policy(
+                &net,
+                "[[allow]]\nfrom = [\"tag:server\"]\ncaps = [\"exec\"]\n\
+                 [[allow]]\nfrom = [\"name:n\"]\ncaps = [\"shell\"]",
+            );
+            let now = cert::now();
+            let (old, new) = (node(), node());
+            let server = || tagged(&["server"]);
+            insert(
+                &net,
+                chain(&net, old, server(), now - 600, 86_400),
+                old,
+                now,
+            );
+            assert!(p.authorize(&old, &Capability::Shell));
+
+            insert(&net, chain(&net, new, server(), now - 60, 86_400), new, now);
+            assert!(p.authorize(&new, &Capability::Exec));
+            assert!(p.authorize(&new, &Capability::Shell));
+            assert!(!p.is_member(&old));
+            assert!(!p.authorize(&old, &Capability::Exec));
+            assert_eq!(net.certs.find_name("n", now), [new]);
+            let members: Vec<_> = net.certs.members(now).into_iter().map(|(n, _)| n).collect();
+            assert_eq!(members, [new]);
+            assert!(net.certs.standing(&old, now).is_none());
+            // Still passed on, so every member comes to the same answer.
+            assert!(net.certs.credential(&old).is_some());
+        }
+
+        #[test]
+        fn the_old_key_counts_again_if_the_newer_certificate_runs_out_first() {
+            let net = net();
+            let now = cert::now();
+            let (old, new) = (node(), node());
+            insert(
+                &net,
+                chain(&net, old, tagged(&[]), now - 600, 86_400),
+                old,
+                now,
+            );
+            insert(&net, chain(&net, new, tagged(&[]), now - 60, 600), new, now);
+            assert_eq!(net.certs.find_name("n", now), [new]);
+            assert_eq!(net.certs.find_name("n", now + 3_600), [old]);
+        }
+
+        #[test]
+        fn a_name_signed_twice_in_the_same_second_is_held_by_both() {
+            let net = net();
+            let now = cert::now();
+            let (a, b) = (node(), node());
+            insert(&net, chain(&net, a, tagged(&[]), now - 60, 86_400), a, now);
+            insert(&net, chain(&net, b, tagged(&[]), now - 60, 86_400), b, now);
+            let mut holders = net.certs.find_name("n", now);
+            holders.sort();
+            let mut both = [a, b];
+            both.sort();
+            assert_eq!(holders, both);
+        }
+
+        #[test]
+        fn a_newer_claim_from_another_signer_takes_nothing() {
+            let net = net();
+            let p = policy(
+                &net,
+                "[[allow]]\nfrom = [\"tag:server\"]\ncaps = [\"exec\"]",
+            );
+            let now = cert::now();
+            let real = node();
+            insert(
+                &net,
+                chain(&net, real, tagged(&["server"]), now - 600, 86_400),
+                real,
+                now,
+            );
+            let other = admit_elsewhere(&net, tagged(&["server"]));
+            let mut holders = net.certs.find_name("n", now);
+            holders.sort();
+            let mut both = [real, other];
+            both.sort();
+            assert_eq!(holders, both);
+            assert!(p.authorize(&real, &Capability::Exec));
+            assert!(p.authorize(&other, &Capability::Exec));
         }
 
         #[test]

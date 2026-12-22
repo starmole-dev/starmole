@@ -187,6 +187,12 @@ replaces older ones. It spreads through the same sync as the certificates, and i
 soon as it changes. A machine that gets it drops the revoked certificates, removes their tun
 routes and closes their connections.
 
+An issuer without the network key can't revoke, but it can move a name. Of two certificates
+for the same name from the same signer, the one issued later wins, and the other counts for
+nothing, tags included, until it runs out. So when the issuer invites a reinstalled machine
+under its old name, the old key stops working wherever the new certificate has spread.
+Certificates from different signers, or issued in the same second, leave the name to neither.
+
 `starmole revoke` signs the list on the machine that holds `network.key`, reading the key
 itself, and hands it to the daemon there to spread. So do `starmole net auth` and `starmole
 net rules` for the network policy. The daemon never reads the key: a bug in it, or in

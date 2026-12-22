@@ -140,13 +140,7 @@ impl Credential {
     /// signer of `held` or the network key: otherwise any issuer, however limited, could
     /// sign a fresh certificate for someone else's key and push out theirs.
     pub fn replaces(&self, held: &Self, source: Source, network: &NetworkId) -> bool {
-        let same_signer = match (self, held) {
-            (Self::Chain(new), Self::Chain(old)) => {
-                new.member.body.issuer == old.member.body.issuer
-            }
-            (Self::Ssh(new), Self::Ssh(old)) => new.ca_fingerprint() == old.ca_fingerprint(),
-            (Self::Chain(_), Self::Ssh(_)) | (Self::Ssh(_), Self::Chain(_)) => false,
-        };
+        let same_signer = self.signer() == held.signer();
         let from_network_key = matches!(
             self,
             Self::Chain(chain) if chain.member.body.issuer == *network.public_key()
@@ -154,6 +148,14 @@ impl Credential {
         match source {
             Source::Subject => !same_signer || self.supersedes(held),
             Source::Relayed => (same_signer || from_network_key) && self.supersedes(held),
+        }
+    }
+
+    /// Who signed it: the issuer's key for a chain, the CA's fingerprint for an SSH cert.
+    pub(crate) fn signer(&self) -> Signer {
+        match self {
+            Self::Chain(chain) => Signer::Key(chain.member.body.issuer),
+            Self::Ssh(cert) => Signer::Ca(cert.ca_fingerprint()),
         }
     }
 
@@ -165,6 +167,13 @@ impl Credential {
             order => order == Ordering::Greater,
         }
     }
+}
+
+/// Who signed a credential.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Signer {
+    Key(iroh::PublicKey),
+    Ca(String),
 }
 
 /// Where a credential came from.
