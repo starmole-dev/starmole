@@ -168,7 +168,8 @@ program runs on the auth service, so the machines signing in need nothing but
 `starmole login`.
 
 Every sign-in shows up in `starmole log` as `exchange.issued` or `exchange.refused`, with
-the kind and the name or reason. At most 16 run at once.
+the kind and the name or reason. A machine has one at a time, and at most 16 run at once. One more ends the oldest from a
+machine that isn't a member yet, so strangers who never finish can't keep others out.
 
 ### On the machine signing in
 

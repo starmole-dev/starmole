@@ -14,8 +14,9 @@
 //! | `{"claims": {"user": "...", "groups": [...], ...}}` | the proof checks out |
 //! | `{"refuse": "reason"}` | it doesn't |
 
+use std::collections::VecDeque;
 use std::process::Stdio;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -24,7 +25,9 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 use starmole_core::audit;
-use starmole_core::cert::{self, Cert, CertBody, Chain, Claims as CertClaims, Member, Revocations};
+use starmole_core::cert::{
+    self, Cert, CertBody, Chain, Claims as CertClaims, IssuerLimits, Member, Revocations,
+};
 use starmole_core::config::ExchangeConfig;
 use starmole_core::exchange::{Answer, Hello, OlderHello, Step};
 use starmole_core::framing::{read_frame_or, read_frame_within, write_frame};
@@ -35,7 +38,7 @@ use starmole_core::naming;
 use starmole_core::policy::CertCache;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Semaphore;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 /// How long a whole sign-in may take, a sign-in at an identity provider included.
@@ -96,13 +99,77 @@ impl Refusal {
 /// Sign-ins at once. Anyone may start one, and each runs a program, so there's a cap.
 const MAX_SIGN_INS: usize = 16;
 
+/// The sign-ins under way, oldest first.
+#[derive(Debug, Default)]
+struct Slots(Mutex<VecDeque<Entry>>);
+
+#[derive(Debug)]
+struct Entry {
+    peer: EndpointId,
+    /// Whether it was a member already when it started.
+    member: bool,
+    /// Told when the sign-in has to make room for another.
+    ended: Arc<Notify>,
+}
+
+/// A place among the [`Slots`], given back when dropped.
+struct Slot<'a> {
+    slots: &'a Slots,
+    ended: Arc<Notify>,
+}
+
+impl Slots {
+    /// Takes a place for `peer`, ending the sign-in it had under way, if any. When all are
+    /// taken it ends the oldest one by a stranger: refusing the new one instead would let
+    /// strangers who never finish keep everyone else out. Members aren't ended for others, so
+    /// `None` when they have all the places.
+    fn take(&self, peer: EndpointId, member: bool) -> Option<Slot<'_>> {
+        let mut entries = self.0.lock().expect("sign-in slots lock poisoned");
+        let own = entries.iter().position(|entry| entry.peer == peer);
+        let ending = match own {
+            None if entries.len() >= MAX_SIGN_INS => {
+                Some(entries.iter().position(|entry| !entry.member)?)
+            }
+            own => own,
+        };
+        if let Some(entry) = ending.and_then(|at| entries.remove(at)) {
+            entry.ended.notify_one();
+        }
+        let ended = Arc::new(Notify::new());
+        entries.push_back(Entry {
+            peer,
+            member,
+            ended: ended.clone(),
+        });
+        Some(Slot { slots: self, ended })
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut entries = self.slots.0.lock().expect("sign-in slots lock poisoned");
+        entries.retain(|entry| !Arc::ptr_eq(&entry.ended, &self.ended));
+    }
+}
+
+/// What a sign-in goes by.
+struct Terms {
+    /// This node's issuer certificate from the network policy.
+    issuer: Cert,
+    limits: IssuerLimits,
+    /// The command that checks the proof.
+    verifier: String,
+    /// The longest certificate the config allows, in seconds.
+    ttl: u64,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ExchangeServer {
     key: SecretKey,
     membership: Membership,
     certs: Arc<CertCache>,
     config: Arc<RwLock<ExchangeConfig>>,
-    slots: Arc<Semaphore>,
+    slots: Arc<Slots>,
 }
 
 impl ProtocolHandler for ExchangeServer {
@@ -145,7 +212,7 @@ impl ExchangeServer {
             membership,
             certs,
             config,
-            slots: Arc::new(Semaphore::new(MAX_SIGN_INS)),
+            slots: Arc::default(),
         }
     }
 
@@ -158,14 +225,7 @@ impl ExchangeServer {
         .await
         .context("timed out waiting for a sign-in")??
         .context("stream closed before a sign-in")?;
-        let signed = match self.slots.try_acquire() {
-            Ok(_slot) => {
-                tokio::time::timeout(SIGN_IN_TIMEOUT, self.sign_in(peer, &hello, &mut stream))
-                    .await
-                    .unwrap_or_else(|_| Err(Refusal::new("the sign-in took too long")))
-            }
-            Err(_) => Err(Refusal::new("too many sign-ins at once; try again shortly")),
-        };
+        let signed = self.sign_in_within_limits(peer, &hello, &mut stream).await;
         let kind = &hello.kind;
         let step = match signed {
             Ok(chain) => {
@@ -186,12 +246,31 @@ impl ExchangeServer {
         Ok(())
     }
 
-    async fn sign_in(
+    /// Signs `peer` in, in one of the [`Slots`]. What can't succeed anyway doesn't get one.
+    async fn sign_in_within_limits(
         &self,
         peer: EndpointId,
         hello: &Hello,
         stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     ) -> Result<Chain, Refusal> {
+        let terms = self.terms(hello)?;
+        let member = self
+            .certs
+            .with_identity(&peer, cert::now(), |_| ())
+            .is_some();
+        let too_many = || Refusal::new("too many sign-ins at once; try again shortly");
+        let slot = self.slots.take(peer, member).ok_or_else(too_many)?;
+        tokio::select! {
+            signed = self.sign_in(peer, hello, terms, stream) => signed,
+            () = slot.ended.notified() => Err(too_many()),
+            () = tokio::time::sleep(SIGN_IN_TIMEOUT) => {
+                Err(Refusal::new("the sign-in took too long"))
+            }
+        }
+    }
+
+    /// What this node goes by for `hello`, if it's an auth service that takes it.
+    fn terms(&self, hello: &Hello) -> Result<Terms, Refusal> {
         let me = self.key.public();
         let now = cert::now();
         let policy = self
@@ -224,7 +303,28 @@ impl ExchangeServer {
                 hello.kind
             ))
         })?;
+        Ok(Terms {
+            issuer: service.cert.clone(),
+            limits,
+            verifier,
+            ttl,
+        })
+    }
 
+    async fn sign_in(
+        &self,
+        peer: EndpointId,
+        hello: &Hello,
+        terms: Terms,
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    ) -> Result<Chain, Refusal> {
+        let Terms {
+            issuer,
+            limits,
+            verifier,
+            ttl,
+        } = terms;
+        let now = cert::now();
         let claims = run_verifier(&verifier, peer, hello, stream).await?;
         match claims.name.as_deref() {
             Some("") => return Err(Refusal::new("the verifier gave the machine an empty name")),
@@ -238,7 +338,7 @@ impl ExchangeServer {
         let ttl = [
             ttl,
             limits.max_ttl,
-            service.cert.body.not_after.saturating_sub(now),
+            issuer.body.not_after.saturating_sub(now),
         ]
         .into_iter()
         .chain(claims.ttl)
@@ -254,7 +354,7 @@ impl ExchangeServer {
                 member.name
             )));
         }
-        self.sign(peer, member, ttl, now, &service.cert)
+        self.sign(peer, member, ttl, now, &issuer)
             .map_err(Refusal::internal)
     }
 
@@ -418,4 +518,64 @@ async fn to_machine(stream: &mut (impl AsyncWrite + Unpin), step: &Step) -> Resu
     write_frame(stream, step)
         .await
         .map_err(|e| Refusal::internal(e.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer() -> EndpointId {
+        SecretKey::generate().public()
+    }
+
+    /// Whether `slot` was told to make room.
+    async fn ended(slot: &Slot<'_>) -> bool {
+        let told = tokio::time::timeout(Duration::ZERO, slot.ended.notified());
+        told.await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_full_house_ends_the_oldest_stranger_and_no_member() {
+        let slots = Slots::default();
+        let member = slots.take(peer(), true).unwrap();
+        let mut strangers: Vec<_> = (1..MAX_SIGN_INS)
+            .map(|_| slots.take(peer(), false).unwrap())
+            .collect();
+        assert!(!ended(&strangers[0]).await, "there was room");
+
+        let newest = slots.take(peer(), false).unwrap();
+        assert!(ended(&strangers[0]).await);
+        assert!(!ended(&strangers[1]).await);
+        assert!(!ended(&member).await);
+
+        // The one ended gives back nothing, as its place is taken; another does.
+        strangers.remove(0);
+        strangers.remove(0);
+        let _more = slots.take(peer(), false).unwrap();
+        assert!(!ended(&strangers[0]).await, "there was room");
+        assert!(!ended(&newest).await);
+    }
+
+    #[test]
+    fn members_with_all_the_places_keep_them() {
+        let slots = Slots::default();
+        let mut members: Vec<_> = (0..MAX_SIGN_INS)
+            .map(|_| slots.take(peer(), true).unwrap())
+            .collect();
+        assert!(slots.take(peer(), false).is_none());
+        assert!(slots.take(peer(), true).is_none());
+        members.pop();
+        assert!(slots.take(peer(), false).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_machine_has_one_sign_in_at_a_time() {
+        let slots = Slots::default();
+        let (machine, other) = (peer(), slots.take(peer(), false).unwrap());
+        let first = slots.take(machine, true).unwrap();
+        let _second = slots.take(machine, true).unwrap();
+        assert!(ended(&first).await);
+        assert!(!ended(&other).await);
+        assert_eq!(slots.0.lock().unwrap().len(), 2);
+    }
 }

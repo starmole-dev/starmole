@@ -11,7 +11,7 @@ use starmole_core::cert::{self, Cert, CertBody, Chain, Claims, IssuerLimits, Mem
 use starmole_core::exchange::{self, Hello, Step};
 use starmole_core::framing::{read_frame, write_frame};
 use starmole_core::network::NetworkId;
-use starmole_core::testing::bind;
+use starmole_core::testing::{bind, loopback_addr};
 use starmole_core::{EndpointId, SecretKey};
 
 /// Takes proof `letmein`, says hello, asks for a code and wants `42`. A proof ending in
@@ -229,6 +229,48 @@ async fn the_verifier_decides_who_gets_in() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("doesn't take oidc proofs"), "{err}");
+}
+
+#[tokio::test]
+async fn strangers_who_never_answer_cant_keep_others_from_signing_in() {
+    let m = Mesh::start().await;
+    let auth = loopback_addr(m.auth.daemon.endpoint());
+    let mut waiting = Vec::new();
+    // As many as the auth service takes at once, each asked for a code it never gives.
+    for _ in 0..16 {
+        let endpoint = bind().await;
+        let conn = endpoint
+            .connect(auth.clone(), exchange::ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        let hello = Hello::new(m.net.id, "test".into(), "letmein".into());
+        write_frame(&mut send, &hello).await.unwrap();
+        loop {
+            match read_frame(&mut recv).await.unwrap().unwrap() {
+                Step::Ask { .. } => break,
+                Step::Show(_) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        waiting.push((endpoint, conn, send, recv));
+    }
+
+    // One that can't succeed takes nobody's place.
+    let err = m.sign_in("oidc", "letmein", "42").await.unwrap_err();
+    assert!(err.to_string().contains("doesn't take oidc"), "{err}");
+    let (.., first) = &mut waiting[0];
+    let wait = std::time::Duration::from_millis(300);
+    let told = tokio::time::timeout(wait, read_frame::<_, Step>(first)).await;
+    assert!(told.is_err(), "the oldest is still waiting for an answer");
+
+    m.sign_in("test", "letmein", "42").await.unwrap();
+
+    let (.., first) = &mut waiting[0];
+    match read_frame(first).await.unwrap().unwrap() {
+        Step::Refused(why) => assert!(why.contains("too many sign-ins"), "{why}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
