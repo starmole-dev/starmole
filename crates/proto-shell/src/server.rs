@@ -9,7 +9,7 @@ use iroh::EndpointId;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use starmole_core::audit;
-use starmole_core::framing::{read_frame, write_frame};
+use starmole_core::framing::{read_frame_within, write_frame};
 use starmole_core::policy::{Capability, Policy};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
@@ -21,8 +21,8 @@ use crate::channels::{ChannelMsg, Channels, ServerForwards};
 use crate::drain::Drain;
 use crate::pty::{self, Pty};
 use crate::{
-    ClientFrame, NO_LONGER_ALLOWED, ServerFrame, ShellReply, ShellRequest, Slot, is_forwarded_env,
-    refused, runner, spawn_frame_reader,
+    ClientFrame, FRAMES_AHEAD, MAX_REQUEST, NO_LONGER_ALLOWED, ServerFrame, ShellReply,
+    ShellRequest, Slot, is_forwarded_env, refused, runner, spawn_frame_reader,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -80,10 +80,11 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin,
 {
-    let request: ShellRequest = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut recv))
-        .await
-        .context("timed out waiting for shell request")??
-        .context("stream closed before shell request")?;
+    let request: ShellRequest =
+        tokio::time::timeout(REQUEST_TIMEOUT, read_frame_within(&mut recv, MAX_REQUEST))
+            .await
+            .context("timed out waiting for shell request")??
+            .context("stream closed before shell request")?;
 
     if !policy.authorize(&peer, &Capability::Shell) {
         tracing::warn!(target: audit::TARGET, event = "shell.denied", %peer, "shell denied");
@@ -294,7 +295,7 @@ fn spawn_reader(mut reader: File) -> mpsc::Receiver<Vec<u8>> {
 
 /// Writes PTY input on a blocking thread.
 fn spawn_writer(mut writer: File) -> mpsc::Sender<Vec<u8>> {
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(FRAMES_AHEAD);
     std::thread::spawn(move || {
         while let Some(data) = rx.blocking_recv() {
             if writer

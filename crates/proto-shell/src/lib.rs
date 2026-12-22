@@ -22,7 +22,7 @@ use anyhow::{Context, Result, anyhow};
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use starmole_core::audit;
-use starmole_core::framing::read_frame;
+use starmole_core::framing::{read_frame, read_frame_within};
 use starmole_core::policy::{self, Capability, Policy};
 
 use crate::account::{Account, Runner};
@@ -164,17 +164,25 @@ where
         .context("server closed the stream before replying")
 }
 
-/// Decodes frames on a separate task, since `read_frame` isn't cancel-safe and can't sit
-/// directly in a `select!`. The channel closes when the stream ends or a frame is bad.
+/// The largest request for a session. Linux takes no longer command than half of this.
+const MAX_REQUEST: usize = 256 * 1024;
+/// The largest frame a client sends during one, twice what it reads at a time.
+const MAX_CLIENT_FRAME: usize = 128 * 1024;
+/// Frames read ahead of what the session has taken. With their size this is what a client can
+/// have waiting here, beyond what QUIC holds back.
+const FRAMES_AHEAD: usize = 8;
+
+/// Decodes a client's frames on a separate task, since reading one isn't cancel-safe and can't
+/// sit directly in a `select!`. The channel closes when the stream ends or a frame is bad.
 fn spawn_frame_reader<R, T>(mut recv: R) -> tokio::sync::mpsc::Receiver<T>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     T: serde::de::DeserializeOwned + Send + 'static,
 {
-    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    let (tx, rx) = tokio::sync::mpsc::channel(FRAMES_AHEAD);
     tokio::spawn(async move {
         loop {
-            match starmole_core::framing::read_frame(&mut recv).await {
+            match read_frame_within(&mut recv, MAX_CLIENT_FRAME).await {
                 Ok(Some(frame)) => {
                     if tx.send(frame).await.is_err() {
                         break;

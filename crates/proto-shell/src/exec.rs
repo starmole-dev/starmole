@@ -17,7 +17,7 @@ use iroh::endpoint::{Connection, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use serde::{Deserialize, Serialize};
 use starmole_core::audit;
-use starmole_core::framing::{read_frame, write_frame};
+use starmole_core::framing::{read_frame, read_frame_within, write_frame};
 use starmole_core::policy::{Capability, Policy};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
@@ -27,8 +27,8 @@ use tokio::time::Instant;
 use crate::channels::{ChannelMsg, Channels, ClientForwards, Forward, ServerForwards};
 use crate::drain::Drain;
 use crate::{
-    NO_LONGER_ALLOWED, REPLY_TIMEOUT, ShellReply, Slot, forwarded_env, is_forwarded_env,
-    read_reply, refused, runner, spawn_frame_reader,
+    MAX_REQUEST, NO_LONGER_ALLOWED, REPLY_TIMEOUT, ShellReply, Slot, forwarded_env,
+    is_forwarded_env, read_reply, refused, runner, spawn_frame_reader,
 };
 
 pub const ALPN: &[u8] = b"starmole/exec/1";
@@ -128,10 +128,11 @@ pub async fn serve<R>(
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
-    let request: ExecRequest = tokio::time::timeout(REQUEST_TIMEOUT, read_frame(&mut recv))
-        .await
-        .context("timed out waiting for exec request")??
-        .context("stream closed before exec request")?;
+    let request: ExecRequest =
+        tokio::time::timeout(REQUEST_TIMEOUT, read_frame_within(&mut recv, MAX_REQUEST))
+            .await
+            .context("timed out waiting for exec request")??
+            .context("stream closed before exec request")?;
 
     if !policy.authorize(&peer, &Capability::Exec) {
         tracing::warn!(target: audit::TARGET, event = "exec.denied", %peer, "exec denied");
@@ -183,6 +184,8 @@ where
     };
     let mut group = ProcessGroup(child.id());
     let command = request.command.join(" ");
+    // It can be large, and the session long.
+    drop(request);
     write_frame(&mut send, &ShellReply::Ok).await?;
     tracing::info!(
         target: audit::TARGET,

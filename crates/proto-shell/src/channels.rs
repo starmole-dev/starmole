@@ -17,8 +17,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 const CHUNK: usize = 16 * 1024;
@@ -47,18 +47,26 @@ pub enum ChannelMsg {
     },
 }
 
-/// Open channels on one side of a session. Cloneable so any task reading session frames
-/// can hand channel messages to it.
-type Writers = HashMap<u32, mpsc::Sender<Vec<u8>>>;
+type Writers = HashMap<u32, mpsc::Sender<Waiting>>;
+
+/// Data for a channel's local end, with its share of the session's [`MAX_WAITING`].
+type Waiting = (Vec<u8>, OwnedSemaphorePermit);
 
 /// Chunks held for a channel whose local end isn't reading. Past that the channel closes,
 /// so a stalled connection can't make the other side buffer without limit.
 const BACKLOG: usize = 64;
+/// Bytes held for all of a session's channels together.
+const MAX_WAITING: usize = 2 * 1024 * 1024;
+/// Channels a session may have open. An agent needs one per program that's asking it something.
+const MAX_CHANNELS: usize = 64;
 
+/// Open channels on one side of a session. Cloneable so any task reading session frames
+/// can hand channel messages to it.
 #[derive(Debug, Clone)]
 pub struct Channels {
     writers: Arc<Mutex<Writers>>,
     out: mpsc::Sender<ChannelMsg>,
+    waiting: Arc<Semaphore>,
 }
 
 impl Channels {
@@ -68,6 +76,7 @@ impl Channels {
         let channels = Self {
             writers: Arc::default(),
             out,
+            waiting: Arc::new(Semaphore::new(MAX_WAITING)),
         };
         (channels, rx)
     }
@@ -80,7 +89,11 @@ impl Channels {
             ChannelMsg::Data { id, data } => {
                 let mut writers = self.lock();
                 let full = writers.get(&id).is_some_and(|writer| {
-                    matches!(writer.try_send(data), Err(TrySendError::Full(_)))
+                    let size = u32::try_from(data.len()).unwrap_or(u32::MAX);
+                    let Ok(share) = self.waiting.clone().try_acquire_many_owned(size) else {
+                        return true;
+                    };
+                    matches!(writer.try_send((data, share)), Err(TrySendError::Full(_)))
                 });
                 if full {
                     tracing::debug!(id, "channel closed: its local end stopped reading");
@@ -96,20 +109,20 @@ impl Channels {
     }
 
     /// Reserves `id`; data for it is buffered until [`Channels::attach`].
-    fn register(&self, id: u32) -> mpsc::Receiver<Vec<u8>> {
+    fn register(&self, id: u32) -> mpsc::Receiver<Waiting> {
         let (tx, rx) = mpsc::channel(BACKLOG);
         self.lock().insert(id, tx);
         rx
     }
 
     /// Pumps `stream` both ways for channel `id` until either side closes.
-    fn attach<S>(&self, id: u32, stream: S, mut incoming: mpsc::Receiver<Vec<u8>>)
+    fn attach<S>(&self, id: u32, stream: S, mut incoming: mpsc::Receiver<Waiting>)
     where
         S: AsyncRead + AsyncWrite + Send + 'static,
     {
         let (mut read, mut write) = tokio::io::split(stream);
         tokio::spawn(async move {
-            while let Some(data) = incoming.recv().await {
+            while let Some((data, _share)) = incoming.recv().await {
                 if write.write_all(&data).await.is_err() {
                     break;
                 }
@@ -226,6 +239,9 @@ fn spawn_accept(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
+            if channels.lock().len() >= MAX_CHANNELS {
+                continue;
+            }
             let id = next_id.fetch_add(1, Ordering::Relaxed);
             let incoming = channels.register(id);
             if channels
@@ -321,5 +337,23 @@ mod tests {
             data: vec![0; 8],
         });
         assert!(!channels.lock().contains_key(&7));
+    }
+
+    #[tokio::test]
+    async fn channels_share_what_may_wait() {
+        let (channels, _out) = Channels::new();
+        let half = || vec![0; MAX_WAITING / 2];
+        let mut incoming: Vec<_> = (0..3).map(|id| channels.register(id)).collect();
+        for id in 0..3 {
+            channels.handle(ChannelMsg::Data { id, data: half() });
+        }
+        assert_eq!(channels.lock().len(), 2, "the last had no room");
+        // What's been written makes room again.
+        drop(incoming[0].recv().await);
+        channels.handle(ChannelMsg::Data {
+            id: 0,
+            data: half(),
+        });
+        assert!(channels.lock().contains_key(&0));
     }
 }
