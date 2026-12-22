@@ -23,7 +23,7 @@ use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use starmole_core::audit;
 use starmole_core::framing::read_frame;
-use starmole_core::policy::{Capability, Policy};
+use starmole_core::policy::{self, Capability, Policy};
 
 use crate::account::{Account, Runner};
 use crate::channels::{ChannelMsg, Forward};
@@ -121,6 +121,28 @@ fn runner(
     Ok((runner, name))
 }
 
+/// Why a session ended before its process did.
+const NO_LONGER_ALLOWED: &str = "ended: no longer allowed";
+
+/// Waits until `peer` may no longer use `cap` as `user`, whom [`runner`] picked.
+async fn refused(policy: &dyn Policy, peer: &EndpointId, cap: &Capability, user: &str) {
+    let root = starmole_core::euid() == 0;
+    policy::refused(|| may_run_as(policy, peer, cap, user, root)).await;
+}
+
+/// Whether `peer` may still use `cap` as `user`. A daemon that isn't root only has its own
+/// user to run anything as.
+fn may_run_as(
+    policy: &dyn Policy,
+    peer: &EndpointId,
+    cap: &Capability,
+    user: &str,
+    root: bool,
+) -> bool {
+    policy.authorize(peer, cap)
+        && account::choose(Some(user), &policy.users(peer, cap), user, root).is_ok()
+}
+
 /// How long a client waits for the server's [`ShellReply`]. The server answers as soon as
 /// the process has started, so a longer silence means the request or the reply got lost.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -216,9 +238,33 @@ pub enum ServerFrame {
 #[cfg(test)]
 mod tests {
     use iroh::SecretKey;
+    use starmole_core::config::Config;
     use starmole_core::framing::write_frame;
+    use starmole_core::policy::AllowlistPolicy;
 
     use super::*;
+
+    #[test]
+    fn a_session_needs_a_rule_for_the_user_it_runs_as() {
+        let peer = SecretKey::generate().public();
+        let policy = |caps: &str, users: &str| {
+            let config = format!(
+                "[[peer]]\nname = \"vega\"\nnode = \"{peer}\"\ncaps = {caps}\nas = {users}\n"
+            );
+            AllowlistPolicy::from_config(&Config::parse(&config).unwrap())
+        };
+        let may = |policy: &AllowlistPolicy, user, root| {
+            may_run_as(policy, &peer, &Capability::Shell, user, root)
+        };
+        let both = policy("[\"shell\"]", "[\"alice\", \"root\"]");
+        assert!(may(&both, "root", true) && may(&both, "alice", true));
+        let alice = policy("[\"shell\"]", "[\"alice\"]");
+        assert!(may(&alice, "alice", true));
+        assert!(!may(&alice, "root", true));
+        assert!(may(&alice, "me", false), "there is only one user to be");
+        let exec = policy("[\"exec\"]", "[\"alice\"]");
+        assert!(!may(&exec, "alice", true) && !may(&exec, "me", false));
+    }
 
     #[tokio::test]
     async fn a_silent_server_is_given_up_on() {

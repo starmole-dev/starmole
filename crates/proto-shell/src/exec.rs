@@ -27,8 +27,8 @@ use tokio::time::Instant;
 use crate::channels::{ChannelMsg, Channels, ClientForwards, Forward, ServerForwards};
 use crate::drain::Drain;
 use crate::{
-    REPLY_TIMEOUT, ShellReply, Slot, forwarded_env, is_forwarded_env, read_reply, runner,
-    spawn_frame_reader,
+    NO_LONGER_ALLOWED, REPLY_TIMEOUT, ShellReply, Slot, forwarded_env, is_forwarded_env,
+    read_reply, refused, runner, spawn_frame_reader,
 };
 
 pub const ALPN: &[u8] = b"starmole/exec/1";
@@ -188,7 +188,7 @@ where
         target: audit::TARGET,
         event = "exec.start",
         %peer,
-        user,
+        user = user.as_str(),
         command = command.as_str(),
         "exec started"
     );
@@ -206,38 +206,46 @@ where
     let mut output_done = false;
     let mut drain = Drain::new(DRAIN_AFTER_EXIT, LEFT_AT_EXIT);
 
-    while exit_code.is_none() || !output_done {
-        tokio::select! {
-            _ = &mut hangup => bail!("client disconnected"),
-            _ = send.stopped() => bail!("client stopped reading"),
-            Some(msg) = channel_out.recv() => {
-                write_frame(&mut send, &ExecServerFrame::Channel(msg)).await?;
-            }
-            frame = output.recv(), if !output_done && drain.open() => match frame {
-                Some(frame) => {
-                    let since = Instant::now();
-                    let bytes = match &frame {
-                        ExecServerFrame::Stdout(data) | ExecServerFrame::Stderr(data) => data.len(),
-                        ExecServerFrame::Channel(_) | ExecServerFrame::Exit(_) => 0,
-                    };
-                    write_frame(&mut send, &frame).await?;
-                    drain.sent(bytes, since);
+    let pump = async {
+        while exit_code.is_none() || !output_done {
+            tokio::select! {
+                _ = &mut hangup => bail!("client disconnected"),
+                _ = send.stopped() => bail!("client stopped reading"),
+                Some(msg) = channel_out.recv() => {
+                    write_frame(&mut send, &ExecServerFrame::Channel(msg)).await?;
                 }
-                None => output_done = true,
-            },
-            status = child.wait(), if exit_code.is_none() => {
-                let status = status?;
-                // Reaped: its id may be reused, and what it left running may keep going.
-                group.disarm();
-                exit_code = Some(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
-                drain.start();
+                frame = output.recv(), if !output_done && drain.open() => match frame {
+                    Some(frame) => {
+                        let since = Instant::now();
+                        let bytes = match &frame {
+                            ExecServerFrame::Stdout(data) | ExecServerFrame::Stderr(data) => data.len(),
+                            ExecServerFrame::Channel(_) | ExecServerFrame::Exit(_) => 0,
+                        };
+                        write_frame(&mut send, &frame).await?;
+                        drain.sent(bytes, since);
+                    }
+                    None => output_done = true,
+                },
+                status = child.wait(), if exit_code.is_none() => {
+                    let status = status?;
+                    // Reaped: its id may be reused, and what it left running may keep going.
+                    group.disarm();
+                    exit_code = Some(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)));
+                    drain.start();
+                }
+                () = drain.done(), if output.is_empty() || !drain.open() => break,
             }
-            () = drain.done(), if output.is_empty() || !drain.open() => break,
         }
-    }
 
-    let code = exit_code.expect("loop only ends after exit");
-    write_frame(&mut send, &ExecServerFrame::Exit(code)).await?;
+        let code = exit_code.expect("loop only ends after exit");
+        write_frame(&mut send, &ExecServerFrame::Exit(code)).await?;
+        Ok(code)
+    };
+    // Next to all of it, so a client that stops reading doesn't put it off.
+    let code = tokio::select! {
+        code = pump => code?,
+        () = refused(policy, &peer, &Capability::Exec, &user) => bail!(NO_LONGER_ALLOWED),
+    };
     tracing::info!(target: audit::TARGET, event = "exec.end", %peer, code, "exec ended");
     Ok(())
 }

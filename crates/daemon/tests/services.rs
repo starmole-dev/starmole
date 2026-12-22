@@ -318,3 +318,21 @@ async fn an_open_service_reaches_a_peer_entry_by_its_node() {
         format!("vega (node:{})", vega.id())
     );
 }
+
+#[tokio::test]
+async fn an_open_stream_ends_when_the_rule_for_its_service_goes() {
+    let echo = echo_server().await;
+    let services =
+        format!("[services.echo]\nconnect = \"{echo}\"\n[services.db]\nconnect = \"{echo}\"\n");
+    let rules =
+        |caps: &str| format!("[[allow]]\nfrom = [\"tag:laptop\"]\ncaps = [{caps}]\n{services}");
+    let (server, laptop) = pair(&rules("\"service:echo\", \"service:db\""), "").await;
+    let mut db = open(&laptop, &server, "db").await.unwrap();
+    let kept = open(&laptop, &server, "echo").await.unwrap();
+
+    let config = std::fs::read_to_string(server.path().join("config.toml")).unwrap();
+    reload(&server, &config.replace(", \"service:db\"", "")).await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), db.read_u8()).await;
+    assert!(ended.expect("still open").is_err());
+    assert_eq!(roundtrip(kept).await, b"ping", "the other went with it");
+}

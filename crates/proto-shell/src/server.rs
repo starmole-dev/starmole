@@ -21,8 +21,8 @@ use crate::channels::{ChannelMsg, Channels, ServerForwards};
 use crate::drain::Drain;
 use crate::pty::{self, Pty};
 use crate::{
-    ClientFrame, ServerFrame, ShellReply, ShellRequest, Slot, is_forwarded_env, runner,
-    spawn_frame_reader,
+    ClientFrame, NO_LONGER_ALLOWED, ServerFrame, ShellReply, ShellRequest, Slot, is_forwarded_env,
+    refused, runner, spawn_frame_reader,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,12 +118,15 @@ where
         target: audit::TARGET,
         event = "shell.start",
         %peer,
-        user,
+        user = user.as_str(),
         command = command.as_deref(),
         "shell session started"
     );
 
-    let code = session.run(recv, &mut send, &channels, channel_out).await?;
+    let refused = refused(policy, &peer, &Capability::Shell, &user);
+    let code = session
+        .run(recv, &mut send, &channels, channel_out, refused)
+        .await?;
     tracing::info!(target: audit::TARGET, event = "shell.end", %peer, code, "shell session ended");
     Ok(())
 }
@@ -152,13 +155,15 @@ impl Session {
         Ok(Self { pty, child })
     }
 
-    /// Pumps data until the child exits and returns its exit code.
+    /// Pumps data until the child exits and returns its exit code. Hangs up when `refused`
+    /// is done first.
     async fn run<R, W>(
         self,
         recv: R,
         send: &mut W,
         channels: &Channels,
         mut channel_out: mpsc::Receiver<ChannelMsg>,
+        refused: impl Future<Output = ()>,
     ) -> Result<i32>
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -182,7 +187,7 @@ impl Session {
         let mut exited = tokio::task::spawn_blocking(move || child.wait());
         let mut exit_code = None;
 
-        let result = async {
+        let pump = async {
             let mut output_done = false;
             let mut drain = Drain::new(DRAIN_AFTER_EXIT, LEFT_AT_EXIT);
 
@@ -229,10 +234,14 @@ impl Session {
             let code = exit_code.expect("loop only ends after exit");
             write_frame(send, &ServerFrame::Exit(code)).await?;
             Ok(code)
-        }
-        .await;
-        // The client went away or can't be written to before the shell was done: hang up
-        // on it, and stay until it's gone, so the session's place isn't free before then.
+        };
+        let result = tokio::select! {
+            result = pump => result,
+            () = refused => Err(anyhow!(NO_LONGER_ALLOWED)),
+        };
+        // It may no longer run, or the client went away or can't be written to before the shell
+        // was done: hang up on it, and stay until it's gone, so the session's place isn't free
+        // before then.
         if exit_code.is_none() {
             reap(&pty, exited).await;
         }
@@ -302,6 +311,7 @@ fn spawn_writer(mut writer: File) -> mpsc::Sender<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
     use std::process::Command;
 
     use super::*;
@@ -319,7 +329,7 @@ mod tests {
         let session = Session { pty, child };
         assert!(
             session
-                .run(recv, &mut send, &channels, channel_out)
+                .run(recv, &mut send, &channels, channel_out, pending())
                 .await
                 .is_err()
         );
@@ -335,6 +345,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_shell_that_is_no_longer_allowed_is_hung_up() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30"]);
+        let (pty, child) = Pty::spawn(cmd, 80, 24, None).unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        let (_client_send, recv) = tokio::io::duplex(64);
+        let (mut send, _client_recv) = tokio::io::duplex(64);
+        let (channels, channel_out) = Channels::new();
+        let session = Session { pty, child };
+        let refused = tokio::time::sleep(Duration::from_millis(100));
+        let ended = session.run(recv, &mut send, &channels, channel_out, refused);
+        assert_eq!(ended.await.unwrap_err().to_string(), NO_LONGER_ALLOWED);
+        // SAFETY: signal 0 only checks that the process exists.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "still running");
+    }
+
+    #[tokio::test]
     async fn a_shell_that_ignores_the_hangup_is_killed_before_the_session_ends() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "trap '' HUP; echo hi; sleep 30"]);
@@ -345,7 +372,9 @@ mod tests {
         drop(gone);
         let (channels, channel_out) = Channels::new();
         let session = Session { pty, child };
-        let ended = session.run(recv, &mut send, &channels, channel_out).await;
+        let ended = session
+            .run(recv, &mut send, &channels, channel_out, pending())
+            .await;
         assert!(ended.is_err());
         // SAFETY: signal 0 only checks that the process exists.
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "still running");

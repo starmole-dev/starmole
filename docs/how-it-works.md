@@ -217,7 +217,9 @@ machine that lost one says so, and which `starmole revoke` to run again.
 Sessions are allowed when they start. So that a right taken away also ends what it opened,
 each machine checks its open connections whenever certificates, rules or the policy change,
 when a certificate runs out or a signed rule ends, and every half minute besides, and closes
-those whose peer may no longer have them.
+those whose peer may no longer have them. Each session also checks every few
+seconds that its own local user, service or destination is still allowed, so it ends even when
+the peer keeps another right of the same kind.
 
 ## From a few machines to many
 

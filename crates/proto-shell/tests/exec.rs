@@ -1,16 +1,17 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use common::Slow;
-use iroh::SecretKey;
 use iroh::endpoint::Connection;
 use iroh::protocol::Router;
+use iroh::{EndpointId, SecretKey};
 use starmole_core::config::Config;
 use starmole_core::framing::{read_frame, write_frame};
-use starmole_core::policy::AllowlistPolicy;
+use starmole_core::policy::{AllowlistPolicy, Capability, Policy};
 use starmole_core::testing::{bind, bind_with, loopback_addr};
 use starmole_proto_shell::ShellReply;
 use starmole_proto_shell::channels::ClientForwards;
@@ -32,15 +33,41 @@ struct Output {
     stderr: Vec<u8>,
 }
 
+/// Allows what the config does until `over` is set, and nothing after.
+#[derive(Debug)]
+struct Until {
+    config: AllowlistPolicy,
+    over: Arc<AtomicBool>,
+}
+
+impl Policy for Until {
+    fn is_member(&self, peer: &EndpointId) -> bool {
+        self.config.is_member(peer)
+    }
+
+    fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
+        !self.over.load(Ordering::Relaxed) && self.config.authorize(peer, cap)
+    }
+
+    fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String> {
+        self.config.users(peer, cap)
+    }
+}
+
 impl Harness {
     async fn new(caps: &str) -> Self {
+        Self::until(caps, Arc::default()).await
+    }
+
+    async fn until(caps: &str, over: Arc<AtomicBool>) -> Self {
         let client_key = SecretKey::generate();
         let config = Config::parse(&format!(
             "[[peer]]\nname = \"c\"\nnode = \"{}\"\ncaps = {caps}",
             client_key.public()
         ))
         .unwrap();
-        let policy = Arc::new(AllowlistPolicy::from_config(&config));
+        let config = AllowlistPolicy::from_config(&config);
+        let policy = Arc::new(Until { config, over });
         let server = bind().await;
         let addr = loopback_addr(&server);
         let router = Router::builder(server)
@@ -251,6 +278,40 @@ async fn hangup_kills_what_the_command_started_too() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    h.shutdown().await;
+}
+
+/// A client that has stopped reading has the server waiting to write to it.
+#[tokio::test]
+async fn a_command_ends_with_the_right_to_it_even_if_nobody_reads_its_output() {
+    let over = Arc::new(AtomicBool::new(false));
+    let h = Harness::until(r#"["exec"]"#, over.clone()).await;
+    let (mut send, mut recv) = h.conn.open_bi().await.unwrap();
+    let request = ExecRequest {
+        command: vec!["echo $$; exec yes".into()],
+        env: vec![],
+        forwards: vec![],
+        user: None,
+    };
+    write_frame(&mut send, &request).await.unwrap();
+    let reply: ShellReply = read_frame(&mut recv).await.unwrap().unwrap();
+    assert_eq!(reply, ShellReply::Ok);
+    let Some(ExecServerFrame::Stdout(data)) = read_frame(&mut recv).await.unwrap() else {
+        panic!("expected stdout");
+    };
+    let text = String::from_utf8(data).unwrap();
+    let pid: u32 = text.lines().next().unwrap().parse().unwrap();
+    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(proc.exists());
+
+    over.store(true, Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while proc.exists() {
+        assert!(Instant::now() < deadline, "pid {pid} still running");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop((send, recv));
     h.shutdown().await;
 }
 

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use starmole_core::config::{Service, ServiceAddr};
 use starmole_core::framing::{read_frame, write_frame};
 use starmole_core::identity::Identity;
-use starmole_core::policy::{Capability, Policy};
+use starmole_core::policy::{self, Capability, Policy};
 use starmole_core::{audit, cert};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
@@ -126,7 +126,13 @@ impl ServiceServer {
         if service.identity {
             backend.write_all(&self.identity_line(&peer)).await?;
         }
-        let (up, down) = tokio::io::copy_bidirectional(stream, &mut backend).await?;
+        let needs = Capability::Service(name.to_string());
+        let (up, down) = tokio::select! {
+            copied = tokio::io::copy_bidirectional(stream, &mut backend) => copied?,
+            () = policy::refused(|| self.policy.authorize(&peer, &needs)) => {
+                bail!("no longer allowed")
+            }
+        };
         tracing::info!(target: audit::TARGET, event = "service.close", %peer, service = %name, up, down, "service closed");
         Ok(())
     }

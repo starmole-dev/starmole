@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 use ipnet::IpNet;
 use tokio::sync::watch;
@@ -42,6 +43,21 @@ pub trait Policy: Send + Sync + Debug + 'static {
     /// The local users `peer` may use `cap` (shell or exec) as: the `as` lists of the
     /// entries granting it, in config order, so the first is the default.
     fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String>;
+}
+
+/// How often a session is checked against what its peer may do now.
+const RECHECK: Duration = Duration::from_secs(5);
+
+/// Waits until `allowed` says no. A session is let in once, for one user, service or
+/// destination, and runs next to this so it ends when that very right goes, also when the
+/// peer still has another of the same kind.
+pub async fn refused(allowed: impl Fn() -> bool) {
+    loop {
+        tokio::time::sleep(RECHECK).await;
+        if !allowed() {
+            return;
+        }
+    }
 }
 
 /// The `as` lists of the entries whose caps grant `cap`, without duplicates.

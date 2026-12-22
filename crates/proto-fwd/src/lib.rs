@@ -11,14 +11,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use iroh::EndpointId;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use serde::{Deserialize, Serialize};
 use starmole_core::audit;
 use starmole_core::framing::{FrameError, read_frame, write_frame};
-use starmole_core::policy::{Capability, Policy};
+use starmole_core::policy::{self, Capability, Policy};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
@@ -80,8 +80,8 @@ pub async fn serve(
         .context("stream closed before forward request")?;
     let target = format!("{}:{}", request.host, request.port);
 
-    let mut tcp = match connect_allowed(peer, policy, &request).await {
-        Ok(tcp) => tcp,
+    let (mut tcp, addr) = match connect_allowed(peer, policy, &request).await {
+        Ok(connected) => connected,
         Err(reply) => {
             write_frame(&mut send, &reply).await?;
             send.finish()?;
@@ -92,7 +92,11 @@ pub async fn serve(
     tracing::info!(target: audit::TARGET, event = "forward.open", %peer, %target, "forward opened");
 
     let mut stream = tokio::io::join(recv, send);
-    let (up, down) = tokio::io::copy_bidirectional(&mut stream, &mut tcp).await?;
+    let allowed = || policy.authorize(&peer, &Capability::Forward(addr));
+    let (up, down) = tokio::select! {
+        copied = tokio::io::copy_bidirectional(&mut stream, &mut tcp) => copied?,
+        () = policy::refused(allowed) => bail!("{target} is no longer allowed"),
+    };
     tracing::info!(
         target: audit::TARGET,
         event = "forward.close",
@@ -110,7 +114,7 @@ async fn connect_allowed(
     peer: EndpointId,
     policy: &dyn Policy,
     request: &ForwardRequest,
-) -> Result<TcpStream, ForwardReply> {
+) -> Result<(TcpStream, SocketAddr), ForwardReply> {
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((request.host.as_str(), request.port))
         .await
         .map_err(|e| ForwardReply::Error(format!("resolving {}: {e}", request.host)))?
@@ -135,7 +139,7 @@ async fn connect_allowed(
     let mut last_error = String::new();
     for addr in allowed {
         match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
-            Ok(Ok(tcp)) => return Ok(tcp),
+            Ok(Ok(tcp)) => return Ok((tcp, addr)),
             Ok(Err(e)) => last_error = format!("connecting to {addr}: {e}"),
             Err(_) => last_error = format!("connecting to {addr}: timed out"),
         }
