@@ -417,7 +417,7 @@ impl Builder {
             own_credential(&dir, &endpoint.id(), config.network.id),
             config.network.ssh_ca.clone(),
         );
-        membership.set_issuer(config.network.issuer);
+        membership.set_issuer(config.first_contact());
         membership.set_follow(config.policy.follow);
         membership.set_signed_rules(config.policy.signed_rules);
 
@@ -1035,7 +1035,7 @@ impl Inner {
         }
         self.policy.set(&config);
         self.use_certificate(config.network.id, config.network.ssh_ca.clone());
-        self.membership.set_issuer(config.network.issuer);
+        self.membership.set_issuer(config.first_contact());
         self.membership.set_follow(config.policy.follow);
         self.membership.set_signed_rules(config.policy.signed_rules);
         self.use_issuer_cert(config.network.id);

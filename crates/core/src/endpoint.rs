@@ -149,18 +149,25 @@ pub fn update_static_addrs(lookup: &MemoryLookup, old: &Config, new: &Config) {
     for peer in &old.peers {
         lookup.remove_endpoint_info(peer.node);
     }
+    if let Some(service) = &old.credential.service {
+        lookup.remove_endpoint_info(service.node);
+    }
     for addr in static_addrs(new) {
         lookup.add_endpoint_info(addr);
     }
 }
 
-/// Addresses of peers with `addrs` in config, for dialing them without lookup.
+/// Addresses of peers with `addrs` in config, and of the auth service there, for dialing
+/// them without lookup.
 pub fn static_addrs(config: &Config) -> Vec<EndpointAddr> {
-    config
-        .peers
-        .iter()
-        .filter(|p| !p.addrs.is_empty())
-        .map(|p| EndpointAddr::from_parts(p.node, p.addrs.iter().map(|a| TransportAddr::Ip(*a))))
+    let peers = config.peers.iter().map(|p| (p.node, &p.addrs));
+    let service = config.credential.service.iter().map(|s| (s.node, &s.addrs));
+    peers
+        .chain(service)
+        .filter(|(_, addrs)| !addrs.is_empty())
+        .map(|(node, addrs)| {
+            EndpointAddr::from_parts(node, addrs.iter().map(|a| TransportAddr::Ip(*a)))
+        })
         .collect()
 }
 

@@ -176,9 +176,10 @@ the kind and the name or reason. At most 16 run at once.
 $ starmole login
 ```
 
-It finds the auth service in the network policy. If `[credential] helper` is set, its
-output is the proof, so an SSH certificate from Vault or step-ca goes straight to an auth
-service that takes `ssh`. `--with oidc` picks a kind when there are several.
+It finds the auth service in the network policy, or in `[credential.service]` before it has
+one. If `[credential] helper` is set, its output is the proof, so an SSH certificate from
+Vault or step-ca goes straight to an auth service that takes `ssh`. `--with oidc` picks a
+kind when there are several.
 
 A certificate from a sign-in isn't renewed. When it runs out, sign in again, or set
 `[credential] renew` on a server so the daemon does it.

@@ -14,9 +14,10 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::EndpointId;
 use crate::cert::Chain;
+use crate::config::ServiceHint;
 use crate::framing::{read_frame, write_frame};
 use crate::network::NetworkId;
-use crate::network_policy::AuthService;
+use crate::network_policy::NetworkPolicy;
 use crate::sshcert::{SshCert, openssh_public_key};
 
 pub const ALPN: &[u8] = b"starmole/exchange/1";
@@ -106,22 +107,31 @@ pub async fn sign_in<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// The auth service to sign in at and the kind of proof to show it: the first service that
 /// takes `with` if given, `ssh` when `proof` is an SSH certificate and the service takes
-/// those, or else the first kind it takes.
-pub fn pick<'a>(
-    services: &'a [AuthService],
+/// those, or else the first kind it takes. The services are those `policy` names. `hint`,
+/// from config, only counts while there's no policy.
+pub fn pick(
+    policy: Option<&NetworkPolicy>,
+    hint: Option<&ServiceHint>,
     with: Option<&str>,
     proof: &str,
-) -> Option<(&'a AuthService, String)> {
-    let service = services
-        .iter()
-        .find(|s| with.is_none_or(|kind| s.kinds.iter().any(|k| k == kind)))?;
-    let takes_ssh = service.kinds.iter().any(|kind| kind == "ssh");
+) -> Option<(EndpointId, String)> {
+    let services: Vec<_> = match policy {
+        Some(policy) => {
+            let auth = policy.body().auth.iter();
+            auth.map(|s| (s.node, &s.kinds)).collect()
+        }
+        None => hint.iter().map(|s| (s.node, &s.kinds)).collect(),
+    };
+    let (node, kinds) = services
+        .into_iter()
+        .find(|(_, kinds)| with.is_none_or(|kind| kinds.iter().any(|k| k == kind)))?;
+    let takes_ssh = kinds.iter().any(|kind| kind == "ssh");
     let kind = match with {
         Some(kind) => kind,
         None if takes_ssh && SshCert::looks_like(proof) => "ssh",
-        None => service.kinds.first()?,
+        None => kinds.first()?,
     };
-    Some((service, kind.to_string()))
+    Some((node, kind.to_string()))
 }
 
 /// Runs `[credential] helper` with `node`'s key as an OpenSSH public key on stdin and
@@ -166,6 +176,64 @@ pub async fn run_helper(
 mod tests {
     use super::*;
     use crate::SecretKey;
+    use crate::cert::{self, Cert, CertBody, Claims, IssuerLimits};
+    use crate::network_policy::{AuthService, PolicyBody};
+
+    /// A network policy naming an auth service for each of `kinds`.
+    fn policy(kinds: &[&str]) -> NetworkPolicy {
+        let key = SecretKey::generate();
+        let network = NetworkId::new(key.public());
+        let service = |kind: &&str| {
+            let node = SecretKey::generate().public();
+            let claims = Claims::Issuer(IssuerLimits::default());
+            let body = CertBody::new(network, key.public(), node, cert::now(), 3_600, claims);
+            AuthService {
+                node,
+                kinds: vec![kind.to_string()],
+                cert: Cert::sign(body, &key).unwrap(),
+            }
+        };
+        let body = PolicyBody {
+            network,
+            version: 1,
+            needs_format: 1,
+            auth: kinds.iter().map(service).collect(),
+            require_sign_in: None,
+            rules: Vec::new(),
+        };
+        NetworkPolicy::sign(body, &key).unwrap()
+    }
+
+    #[test]
+    fn the_service_in_config_counts_until_there_is_a_policy() {
+        let hint = ServiceHint {
+            node: SecretKey::generate().public(),
+            kinds: vec!["machine".into(), "oidc".into()],
+            addrs: Vec::new(),
+        };
+        let at = |kind: &str| Some((hint.node, kind.to_string()));
+        assert_eq!(pick(None, Some(&hint), None, "proof"), at("machine"));
+        assert_eq!(pick(None, Some(&hint), Some("oidc"), "proof"), at("oidc"));
+        assert_eq!(pick(None, Some(&hint), Some("ssh"), "proof"), None);
+        assert_eq!(pick(None, None, None, "proof"), None);
+
+        let named = policy(&["ssh", "oidc"]);
+        let auth = &named.body().auth;
+        assert_eq!(
+            pick(Some(&named), Some(&hint), Some("oidc"), "proof"),
+            Some((auth[1].node, "oidc".into()))
+        );
+        assert_eq!(
+            pick(Some(&named), Some(&hint), Some("machine"), "proof"),
+            None
+        );
+        let none = policy(&[]);
+        assert_eq!(
+            pick(Some(&none), Some(&hint), None, "proof"),
+            None,
+            "removed"
+        );
+    }
 
     #[tokio::test]
     async fn the_helper_gets_the_key_and_its_output_is_the_credential() {

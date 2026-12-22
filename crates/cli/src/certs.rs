@@ -626,12 +626,13 @@ pub async fn run(dir: &ConfigDir, socket: &Path, command: CertCommand) -> Result
 /// Runs `[credential] helper` and installs the credential it prints.
 pub async fn login(dir: &ConfigDir, socket: &Path, with: Option<String>) -> Result<()> {
     // Someone next to a system daemon may have no config of their own.
-    let helper = dir.load_config()?.credential.helper.or_else(|| {
-        ConfigDir::system()
-            .load_config()
-            .ok()
-            .and_then(|system| system.credential.helper)
-    });
+    let own = dir.load_config()?.credential;
+    let system = ConfigDir::system()
+        .load_config()
+        .map(|system| system.credential)
+        .unwrap_or_default();
+    let helper = own.helper.or(system.helper);
+    let hint = own.service.or(system.service);
     let node = super::this_node(dir, socket).await?;
     let proof = match &helper {
         Some(helper) => exchange::run_helper(helper, &node.id, node.network).await?,
@@ -641,10 +642,8 @@ pub async fn login(dir: &ConfigDir, socket: &Path, with: Option<String>) -> Resu
         Ok(Response::Policy(policy)) => policy,
         _ => None,
     };
-    let services = policy
-        .as_ref()
-        .map_or(&[][..], |policy| &policy.body().auth);
-    let Some((service, kind)) = exchange::pick(services, with.as_deref(), &proof) else {
+    let picked = exchange::pick(policy.as_ref(), hint.as_ref(), with.as_deref(), &proof);
+    let Some((service, kind)) = picked else {
         if let Some(kind) = with {
             bail!("no auth service in this network takes {kind} proofs");
         }
@@ -659,7 +658,7 @@ pub async fn login(dir: &ConfigDir, socket: &Path, with: Option<String>) -> Resu
         .network
         .context("set [network] id in config.toml first")?;
     let request = Request::OpenStream {
-        peer: service.node.to_string(),
+        peer: service.to_string(),
         alpn: exchange::ALPN.to_vec(),
     };
     let mut stream = match ipc::call(socket, &request).await? {

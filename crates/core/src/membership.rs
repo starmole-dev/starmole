@@ -247,8 +247,8 @@ struct Inner {
     introduced: Mutex<HashSet<EndpointId>>,
     /// Cert cache version last saved.
     saved: AtomicU64,
-    /// The node that renews this one's certificate, from `[network] issuer`. It knows every
-    /// member, so rounds include it until its own certificate is known.
+    /// The node to meet the others through, from [`Config::first_contact`]: rounds include
+    /// it until its own certificate is known.
     issuer: Mutex<Option<EndpointId>>,
     sync_now: Arc<Notify>,
     /// Whether to act on the network policy: `[policy] follow`.
@@ -599,8 +599,8 @@ impl Membership {
         result
     }
 
-    /// Sets the issuer to sync with while this node doesn't know it as a member yet, as
-    /// after a start with nothing saved. Syncs soon when it changes.
+    /// Sets the issuer or auth service to sync with while this node doesn't know it as a
+    /// member yet, as after a start with nothing saved. Syncs soon when it changes.
     pub fn set_issuer(&self, issuer: Option<EndpointId>) {
         let mut current = self.0.issuer.lock().expect("membership lock poisoned");
         if *current != issuer {

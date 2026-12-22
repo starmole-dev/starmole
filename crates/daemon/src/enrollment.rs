@@ -269,28 +269,25 @@ impl Inner {
     }
 
     /// Runs the credential helper and trades what it prints for a certificate at the
-    /// network's auth service, or installs it as it is when there's none, as `starmole
-    /// login` does. Nobody is there to answer questions, so a verifier asking one fails it.
+    /// network's auth service (the one in config, until there's a network policy), or
+    /// installs it as it is when there's none, as `starmole login` does. Nobody is there to
+    /// answer questions, so a verifier asking one fails it.
     async fn sign_in(&self, helper: &str) -> Result<()> {
         let me = self.endpoint.id();
-        let network = self
-            .config
-            .read()
-            .expect("config lock poisoned")
-            .network
-            .id
-            .context("set [network] id in config.toml first")?;
+        let (network, hint) = {
+            let config = self.config.read().expect("config lock poisoned");
+            (config.network.id, config.credential.service.clone())
+        };
+        let network = network.context("set [network] id in config.toml first")?;
         let proof = exchange::run_helper(helper, &me, Some(network)).await?;
         let policy = self.membership.policy();
-        let services = policy
-            .as_ref()
-            .map_or(&[][..], |policy| &policy.body().auth);
-        let Some((service, kind)) = exchange::pick(services, None, &proof) else {
+        let picked = exchange::pick(policy.as_ref(), hint.as_ref(), None, &proof);
+        let Some((service, kind)) = picked else {
             install::install(&self.dir, &proof, &me, Some(network))?;
             return self.refresh().await;
         };
         let (send, recv) = self
-            .connection(service.node, exchange::ALPN)
+            .connection(service, exchange::ALPN)
             .await?
             .open_bi()
             .await?;

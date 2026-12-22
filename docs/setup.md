@@ -928,6 +928,34 @@ A certificate from it has tags and no user, so rules for people never match it. 
 certificates also mean a machine taken out of the fleet's records is off the network once its
 certificate runs out, without revoking it.
 
+### Signing in on first boot
+
+A machine finds the auth service in the network policy, and it gets the policy from other
+members. One that has never been in the network has neither, so tell it where to go. This is
+all an image needs to join without an invite:
+
+```toml
+[network]
+id = "9a41c7f2b0e6d3a8c5f1b7e4d2a9c6f3b8e5d1a7c4f2b9e6d3a8c5f1b7e4d2a9"
+
+[credential]
+helper = "/usr/local/bin/sign-node-key"
+renew = true
+
+[credential.service]
+node = "51f8a2c9e3b7d4061f5a8c2e9b3d7046a1f8c5e2b9d6037a4f1c8e5b2d907c64"
+kinds = ["machine"]
+```
+
+Add `addrs = ["10.0.0.2:4433"]` if the machine can't look up addresses. After signing in it
+learns the policy and the other members from the auth service, and from then on goes by the
+policy, also if that names another auth service.
+
+A wrong `node` can't get the machine a certificate that counts, since it still has to come
+from the network key. It does get sent the proof though. An SSH certificate for the machine's
+own key is no use to anyone else, but a token that anybody could use is, so take care with
+those.
+
 ### Signing in at your identity provider
 
 `starmole-oidc` also comes with starmole. It signs people in at an OpenID Connect provider

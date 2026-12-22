@@ -222,6 +222,13 @@ impl Config {
         Ok(config)
     }
 
+    /// The node to learn the other members from while this one knows none: the issuer that
+    /// invited it, or else the auth service it signs in at.
+    pub fn first_contact(&self) -> Option<EndpointId> {
+        let service = self.credential.service.as_ref().map(|service| service.node);
+        self.network.issuer.or(service)
+    }
+
     fn validate(&self) -> Result<()> {
         let mut names = HashSet::new();
         let mut nodes = HashSet::new();
@@ -245,6 +252,11 @@ impl Config {
             if peer.name.parse::<EndpointId>().is_ok() {
                 bail!("peer name {:?} looks like a node id", peer.name);
             }
+        }
+        if let Some(service) = &self.credential.service
+            && service.kinds.is_empty()
+        {
+            bail!("[credential.service]: `kinds` has to say which proofs it takes, like [\"ssh\"]");
         }
         for name in self.services.keys() {
             if !is_name(name) {
@@ -523,6 +535,22 @@ pub struct CredentialConfig {
     /// in at, like servers proving themselves with a key of their own.
     #[serde(default)]
     pub renew: bool,
+    /// The auth service to sign in at while this node has no network policy to find one in,
+    /// as on its first boot.
+    pub service: Option<ServiceHint>,
+}
+
+/// Where to sign in before the network policy says: `[credential.service]`. Nothing rests
+/// on it being right: what comes back still has to verify against the network id.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceHint {
+    pub node: EndpointId,
+    /// The kinds of proof it takes, like `ssh` or `oidc`.
+    pub kinds: Vec<String>,
+    /// Addresses to dial it at directly, e.g. on a LAN without address lookup.
+    #[serde(default)]
+    pub addrs: Vec<SocketAddr>,
 }
 
 /// What this node lets peers with the `forward` cap reach.
@@ -1487,6 +1515,37 @@ mod tests {
             node()
         );
         assert!(Config::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn credential_service() {
+        let parse = |rest: &str| {
+            Config::parse(&format!(
+                "[credential.service]\nnode = \"{}\"\n{rest}",
+                node()
+            ))
+        };
+        let c = parse("kinds = [\"ssh\"]\naddrs = [\"10.0.0.2:4433\"]").unwrap();
+        let service = c.credential.service.unwrap();
+        assert_eq!(service.kinds, ["ssh"]);
+        assert_eq!(service.addrs.len(), 1);
+        let c = parse("kinds = [\"ssh\"]").unwrap();
+        assert!(c.credential.service.unwrap().addrs.is_empty());
+        assert!(parse("").is_err(), "kinds left out");
+        assert!(parse("kinds = []").is_err(), "no kinds");
+        assert!(Config::parse("").unwrap().credential.service.is_none());
+    }
+
+    #[test]
+    fn first_contact_is_the_issuer_or_else_the_auth_service() {
+        let (issuer, service) = (node(), node());
+        let network = format!("[network]\nissuer = \"{issuer}\"\n");
+        let credential = format!("[credential.service]\nnode = \"{service}\"\nkinds = [\"ssh\"]\n");
+        let contact = |text: &str| Config::parse(text).unwrap().first_contact();
+        assert_eq!(contact(""), None);
+        assert_eq!(contact(&credential), Some(service));
+        assert_eq!(contact(&network), Some(issuer));
+        assert_eq!(contact(&format!("{network}{credential}")), Some(issuer));
     }
 
     #[test]

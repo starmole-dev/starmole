@@ -300,6 +300,36 @@ async fn a_machine_set_to_renew_signs_in_again_by_itself() {
 }
 
 #[tokio::test]
+async fn a_machine_with_no_certificate_signs_in_at_the_service_in_its_config() {
+    let m = Mesh::start().await;
+    let port = m.auth.daemon.endpoint().bound_sockets()[0].port();
+    // No invite, no issuer and no address lookup: only what an image could have baked in.
+    let fresh = common::start(
+        &m.net,
+        None,
+        &format!(
+            "[credential]\nhelper = \"echo letmein unattended\"\nrenew = true\n\
+             [credential.service]\nnode = \"{}\"\nkinds = [\"test\"]\naddrs = [\"127.0.0.1:{port}\"]\n",
+            m.auth.id()
+        ),
+    )
+    .await;
+    for _ in 0..100 {
+        let policy = fresh.request(&Request::Policy).await.unwrap();
+        if fresh.path().join("cert").exists() && matches!(policy, Response::Policy(Some(_))) {
+            let signer = saved_cert(&fresh).member.body.issuer;
+            assert_eq!(signer, m.auth.key.public());
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!(
+        "never got both a certificate and the policy (certificate: {})",
+        fresh.path().join("cert").exists()
+    );
+}
+
+#[tokio::test]
 async fn without_renew_a_signed_in_machine_waits_for_a_person() {
     let m = Mesh::start().await;
     let config = std::fs::read_to_string(m.laptop.path().join("config.toml")).unwrap();
