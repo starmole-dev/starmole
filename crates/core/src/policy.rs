@@ -378,7 +378,7 @@ impl CertCache {
         let unique_name = || {
             counting(&held, &own, now, |h| h.verified.identity.name == *name)
                 .iter()
-                .all(|(node, _)| node == peer || Some(*node) == me(&own))
+                .all(|(node, _)| node == peer)
         };
         Some(f(&entry.verified.identity, people, &unique_name))
     }
@@ -462,18 +462,16 @@ impl CertCache {
         let own = self.own();
         let sign_in = self.sign_in.read().expect("cert cache lock poisoned");
         let me = me(&own);
-        let others: Vec<_> = counting(&held, &own, now, |_| true)
-            .into_iter()
-            .filter(|(node, _)| Some(*node) != me)
-            .collect();
+        let everyone = counting(&held, &own, now, |_| true);
         let mut holders: HashMap<&str, usize> = HashMap::new();
-        for (_, h) in &others {
+        for (_, h) in &everyone {
             *holders
                 .entry(h.verified.identity.name.as_str())
                 .or_default() += 1;
         }
-        others
+        everyone
             .iter()
+            .filter(|(node, _)| Some(*node) != me)
             .filter_map(|(peer, h)| {
                 let identity = &h.verified.identity;
                 let count = people(sign_in.as_ref(), h, now) != People::Ignored;
@@ -1407,6 +1405,35 @@ mod tests {
             let impostor = admit_elsewhere(&net, tagged(&[]));
             assert!(!p.authorize(&impostor, &Capability::Exec));
             assert!(!p.authorize(&real, &Capability::Exec));
+        }
+
+        #[test]
+        fn a_name_rule_doesnt_match_another_machine_with_this_ones_name() {
+            let net = net();
+            let p = policy(&net, "[[allow]]\nfrom = [\"name:n\"]\ncaps = [\"exec\"]");
+            let now = cert::now();
+            let me = node();
+            net.certs
+                .set_own(
+                    Some(Credential::Chain(chain(
+                        &net,
+                        me,
+                        tagged(&[]),
+                        now - 60,
+                        86_400,
+                    ))),
+                    &net.trust(&Revocations::new(net.id)),
+                    &me,
+                    now,
+                )
+                .unwrap();
+            assert!(p.authorize(&me, &Capability::Exec));
+
+            let impostor = admit_elsewhere(&net, tagged(&[]));
+            assert!(!p.authorize(&impostor, &Capability::Exec));
+            assert!(!p.authorize(&me, &Capability::Exec));
+            let by_name = [Selector::Name("n".into())];
+            assert!(net.certs.matching(&by_name, now).is_empty());
         }
 
         #[test]
