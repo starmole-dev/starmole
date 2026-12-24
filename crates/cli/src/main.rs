@@ -706,10 +706,21 @@ async fn peer_add(
 
 /// Tells the daemon to pick up an edited config.toml, if it's running.
 async fn reload_after_edit(socket: &Path) {
-    match ipc::request(socket, &Request::Reload).await {
-        Ok(_) => eprintln!("daemon reloaded"),
-        Err(_) => eprintln!("daemon not running; it will pick this up on start"),
+    let reloaded = ipc::request(socket, &Request::Reload).await;
+    eprintln!("{}", reload_outcome(reloaded.err().as_ref()));
+}
+
+/// What to say after a reload that ended with `error`, or without one.
+fn reload_outcome(error: Option<&anyhow::Error>) -> String {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    let Some(error) = error else {
+        return "daemon reloaded".into();
+    };
+    let kind = error.downcast_ref::<std::io::Error>().map(|e| e.kind());
+    if matches!(kind, Some(NotFound | ConnectionRefused)) {
+        return "daemon not running; it will pick this up on start".into();
     }
+    format!("the change is saved, but the daemon had a problem with the reload: {error:#}")
 }
 
 async fn allow(dir: &ConfigDir, socket: &Path, command: AllowCommand) -> Result<()> {
@@ -1614,6 +1625,36 @@ mod tests {
     use iroh::SecretKey;
 
     use super::*;
+
+    #[tokio::test]
+    async fn only_a_daemon_that_isnt_there_is_called_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("d.sock");
+        let outcome = async || {
+            let result = ipc::request(&socket, &Request::Reload).await;
+            reload_outcome(result.err().as_ref())
+        };
+        assert!(outcome().await.starts_with("daemon not running"));
+
+        // Left behind by a daemon that crashed.
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        assert!(outcome().await.starts_with("daemon not running"));
+
+        // Something that hangs up without a hello, as a daemon from another build might.
+        std::fs::remove_file(&socket).unwrap();
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let said = outcome().await;
+        assert!(said.starts_with("the change is saved, but"), "{said}");
+
+        let refused = anyhow::anyhow!("only root may do that");
+        assert!(reload_outcome(Some(&refused)).ends_with("only root may do that"));
+        assert_eq!(reload_outcome(None), "daemon reloaded");
+    }
 
     #[test]
     fn log_fields_quote_values_with_spaces() {
