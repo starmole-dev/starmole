@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -181,16 +181,17 @@ impl ServerForwards {
             let index = u16::try_from(index).context("too many forwards")?;
             match forward {
                 Forward::Agent => {
-                    let dir = match this.dir.take() {
-                        Some(dir) => dir,
-                        None => agent_socket_dir(owner.is_some())?,
-                    };
+                    // One directory and socket per session. After the first, the directory
+                    // is the session user's, and root must not act on paths in it.
+                    ensure!(this.dir.is_none(), "agent forwarding asked for twice");
+                    let dir = agent_socket_dir(owner.is_some())?;
                     let path = this.dir.insert(dir).path().join("agent.sock");
                     let listener = UnixListener::bind(&path)
                         .with_context(|| format!("binding {}", path.display()))?;
                     if let Some((uid, gid)) = owner {
+                        // The directory last, so nobody can swap the socket before that.
                         for path in [path.as_path(), path.parent().expect("socket is in a dir")] {
-                            std::os::unix::fs::chown(path, Some(uid), Some(gid))
+                            std::os::unix::fs::lchown(path, Some(uid), Some(gid))
                                 .with_context(|| format!("handing over {}", path.display()))?;
                         }
                     }
@@ -320,6 +321,31 @@ impl ClientForwards {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn start(forwards: &[Forward]) -> Result<ServerForwards> {
+        let (channels, _out) = Channels::new();
+        // SAFETY: these only return ids.
+        let own = unsafe { (libc::getuid(), libc::getgid()) };
+        ServerForwards::start(forwards, &channels, Some(own))
+    }
+
+    #[tokio::test]
+    async fn the_agent_is_forwarded_once_per_session() {
+        let forwards = start(&[Forward::Agent]).unwrap();
+        let [(name, socket)] = &forwards.env[..] else {
+            panic!("one variable: {:?}", forwards.env);
+        };
+        assert_eq!(name, "SSH_AUTH_SOCK");
+        assert!(UnixStream::connect(socket).await.is_ok());
+
+        let error = start(&[Forward::Agent, Forward::Agent]).err().unwrap();
+        assert!(error.to_string().contains("asked for twice"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_session_without_forwards_gets_no_socket() {
+        assert!(start(&[]).unwrap().env.is_empty());
+    }
 
     #[tokio::test]
     async fn a_channel_nobody_reads_closes_instead_of_buffering() {
