@@ -113,6 +113,7 @@ name = "b"
 node = "$b_id"
 caps = ["tun"]
 ipv4 = "100.64.0.2"
+routes = ["192.168.77.0/24"]
 addrs = ["10.200.0.2:4433"]
 EOT
 cat > "$tmp/b/config.toml" <<EOT
@@ -252,6 +253,7 @@ wait_until "daemon on c" xc status
 
 # A holds the network key: it certifies itself and lets members tagged node use tun.
 xa net sign --name a --tags admin --ipv4 100.64.0.1 2>/dev/null | xa cert install - >/dev/null 2>&1
+xa net sign-issuer --any 2>/dev/null | xa cert install - >/dev/null 2>&1
 printf '\n[[allow]]\nfrom = ["tag:node"]\ncaps = ["tun"]\n' >> "$tmp/a/config.toml"
 xa reload >/dev/null 2>&1
 token=$(xa invite --name c --tags node --ipv4 100.64.0.3 2>/dev/null)
