@@ -107,8 +107,8 @@ socks = "1080"
 | `node` | Its node id. |
 | `caps` | What it may do here: `shell`, `exec`, `forward`, `tun`, `service:<name>`, `service:*`. |
 | `as` | Local users it may run as, as in `[[allow]]`. |
-| `ipv4` | Its IPv4 address on the tun device, if it has one. |
-| `routes` | Subnets it may expose to this machine, for `accept_routes`. |
+| `ipv4` | Its IPv4 address on the tun device. Without it, the one in its certificate. |
+| `routes` | Subnets it may expose to this machine, for `accept_routes`. Without it, those in its certificate. |
 | `addrs` | Addresses to dial it at directly, e.g. on a LAN without address lookup. |
 | `forward` | Always-on local forwards through it: `[BIND:]LPORT:HOST:RPORT`, as in `ssh -L`. A port that's taken shows as an error in `starmole status` and is retried until it frees up. |
 | `socks` | An always-on SOCKS5 proxy through it, on `PORT` or `ADDR:PORT`. |

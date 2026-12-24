@@ -802,6 +802,37 @@ impl Hooks for InnerHooks {
     }
 }
 
+/// See [`Inner::tun_peers`]. An entry's own `ipv4` and `routes` go before those in its
+/// machine's certificate, which count when it has none: an entry is often there for
+/// something else, like a forward.
+fn tun_peers(config: &Config, me: EndpointId, members: Vec<(EndpointId, Identity)>) -> Vec<Peer> {
+    let Some(net) = config.network.id else {
+        return Vec::new();
+    };
+    let peer = |id, ipv4, routes| Peer {
+        id,
+        overlay: overlay_addr(&net, &id),
+        ipv4,
+        routes,
+    };
+    let mut certified: HashMap<EndpointId, Identity> = members.into_iter().collect();
+    certified.remove(&me);
+    let mut peers = Vec::new();
+    for entry in &config.peers {
+        let (ipv4, mut routes) = certified
+            .remove(&entry.node)
+            .map_or((None, Vec::new()), |member| (member.ipv4, member.routes));
+        if !entry.routes.is_empty() {
+            routes.clone_from(&entry.routes);
+        }
+        peers.push(peer(entry.node, entry.ipv4.or(ipv4), routes));
+    }
+    for (node, member) in certified {
+        peers.push(peer(node, member.ipv4, member.routes));
+    }
+    peers
+}
+
 impl Inner {
     async fn handle(&self, mut stream: UnixStream) -> Result<()> {
         let uid = stream.peer_cred()?.uid();
@@ -1157,30 +1188,8 @@ impl Inner {
     /// Peers the tun device routes to: `[[peer]]` entries and members known by
     /// certificate. The engine skips those the policy denies tun.
     pub(crate) fn tun_peers(&self, config: &Config) -> Vec<Peer> {
-        let Some(net) = config.network.id else {
-            return Vec::new();
-        };
-        let me = self.endpoint.id();
-        let configured = config
-            .peers
-            .iter()
-            .map(|p| (p.node, p.ipv4, p.routes.clone()));
-        let certified = self
-            .policy
-            .cache
-            .members(cert::now())
-            .into_iter()
-            .filter(|(node, _)| *node != me && !config.peers.iter().any(|p| p.node == *node))
-            .map(|(node, member)| (node, member.ipv4, member.routes));
-        configured
-            .chain(certified)
-            .map(|(id, ipv4, routes)| Peer {
-                id,
-                overlay: overlay_addr(&net, &id),
-                ipv4,
-                routes,
-            })
-            .collect()
+        let members = self.policy.cache.members(cert::now());
+        tun_peers(config, self.endpoint.id(), members)
     }
 
     /// After certificates changed: routes to the members now known, and closes
@@ -1940,6 +1949,56 @@ pub async fn run(dir: ConfigDir, socket: PathBuf) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_entry_keeps_the_addresses_in_its_machines_certificate() {
+        let id = || iroh::SecretKey::generate().public();
+        let (me, bare, set, other) = (id(), id(), id(), id());
+        let config = Config::parse(&format!(
+            "[network]\nid = \"{}\"\n\
+             [[peer]]\nname = \"bare\"\nnode = \"{bare}\"\n\
+             [[peer]]\nname = \"set\"\nnode = \"{set}\"\nipv4 = \"100.64.0.9\"\n\
+             routes = [\"10.9.0.0/16\"]\n",
+            id()
+        ))
+        .unwrap();
+        let member = |node, ipv4: &str| {
+            let identity = Identity {
+                name: "n".into(),
+                tags: vec![],
+                user: None,
+                groups: vec![],
+                ipv4: Some(ipv4.parse().unwrap()),
+                routes: vec!["192.168.1.0/24".parse().unwrap()],
+            };
+            (node, identity)
+        };
+        let members = vec![
+            member(me, "100.64.0.1"),
+            member(bare, "100.64.0.2"),
+            member(set, "100.64.0.3"),
+            member(other, "100.64.0.4"),
+        ];
+        let peers = tun_peers(&config, me, members);
+        let mut got: Vec<_> = peers
+            .iter()
+            .map(|p| (p.id, p.ipv4.unwrap().to_string(), p.routes[0].to_string()))
+            .collect();
+        let expected = |node, ipv4: &str, route: &str| (node, ipv4.into(), route.into());
+        let mut want = vec![
+            expected(bare, "100.64.0.2", "192.168.1.0/24"),
+            expected(set, "100.64.0.9", "10.9.0.0/16"),
+            expected(other, "100.64.0.4", "192.168.1.0/24"),
+        ];
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+
+        // Without a certificate an entry has what it says and nothing else.
+        let alone = tun_peers(&config, me, vec![]);
+        assert_eq!(alone.len(), 2);
+        assert!(alone[0].ipv4.is_none() && alone[0].routes.is_empty());
+    }
 
     #[test]
     fn log_frames_split_by_size_and_keep_order() {
