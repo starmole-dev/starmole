@@ -251,6 +251,10 @@ struct Inner {
     open: Vec<&'static [u8]>,
     /// Why renewing this node's certificate last failed, if it did.
     renewal_error: Mutex<Option<String>>,
+    /// Why the config.toml on disk isn't the one in use, if it isn't.
+    config_error: Mutex<Option<String>>,
+    /// Why the tun device last didn't come up though it should be, if it didn't.
+    tun_error: Mutex<Option<String>>,
     /// Open connections on the socket, by the uid at the other end.
     ipc_clients: Mutex<HashMap<u32, usize>>,
     /// For handing to tasks that must not keep the daemon alive.
@@ -544,6 +548,8 @@ impl Builder {
             met,
             open,
             renewal_error: Mutex::default(),
+            config_error: Mutex::default(),
+            tun_error: Mutex::default(),
             ipc_clients: Mutex::default(),
             this: this.clone(),
         });
@@ -950,6 +956,7 @@ impl Inner {
             }
             Request::TunDown => {
                 self.tun.down().await;
+                self.tun_failed(None);
                 Ok(Response::Done)
             }
             Request::Reload => {
@@ -1024,7 +1031,11 @@ impl Inner {
 
     /// Re-reads `config.toml` and the certificate, and applies them.
     async fn reload(&self) -> Result<()> {
-        self.apply(self.dir.load_config()?).await
+        let config = self
+            .dir
+            .load_config()
+            .inspect_err(|e| self.config_unused(Some(e)))?;
+        self.apply(config).await
     }
 
     /// As [`Inner::reload`], for when the files changed underneath it: noticed by itself, asked
@@ -1040,6 +1051,7 @@ impl Inner {
             Err(e) => e,
         };
         tracing::warn!("keeping the config as it was, config.toml can't be used: {error:#}");
+        self.config_unused(Some(&error));
         let network = {
             let config = self.config.read().expect("config lock poisoned");
             config.network.id
@@ -1085,6 +1097,7 @@ impl Inner {
     }
 
     async fn apply(&self, config: Config) -> Result<()> {
+        self.config_unused(None);
         if let Some(lookup) = &self.static_addrs {
             let old = self.config.read().expect("config lock poisoned");
             endpoint::update_static_addrs(lookup, &old, &config);
@@ -1116,13 +1129,20 @@ impl Inner {
         self.certs_changed();
         if want_tun {
             self.tun_up().await?;
+        } else {
+            self.tun_failed(None);
         }
         tracing::info!("reloaded config");
         Ok(())
     }
 
     async fn tun_up(&self) -> Result<()> {
-        self.tun.up(self).await
+        let enabled = self.config.read().expect("config lock poisoned").tun.enable;
+        // One tried by hand has its error on the terminal already.
+        let expected = enabled || self.tun.is_up();
+        let result = self.tun.up(self).await;
+        self.tun_failed(result.as_ref().err().filter(|_| expected));
+        result
     }
 
     /// The claims in this node's own certificate.

@@ -19,16 +19,55 @@ use crate::ipc::Access;
 /// sign the next one, and that takes a person.
 const ISSUER_NOTICE: u64 = 30 * 24 * 60 * 60;
 
+/// The first line of `error`, which says where a config is wrong. The rest quotes it, and
+/// anyone on this machine may see the status.
+fn first_line(error: &anyhow::Error) -> String {
+    let text = format!("{error:#}");
+    text.lines().next().unwrap_or_default().to_string()
+}
+
 impl Inner {
     /// Remembers why renewing this node's certificate last failed, or that it worked.
     pub(crate) fn renewal_failed(&self, error: Option<String>) {
         *self.renewal_error.lock().expect("renewal lock poisoned") = error;
     }
 
+    /// Remembers why the config.toml on disk isn't in use, or that it is.
+    pub(crate) fn config_unused(&self, error: Option<&anyhow::Error>) {
+        *self
+            .config_error
+            .lock()
+            .expect("config error lock poisoned") = error.map(first_line);
+    }
+
+    /// Remembers why the tun device isn't up though it should be, or that nothing's wrong.
+    pub(crate) fn tun_failed(&self, error: Option<&anyhow::Error>) {
+        *self.tun_error.lock().expect("tun error lock poisoned") = error.map(first_line);
+    }
+
+    fn config_warning(&self) -> Option<String> {
+        let error = self
+            .config_error
+            .lock()
+            .expect("config error lock poisoned");
+        Some(format!(
+            "config.toml changed but can't be used, so this machine goes by what it had before \
+             and the daemon may not start again: {}. `starmole reload` shows the whole error",
+            error.as_ref()?
+        ))
+    }
+
+    fn tun_warning(&self) -> Option<String> {
+        let error = self.tun_error.lock().expect("tun error lock poisoned");
+        Some(format!("the tun device isn't up: {}", error.as_ref()?))
+    }
+
     /// Everything about this node that will stop it working if left alone.
     pub(crate) fn warnings(&self, config: &Config) -> Vec<String> {
         let now = cert::now();
         let mut warnings = Vec::new();
+        warnings.extend(self.config_warning());
+        warnings.extend(self.tun_warning());
         if config.network.id.is_some() {
             warnings.extend(self.own_certificate_warning(now));
         }

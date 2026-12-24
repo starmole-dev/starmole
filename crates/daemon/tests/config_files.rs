@@ -133,3 +133,56 @@ async fn a_renewed_certificate_is_used_with_a_broken_config() {
     let saved = std::fs::read_to_string(home.path().join("cert")).unwrap();
     assert!(Chain::from_text(&saved).unwrap().member.body.not_after > cert::now() + 3_600);
 }
+
+async fn warnings(node: &Node) -> Vec<String> {
+    let Response::Status(status) = node.request(&Request::Status).await.unwrap() else {
+        panic!("not a status")
+    };
+    status.warnings
+}
+
+#[tokio::test]
+async fn a_config_that_cant_be_used_is_warned_about_until_its_fixed() {
+    let net = Net::new();
+    let home = start(&net, Some(&|k| net.sign_named(k, "home", &[], 3_600)), "").await;
+    assert_eq!(warnings(&home).await, Vec::<String>::new());
+    let path = home.path().join("config.toml");
+    let good = std::fs::read_to_string(&path).unwrap();
+
+    // Noticed by itself.
+    std::fs::write(&path, format!("{good}\n[secret-looking\n")).unwrap();
+    tokio::time::sleep(NOTICED).await;
+    let [warning] = &warnings(&home).await[..] else {
+        panic!("one warning")
+    };
+    assert!(warning.contains("config.toml"), "{warning}");
+    assert!(warning.contains("line "), "{warning}");
+    assert!(!warning.contains("secret-looking"), "{warning}");
+    assert!(!warning.contains('\n'), "{warning}");
+
+    std::fs::write(&path, &good).unwrap();
+    tokio::time::sleep(NOTICED).await;
+    assert_eq!(warnings(&home).await, Vec::<String>::new());
+
+    // Asked for with a reload.
+    std::fs::write(&path, "nonsense").unwrap();
+    assert!(home.request(&Request::Reload).await.is_err());
+    assert_eq!(warnings(&home).await.len(), 1);
+    common::reload(&home, &good).await;
+    assert_eq!(warnings(&home).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_emptied_config_is_warned_about() {
+    let net = Net::new();
+    let home = start(&net, Some(&|k| net.sign_named(k, "home", &[], 3_600)), "").await;
+    // Once it has looked at its files the first time.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    std::fs::write(home.path().join("config.toml"), "").unwrap();
+    tokio::time::sleep(NOTICED).await;
+    let warnings = warnings(&home).await;
+    assert!(
+        warnings.iter().any(|w| w.contains("gone or empty")),
+        "{warnings:?}"
+    );
+}

@@ -1149,7 +1149,8 @@ Upgrade one machine first and check it still reaches the others before doing the
 `starmole status` puts a `warning:` line above the peers for anything that will stop the
 machine working if nobody acts: a certificate that's running out because renewing fails, an
 issuer certificate in its last 30 days, a machine holding the network key that can't issue,
-or two machines with the same name.
+two machines with the same name, a `config.toml` that can't be used after an edit, or a tun
+device that's enabled but didn't come up.
 
 `starmole doctor` prints the same and nothing else, and exits non-zero when there is
 something, so a timer or your monitoring can run it:
