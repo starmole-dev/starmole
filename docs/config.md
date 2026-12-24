@@ -176,7 +176,22 @@ On an auth service: how machines sign in. See [Extending starmole](extending.md#
 
 | Key | What |
 |---|---|
-| `operators` | Local users who may use and change the daemon, besides root and the user it runs as. Only matters for a daemon running as root, whose socket every local user can reach: anyone else may only run `starmole status` and `starmole ping`. |
+| `operators` | Local users who may use and change the daemon, besides root and the user it runs as. Only matters for a daemon running as root, whose socket every local user can reach: anyone else may only run `starmole status` and `starmole ping`, and open what `open` lists for them. |
+| `open` | Local users who may open services on other machines, each with the names of those services. For a program that runs as its own user and needs a service or two, without the rest of what an operator can do. |
+
+```toml
+[daemon.open]
+monitor = ["grafana"]
+```
+
+Here `monitor` can run `starmole open vega/grafana`, and `starmole services vega` to see what
+vega offers this machine. Opening another service, `starmole shell`, `starmole reload` and so on
+are refused. It says which services, but doesn't limit which machines: whether vega lets this
+machine open `grafana` is still up to the rules on vega. A user who's also in `operators` is an
+operator. When you remove someone, what they already have open stays open.
+
+This came with 0.4.2. An older daemon doesn't start with `[daemon.open]` in its config, so
+upgrade first, and take it out again before going back to an older version.
 
 ## `[credential]`
 

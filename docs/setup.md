@@ -469,7 +469,8 @@ vega --json`, which prints `{"peer":"vega","services":["grafana","ssh"]}` and
 exits non-zero, with the reason on stderr, when the peer is unknown or can't be reached.
 
 Both open a stream through the daemon, which goes out as this machine, so they're for root,
-the daemon's own user and `[daemon] operators`, like `starmole shell`.
+the daemon's own user and `[daemon] operators`, like `starmole shell`. To let a program's own
+user open one service and nothing more, name it under [`[daemon.open]`](config.md#daemon).
 
 A service can also learn who's connecting. With `identity = true`, the program behind it
 gets one line of JSON before anything else:
@@ -565,10 +566,11 @@ grants no sessions on a root daemon.
 
 The CLI finds the root daemon at `/var/run/starmole/daemon.sock` when you don't run one of your
 own. Everyone on the machine can run `starmole status` and `starmole ping`; everything else is for
-root and the operators. Commands that work on the config directory, like `starmole allow`,
-`starmole cert install` and `starmole net sign`, use `/etc/starmole` when you have no directory
-of your own, and need `sudo` to read or change it. Rules there need `--as`: a root daemon never
-picks a user for a session on its own.
+root and the operators, apart from services you let a user open with
+[`[daemon.open]`](config.md#daemon). Commands that work on the config directory, like
+`starmole allow`, `starmole cert install` and `starmole net sign`, use `/etc/starmole` when you
+have no directory of your own, and need `sudo` to read or change it. Rules there need `--as`: a
+root daemon never picks a user for a session on its own.
 
 On NixOS, use the module with `runAsRoot = true` (see [Nix](nix.md)).
 

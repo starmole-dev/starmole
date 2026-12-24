@@ -343,4 +343,5 @@ The daemon's socket is `$XDG_RUNTIME_DIR/starmole/daemon.sock`, or
 its user can open it. A system daemon (as root, or as a service user like the NixOS
 module's) listens on `/var/run/starmole/daemon.sock`, which every local user can open; it
 asks the kernel who is on the other end of each connection and lets only root and the
-`[daemon] operators` do more than look.
+`[daemon] operators` do more than look. Users under `[daemon.open]` can also open the
+services listed for them.

@@ -314,6 +314,16 @@ impl Config {
         for user in &self.daemon.operators {
             check_user_name(user).context("[daemon] operators")?;
         }
+        for (user, services) in &self.daemon.open {
+            check_user_name(user).context("[daemon.open]")?;
+            for service in services {
+                if !is_name(service) {
+                    bail!(
+                        "[daemon.open] {user}: {service:?} isn't a service name, like \"grafana\""
+                    );
+                }
+            }
+        }
         if !self.allow.is_empty() && self.network.id.is_none() {
             bail!("[[allow]] needs [network] id, which certificates are checked against");
         }
@@ -503,13 +513,17 @@ pub struct PeerConfig {
 }
 
 /// The daemon itself.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     /// Local users who may use and change the daemon, besides root and the user it runs
-    /// as. Anyone else may only ask for its status.
+    /// as. Anyone else may only look, apart from what `open` lets them do.
     #[serde(default)]
     pub operators: Vec<String>,
+    /// Local users who may open services on other machines, and which, but not change the
+    /// daemon or open anything else.
+    #[serde(default)]
+    pub open: BTreeMap<String, Vec<String>>,
 }
 
 /// How this node gets its own credential.
@@ -1077,6 +1091,9 @@ mod tests {
             [daemon]
             operators = ["alice"]
 
+            [daemon.open]
+            monitor = ["grafana", "ssh"]
+
             [[allow]]
             from = ["tag:admin"]
             caps = ["shell"]
@@ -1097,6 +1114,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(c.daemon.operators, ["alice"]);
+        assert_eq!(c.daemon.open["monitor"], ["grafana", "ssh"]);
         assert_eq!(c.allow[0].users, ["alice", "root"]);
         assert!(c.allow[1].users.is_empty());
         assert_eq!(c.peers[0].users, ["ci"]);
@@ -1131,6 +1149,21 @@ mod tests {
                 r#"[daemon]
                 operators = ["a b"]"#,
                 "operators",
+            ),
+            (
+                r#"[daemon.open]
+                "a b" = ["grafana"]"#,
+                "[daemon.open]",
+            ),
+            (
+                r#"[daemon.open]
+                monitor = ["*"]"#,
+                "isn't a service name",
+            ),
+            (
+                r#"[daemon.open]
+                monitor = ["service:grafana"]"#,
+                "isn't a service name",
             ),
         ] {
             let err = Config::parse(&format!("[network]\nid = \"{net}\"\n{toml}\n")).unwrap_err();

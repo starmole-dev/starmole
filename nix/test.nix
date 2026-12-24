@@ -1,7 +1,7 @@
 # Two VMs on one LAN: `a` runs the daemon as root, `b` as the starmole service user with
 # CAP_NET_ADMIN and a generated config. Checks that both bring up the tun device, that b's
-# socket is open to an operator, that the tun carries traffic, and that restarting the daemon
-# leaves what a session started running.
+# socket is open to an operator and lets another user open only their services, that the tun
+# carries traffic, and that restarting the daemon leaves what a session started running.
 { self, pkgs }:
 
 let
@@ -16,7 +16,7 @@ let
   };
   network = "7ca5019ecf81bf9a8421f25c42ecf5c9e82364a412ccfc3046325f90dcd9e8f2";
 
-  settings = peer: n: {
+  settings = me: peer: n: {
     network = {
       id = network;
       relays = [ ];
@@ -34,13 +34,23 @@ let
         caps = [
           "tun"
           "exec"
+          "service:*"
         ];
         as = [ "alice" ];
         ipv4 = "100.64.0.${toString (3 - n)}";
         addrs = [ "192.168.1.${toString (3 - n)}:4433" ];
       }
+      # Without a certificate a machine only knows itself like this, for its own services.
+      {
+        name = me;
+        node = ids.${me};
+        caps = [ "service:*" ];
+      }
     ];
     daemon.operators = [ "alice" ];
+    daemon.open.monitor = [ "motd" ];
+    services.motd.connect = "/run/motd.sock";
+    services.other.connect = "/run/motd.sock";
   };
 
   node = me: peer: n: extra: {
@@ -52,11 +62,24 @@ let
       }
     ];
     users.users.alice.isNormalUser = true;
+    users.users.monitor.isNormalUser = true;
+    users.users.mallory.isNormalUser = true;
+    systemd.sockets.motd = {
+      wantedBy = [ "sockets.target" ];
+      socketConfig = {
+        ListenStream = "/run/motd.sock";
+        Accept = true;
+      };
+    };
+    systemd.services."motd@".serviceConfig = {
+      ExecStart = "${pkgs.coreutils}/bin/echo hello from ${me}";
+      StandardOutput = "socket";
+    };
     services.starmole = {
       enable = true;
       tun = true;
       openFirewall = true;
-      settings = settings peer n;
+      settings = settings me peer n;
     }
     // extra;
     # Fixed identities, so each side's config can name the other.
@@ -94,6 +117,24 @@ pkgs.testers.runNixOSTest {
     with subtest("operators reach the system daemon's socket"):
         b.succeed("su alice -c 'starmole status'")
         b.succeed("su alice -c 'starmole reload'")
+
+    with subtest("a user in [daemon.open] opens their services and nothing else"):
+        def refused(user, command, why):
+            out = b.fail(f"su {user} -c '{command}' 2>&1 </dev/null")
+            assert why in out, out
+
+        b.wait_until_succeeds("starmole ping -c 1 a", timeout=60)
+        listed = b.succeed("su monitor -c 'starmole services a --json'")
+        assert '"motd"' in listed and '"other"' in listed, listed
+        for machine in ["a", "b"]:
+            opened = b.succeed(f"su monitor -c 'starmole open --stdio {machine}/motd' </dev/null")
+            assert f"hello from {machine}" in opened, opened
+            refused("monitor", f"starmole open --stdio {machine}/other", "[daemon.open]")
+        refused("monitor", "starmole exec a -- true", "operators may do that")
+        refused("monitor", "starmole reload", "operators may do that")
+        refused("monitor", "starmole log", "operators may do that")
+        refused("mallory", "starmole services a", "[daemon.open]")
+        b.succeed("su alice -c 'starmole open --stdio a/other' </dev/null")
 
     with subtest("the tun carries traffic"):
         b.wait_until_succeeds("ping -c 1 -W 1 100.64.0.1", timeout=60)

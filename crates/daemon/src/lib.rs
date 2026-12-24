@@ -32,7 +32,7 @@ use iroh::protocol::{DynProtocolHandler, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use starmole_core::addr::overlay_addr;
 use starmole_core::cert::{self, Chain, Claims, Member, Revocations};
-use starmole_core::config::{AddressLookup, ExchangeConfig};
+use starmole_core::config::{AddressLookup, DaemonConfig, ExchangeConfig};
 pub use starmole_core::config::{Config, ConfigDir};
 use starmole_core::congestion::Congestion;
 use starmole_core::echo::{self, Echo, PathKind};
@@ -855,17 +855,16 @@ impl Inner {
             .context("timed out waiting for request")??
             .context("no request")?;
 
-        let operators = self
+        let config = self
             .config
             .read()
             .expect("config lock poisoned")
             .daemon
-            .operators
             .clone();
-        if !permitted(&request, uid, starmole_core::euid(), &operators) {
+        let rights = Rights::of(uid, starmole_core::euid(), config);
+        if !rights.permit(&request) {
             tracing::warn!(uid, "refused a request from a local user");
-            let refusal = "only root, the daemon's own user and [daemon] operators may do that";
-            write_frame(&mut stream, &Response::Error(refusal.into())).await?;
+            write_frame(&mut stream, &Response::Error(refusal(&request).into())).await?;
             return Ok(());
         }
 
@@ -878,10 +877,17 @@ impl Inner {
                     services: self.services.clone(),
                     policy: self.policy.clone(),
                 };
-                return server.serve(self.endpoint.id(), stream).await;
+                let me = self.endpoint.id();
+                let Rights::Open { user, services } = &rights else {
+                    return server.serve(me, stream).await;
+                };
+                return match services::allowed_request(&mut stream, user, services).await? {
+                    Some(request) => server.answer(me, request, stream).await,
+                    None => Ok(()),
+                };
             }
             let opened = self.open_stream(&peer, &alpn).await;
-            let (conn, send, recv) = match opened {
+            let (conn, mut send, recv) = match opened {
                 Ok(opened) => opened,
                 Err(e) => {
                     tracing::warn!(
@@ -894,6 +900,13 @@ impl Inner {
                 }
             };
             write_frame(&mut stream, &Response::StreamOpened).await?;
+            if let Rights::Open { user, services } = &rights {
+                let Some(request) = services::allowed_request(&mut stream, user, services).await?
+                else {
+                    return Ok(());
+                };
+                write_frame(&mut send, &request).await?;
+            }
             return splice(stream, &conn, send, recv).await;
         }
 
@@ -1418,8 +1431,7 @@ impl Inner {
             ),
             Err(e) => match e.downcast_ref::<membership::Refused>() {
                 Some(membership::Refused(why)) => {
-                    // The peer chose this text: keep it short and free of terminal escapes.
-                    let why: String = why.chars().filter(|c| !c.is_control()).take(200).collect();
+                    let why = services::printable(why);
                     format!(
                         "{name} turned this machine away: {why}. `starmole cert show` shows this \
                          machine's certificate."
@@ -1818,7 +1830,7 @@ async fn splice(
 /// Binds the CLI socket, replacing a stale socket from a previous run. It's private to
 /// the daemon's user, or, for a system daemon (one running as root, or one bound to
 /// [`ipc::SYSTEM_SOCKET`] as a service user), open to every local user, who may each do
-/// what [`permitted`] allows.
+/// what their [`Rights`] allow.
 pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
     let shared = starmole_core::is_root() || path == Path::new(ipc::SYSTEM_SOCKET);
     // Only a directory made here gets a mode: an existing one, like a home directory someone
@@ -1872,39 +1884,76 @@ fn log_frames(entries: &[audit::Entry]) -> Vec<Vec<String>> {
     frames
 }
 
-/// Whether a client running as `uid` may make `request`. Root, the daemon's own user
-/// (`me`) and `operators` may do anything; others may only look.
-fn permitted(request: &Request, uid: u32, me: u32, operators: &[String]) -> bool {
-    let looks_only = match request {
-        Request::Status
-        | Request::Ping { .. }
-        | Request::WhyRelayed { .. }
-        | Request::Policy
-        | Request::Signed
-        | Request::IssuedBy { .. }
-        | Request::Resolve { .. }
-        | Request::CertEnd { .. } => true,
-        Request::OpenStream { .. }
-        | Request::Reload
-        | Request::TunUp
-        | Request::TunDown
-        | Request::Invite(_)
-        | Request::Retag { .. }
-        | Request::Join { .. }
-        | Request::Log { .. }
-        | Request::FollowLog { .. }
-        | Request::Install { .. }
-        | Request::Refresh
-        | Request::WhyRefused { .. }
-        | Request::Access
-        | Request::Publish { .. } => false,
-    };
-    looks_only
-        || uid == 0
-        || uid == me
-        || operators
-            .iter()
-            .any(|name| Account::by_name(name).is_ok_and(|account| account.uid == uid))
+/// What a local user may ask of the daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Rights {
+    /// Anything: root, the daemon's own user and `[daemon] operators`.
+    All,
+    /// Look, and open these services, from `[daemon.open]`.
+    Open { user: String, services: Vec<String> },
+    /// Only look.
+    Look,
+}
+
+impl Rights {
+    /// Those of a client running as `uid`, with the daemon running as `me`.
+    fn of(uid: u32, me: u32, config: DaemonConfig) -> Self {
+        let is_client = |name: &str| Account::by_name(name).is_ok_and(|account| account.uid == uid);
+        if uid == 0 || uid == me || config.operators.iter().any(|name| is_client(name)) {
+            return Self::All;
+        }
+        config
+            .open
+            .into_iter()
+            .find(|(user, _)| is_client(user))
+            .map_or(Self::Look, |(user, services)| Self::Open { user, services })
+    }
+
+    /// Whether they cover `request`. A stream for [`Rights::Open`] still has to ask for one
+    /// of its services: see [`services::allowed_request`].
+    fn permit(&self, request: &Request) -> bool {
+        match request {
+            Request::Status
+            | Request::Ping { .. }
+            | Request::WhyRelayed { .. }
+            | Request::Policy
+            | Request::Signed
+            | Request::IssuedBy { .. }
+            | Request::Resolve { .. }
+            | Request::CertEnd { .. } => true,
+            // Shell, exec and forwards are streams too, on other protocols.
+            Request::OpenStream { alpn, .. } => match self {
+                Self::All => true,
+                Self::Open { .. } => alpn == services::ALPN,
+                Self::Look => false,
+            },
+            // Asked after a stream failed.
+            Request::WhyRefused { .. } => *self != Self::Look,
+            Request::Reload
+            | Request::TunUp
+            | Request::TunDown
+            | Request::Invite(_)
+            | Request::Retag { .. }
+            | Request::Join { .. }
+            | Request::Log { .. }
+            | Request::FollowLog { .. }
+            | Request::Install { .. }
+            | Request::Refresh
+            | Request::Access
+            | Request::Publish { .. } => *self == Self::All,
+        }
+    }
+}
+
+/// What a local user without the [`Rights`] for `request` is told.
+fn refusal(request: &Request) -> &'static str {
+    match request {
+        Request::OpenStream { alpn, .. } if alpn == services::ALPN => {
+            "only root, the daemon's own user, [daemon] operators and users with services under \
+             [daemon.open] may do that"
+        }
+        _ => "only root, the daemon's own user and [daemon] operators may do that",
+    }
 }
 
 /// The systemd credential with this node's key, for `LoadCredentialEncrypted=`.
@@ -2045,43 +2094,104 @@ mod tests {
     }
 
     #[test]
-    fn who_may_use_the_socket() {
+    fn whose_rights_are_whose() {
         let me = Account::current().unwrap();
         let (daemon, stranger) = (me.uid + 1, me.uid + 2);
-        let operators = [me.name.clone()];
+        let config = |operators: &[&str], open: &[&str]| DaemonConfig {
+            operators: operators.iter().map(ToString::to_string).collect(),
+            open: open
+                .iter()
+                .map(|user| (user.to_string(), vec!["grafana".to_string()]))
+                .collect(),
+        };
+        let name = me.name.as_str();
+        let of = |uid, config| Rights::of(uid, daemon, config);
+
+        assert_eq!(of(0, config(&[], &[])), Rights::All, "root");
+        assert_eq!(of(daemon, config(&[], &[])), Rights::All, "the daemon's");
+        assert_eq!(of(me.uid, config(&[name], &[])), Rights::All, "operator");
+        assert_eq!(of(me.uid, config(&[name], &[name])), Rights::All, "both");
+        assert_eq!(
+            of(me.uid, config(&[], &["no-such-user", name])),
+            Rights::Open {
+                user: me.name.clone(),
+                services: vec!["grafana".into()]
+            }
+        );
+        assert_eq!(of(me.uid, config(&[], &[])), Rights::Look, "not listed");
+        assert_eq!(of(stranger, config(&[name], &[name])), Rights::Look);
+        assert_eq!(
+            of(stranger, config(&["no-such-user"], &["no-such-user"])),
+            Rights::Look
+        );
+    }
+
+    #[test]
+    fn what_rights_permit() {
+        let open = Rights::Open {
+            user: "monitor".into(),
+            services: vec!["grafana".into()],
+        };
+        let stream = |alpn: &[u8]| Request::OpenStream {
+            peer: "home".into(),
+            alpn: alpn.to_vec(),
+        };
         let ping = Request::Ping {
             peer: "home".into(),
             seq: 1,
         };
-        let open = Request::OpenStream {
-            peer: "home".into(),
-            alpn: b"starmole/shell/1".to_vec(),
-        };
         for looks in [&Request::Status, &ping] {
-            assert!(permitted(looks, stranger, daemon, &[]), "anyone may look");
+            for rights in [&Rights::All, &open, &Rights::Look] {
+                assert!(rights.permit(looks), "{rights:?}: {looks:?}");
+            }
         }
-        // The connection log says who connected, so it's not for everyone either.
-        let log = Request::Log { limit: 10 };
-        let follow = Request::FollowLog { limit: 10 };
-        let install = Request::Install {
-            text: String::new(),
+        let why = Request::WhyRefused {
+            peer: "home".into(),
         };
+        for opens in [&stream(services::ALPN), &why] {
+            assert!(Rights::All.permit(opens));
+            assert!(open.permit(opens), "{opens:?}");
+            assert!(!Rights::Look.permit(opens), "{opens:?}");
+        }
         for changes in [
-            &open,
-            &Request::Reload,
-            &Request::TunUp,
-            &log,
-            &follow,
-            &install,
+            stream(starmole_proto_shell::ALPN),
+            stream(starmole_proto_shell::exec::ALPN),
+            stream(starmole_proto_fwd::ALPN),
+            stream(membership::ALPN),
+            Request::Reload,
+            Request::Refresh,
+            Request::Access,
+            Request::TunUp,
+            Request::TunDown,
+            Request::Join {
+                token: String::new(),
+            },
+            Request::Retag {
+                node: String::new(),
+                tags: Vec::new(),
+            },
+            // The connection log says who connected, so it's not for everyone either.
+            Request::Log { limit: 10 },
+            Request::FollowLog { limit: 10 },
+            Request::Install {
+                text: String::new(),
+            },
         ] {
-            assert!(!permitted(changes, stranger, daemon, &operators));
-            assert!(permitted(changes, 0, daemon, &[]), "root");
-            assert!(permitted(changes, daemon, daemon, &[]), "the daemon's user");
-            assert!(
-                permitted(changes, me.uid, daemon, &operators),
-                "an operator"
-            );
-            assert!(!permitted(changes, me.uid, daemon, &[]), "not listed");
+            assert!(Rights::All.permit(&changes));
+            assert!(!open.permit(&changes), "{changes:?}");
+            assert!(!Rights::Look.permit(&changes), "{changes:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_service_points_at_daemon_open() {
+        let stream = |alpn: &[u8]| Request::OpenStream {
+            peer: "home".into(),
+            alpn: alpn.to_vec(),
+        };
+        assert!(refusal(&stream(services::ALPN)).contains("[daemon.open]"));
+        for other in [stream(starmole_proto_shell::ALPN), Request::Reload] {
+            assert!(!refusal(&other).contains("[daemon.open]"), "{other:?}");
         }
     }
 }

@@ -32,7 +32,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const IDENTITY_LINE_VERSION: u32 = 1;
 
 #[derive(Debug, Serialize, Deserialize)]
-enum Request {
+pub(crate) enum Request {
     Open(String),
     List,
 }
@@ -46,6 +46,9 @@ enum Reply {
     /// The service exists and the peer may open it, but it couldn't be reached.
     Unreachable(String),
     List(Vec<String>),
+    /// The daemon's answer to its own local user, who may not open that service. Peers
+    /// never send it.
+    Refused(String),
 }
 
 /// The services in config, swapped on reload.
@@ -80,13 +83,17 @@ impl ServiceServer {
         peer: EndpointId,
         mut stream: impl AsyncRead + AsyncWrite + Unpin,
     ) -> Result<()> {
-        let request: Request = tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            read_frame_within(&mut stream, STRANGER_FRAME),
-        )
-        .await
-        .context("timed out waiting for a service request")??
-        .context("stream closed before a service request")?;
+        let request = read_request(&mut stream).await?;
+        self.answer(peer, request, stream).await
+    }
+
+    /// Answers `request`, already read from `stream`.
+    pub(crate) async fn answer(
+        &self,
+        peer: EndpointId,
+        request: Request,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    ) -> Result<()> {
         let name = match request {
             Request::List => {
                 let names = self.offered(&peer);
@@ -189,6 +196,36 @@ impl ServiceServer {
     }
 }
 
+async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Result<Request> {
+    tokio::time::timeout(REQUEST_TIMEOUT, read_frame_within(stream, STRANGER_FRAME))
+        .await
+        .context("timed out waiting for a service request")??
+        .context("stream closed before a service request")
+}
+
+/// The request on `stream` from local user `user`, who may list a peer's services but only
+/// open those in `allowed`. `None` when it was for another one and has been refused.
+pub(crate) async fn allowed_request(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    user: &str,
+    allowed: &[String],
+) -> Result<Option<Request>> {
+    let request = read_request(stream).await?;
+    match &request {
+        Request::Open(name) if !allowed.contains(name) => {
+            tracing::warn!(user, service = ?name, "refused a service to a local user");
+            let why = format!(
+                "{user} may not open {name:?} here: add it to {user}'s services under \
+                 [daemon.open] in config.toml"
+            );
+            write_frame(stream, &Reply::Refused(why)).await?;
+            stream.shutdown().await?;
+            Ok(None)
+        }
+        Request::Open(_) | Request::List => Ok(Some(request)),
+    }
+}
+
 async fn unreachable(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     error: std::io::Error,
@@ -198,13 +235,19 @@ async fn unreachable(
     Ok(())
 }
 
+/// `text`, which a peer chose, kept short and free of terminal escapes.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
 /// Asks the peer on `stream` for service `name`. On success the stream is the service's.
 pub async fn open<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, name: &str) -> Result<()> {
     write_frame(stream, &Request::Open(name.to_string())).await?;
     match read_frame(stream).await? {
         Some(Reply::Opened) => Ok(()),
         Some(Reply::NotOffered) => bail!("no service called {name} is offered to this machine"),
-        Some(Reply::Unreachable(why)) => bail!("{name} isn't running there: {why}"),
+        Some(Reply::Unreachable(why)) => bail!("{name} isn't running there: {}", printable(&why)),
+        Some(Reply::Refused(why)) => bail!("{}", printable(&why)),
         Some(Reply::List(_)) | None => bail!("the peer closed the stream without opening {name}"),
     }
 }
@@ -215,5 +258,80 @@ pub async fn list<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Result<V
     match read_frame(stream).await? {
         Some(Reply::List(names)) => Ok(names),
         _ => bail!("the peer didn't list its services"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What [`allowed_request`] lets through of `asked`, from a user who may open `grafana`,
+    /// and what it answered.
+    async fn ask(asked: &Request) -> (Option<Request>, Option<Reply>) {
+        let (mut client, mut daemon) = tokio::io::duplex(1024);
+        write_frame(&mut client, asked).await.unwrap();
+        let passed = allowed_request(&mut daemon, "monitor", &["grafana".into()])
+            .await
+            .unwrap();
+        drop(daemon);
+        (passed, read_frame(&mut client).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_lists_services_and_opens_theirs() {
+        let (passed, answer) = ask(&Request::List).await;
+        assert!(matches!(passed, Some(Request::List)));
+        assert!(answer.is_none(), "{answer:?}");
+
+        let (passed, answer) = ask(&Request::Open("grafana".into())).await;
+        assert!(matches!(passed, Some(Request::Open(name)) if name == "grafana"));
+        assert!(answer.is_none(), "{answer:?}");
+    }
+
+    #[tokio::test]
+    async fn a_limited_user_is_told_why_another_service_is_refused() {
+        for other in ["ssh", "Grafana", "grafana2", ""] {
+            let (passed, answer) = ask(&Request::Open(other.into())).await;
+            assert!(passed.is_none(), "{other:?} went through");
+            let Some(Reply::Refused(why)) = answer else {
+                panic!("{answer:?}");
+            };
+            assert!(
+                why.contains("monitor") && why.contains("[daemon.open]"),
+                "{why}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peers_reason_cant_write_to_the_terminal() {
+        let why = format!("\u{1b}[2Jgone\n{}", "x".repeat(500));
+        for reply in [Reply::Refused(why.clone()), Reply::Unreachable(why)] {
+            let (mut client, mut peer) = tokio::io::duplex(4096);
+            write_frame(&mut peer, &reply).await.unwrap();
+            let err = open(&mut client, "grafana").await.unwrap_err().to_string();
+            assert!(err.contains("gone"), "{err:?}");
+            assert!(!err.contains(char::is_control), "{err:?}");
+            assert!(err.len() < 300, "{err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_request_is_read_from_a_limited_user() {
+        let (mut client, mut daemon) = tokio::io::duplex(1024);
+        write_frame(&mut client, &Request::Open("grafana".into()))
+            .await
+            .unwrap();
+        client.write_all(b"for the service").await.unwrap();
+        drop(client);
+        allowed_request(&mut daemon, "monitor", &["grafana".into()])
+            .await
+            .unwrap()
+            .unwrap();
+        let mut rest = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut daemon, &mut rest)
+            .await
+            .unwrap();
+        assert_eq!(rest, b"for the service");
     }
 }
