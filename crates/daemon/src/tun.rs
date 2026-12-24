@@ -142,6 +142,13 @@ impl Tun {
         }
     }
 
+    /// Whether a peer the device routes to may no longer use it. See [`Engine::rights_ended`].
+    pub(crate) fn rights_ended(&self) -> bool {
+        self.lock()
+            .as_ref()
+            .is_some_and(|running| running.engine.rights_ended())
+    }
+
     pub(crate) async fn down(&self) {
         let _changing = self.changing.lock().await;
         self.stop().await;

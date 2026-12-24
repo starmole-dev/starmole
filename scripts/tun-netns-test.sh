@@ -305,6 +305,24 @@ if [[ $TUN_TEST_USERS == 1 ]]; then
   pass "other local users may look at a root daemon but not change it"
 fi
 
+# From here c only lets a use tun by a signed rule with a time limit.
+sed -i 's/^caps = \["tun"\]$/caps = ["exec"]/' "$tmp/c/config.toml"
+printf '\n[policy]\nsigned_rules = true\n' >> "$tmp/c/config.toml"
+xc reload >/dev/null 2>&1 || fail "c reload with signed rules"
+c_routes_a() { xc status | grep -q -- "-> a$"; }
+if c_routes_a; then fail "c still routes to a without a rule"; fi
+xa net rules add --on name:c --from tag:admin --caps tun --for 8s >/dev/null 2>&1 || fail "signing a tun rule"
+wait_until "c's route to a by the signed rule" c_routes_a
+in_c ping -6 -c 1 -W 2 "$(xa id | awk '/^overlay/ {print $2}')" >/dev/null || fail "ping6 c -> a by the signed rule"
+sleep 9
+if c_routes_a; then fail "c's route to a outlived the rule for it"; fi
+if in_c ping -6 -c 1 -W 1 "$(xa id | awk '/^overlay/ {print $2}')" >/dev/null 2>&1; then fail "the tunnel outlived the rule for it"; fi
+if ping -6 -c 1 -W 1 "$c_overlay" >/dev/null 2>&1; then fail "ping6 c still works after its rule ended"; fi
+pass "a signed rule with a time limit takes the tunnel with it when it ends"
+sed -i 's/^caps = \["exec"\]$/caps = ["tun"]/' "$tmp/c/config.toml"
+xc reload >/dev/null 2>&1 || fail "c reload with tun again"
+wait_until "ping6 c again" ping -6 -c 1 -W 1 "$c_overlay"
+
 xa revoke c >/dev/null 2>&1 || fail "revoke c"
 if ping -6 -c 1 -W 1 "$c_overlay" >/dev/null 2>&1; then fail "ping6 c still works after revoking it"; fi
 pass "c unreachable once revoked"

@@ -1,5 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use starmole_core::addr::overlay_addr;
 use starmole_core::config::{AcceptRoutes, Config};
 use starmole_core::network::NetworkId;
-use starmole_core::policy::AllowlistPolicy;
+use starmole_core::policy::{AllowlistPolicy, Capability, Policy};
 use starmole_core::testing::{bind, bind_with, loopback_addr};
 use starmole_proto_tun::engine::{Dialer, Engine, EngineConfig, Peer, RouteEvent, RouteHook};
 use starmole_proto_tun::frag::Packet;
@@ -84,9 +84,32 @@ impl Node {
     }
 }
 
+/// Rules that end without the engine being told, as signed ones with a time limit do.
+#[derive(Debug)]
+struct Ending {
+    rules: AllowlistPolicy,
+    ended: Arc<AtomicBool>,
+}
+
+impl Policy for Ending {
+    fn is_member(&self, peer: &EndpointId) -> bool {
+        self.rules.is_member(peer)
+    }
+
+    fn authorize(&self, peer: &EndpointId, cap: &Capability) -> bool {
+        !self.ended.load(Ordering::Relaxed) && self.rules.authorize(peer, cap)
+    }
+
+    fn users(&self, peer: &EndpointId, cap: &Capability) -> Vec<String> {
+        self.rules.users(peer, cap)
+    }
+}
+
 struct Setup {
     a_caps: &'static str,
     b_caps: &'static str,
+    /// Set once A's rules no longer allow anything, as when they were for a limited time.
+    a_rules_ended: Arc<AtomicBool>,
     a_accepts_routes: AcceptRoutes,
     /// Networks A is directly on.
     a_connected: Arc<Mutex<Vec<IpNet>>>,
@@ -104,6 +127,7 @@ impl Default for Setup {
         Self {
             a_caps: r#"["tun"]"#,
             b_caps: r#"["tun"]"#,
+            a_rules_ended: Arc::default(),
             a_accepts_routes: AcceptRoutes::Safe,
             a_connected: Arc::default(),
             a_max_datagram: None,
@@ -231,7 +255,10 @@ async fn pair(setup: Setup) -> (Node, Node) {
                 let connected = setup.a_connected.clone();
                 move || connected.lock().unwrap().clone()
             }),
-            policy: Arc::new(a_policy),
+            policy: Arc::new(Ending {
+                rules: a_policy,
+                ended: setup.a_rules_ended.clone(),
+            }),
             dialer: dialer(&a_ep, Some(loopback_addr(&b_ep))),
             on_route: a_hook,
             max_datagram: setup.a_max_datagram,
@@ -617,6 +644,45 @@ async fn peers_can_change_while_running() {
     let events = a.routes.lock().unwrap().len();
     a.engine.set_peers(vec![b_peer.clone()]);
     assert_eq!(a.routes.lock().unwrap().len(), events);
+}
+
+#[tokio::test]
+async fn a_rule_that_ends_takes_the_tunnel_this_side_dialed() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let (a, mut b) = pair(Setup {
+        a_rules_ended: ended.clone(),
+        ..Setup::default()
+    })
+    .await;
+    connect_and_settle(&a, &mut b).await;
+    assert!(!a.engine.rights_ended());
+
+    ended.store(true, Ordering::Relaxed);
+    assert!(a.engine.rights_ended());
+    let b_peer = peer(b.router.endpoint().id(), b.overlay, Some(b.ipv4), &[SUBNET]);
+    a.engine.set_peers(vec![b_peer]);
+    wait_for(|| a.engine.links().is_empty() && b.engine.links().is_empty()).await;
+    assert_eq!(a.engine.routes(), []);
+    assert!(!a.engine.rights_ended(), "nothing is left to take");
+    // Traffic doesn't bring it back.
+    a.send
+        .send(packet(a.overlay.into(), b.overlay.into(), b"x"))
+        .await
+        .unwrap();
+    b.expect_nothing().await;
+}
+
+#[tokio::test]
+async fn a_route_nobody_connected_to_ends_with_its_rule_too() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let (a, _b) = pair(Setup {
+        a_rules_ended: ended.clone(),
+        ..Setup::default()
+    })
+    .await;
+    assert!(a.engine.links().is_empty() && !a.engine.rights_ended());
+    ended.store(true, Ordering::Relaxed);
+    assert!(a.engine.rights_ended());
 }
 
 #[tokio::test]

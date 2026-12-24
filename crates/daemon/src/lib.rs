@@ -690,7 +690,7 @@ fn watch_certs(inner: Weak<Inner>, mut changes: tokio::sync::watch::Receiver<u64
             if changed {
                 inner.certs_changed();
             } else {
-                inner.close_unentitled();
+                inner.time_passed();
             }
         }
     }))
@@ -1190,6 +1190,16 @@ impl Inner {
             .map_or(ENTITLED_CHECK, |end| {
                 Duration::from_secs(end - now).min(ENTITLED_CHECK)
             })
+    }
+
+    /// Ends what peers could do until now and no longer can, without anything new arriving. The
+    /// tun device is only told when somebody lost it: being told also dials every peer.
+    fn time_passed(&self) {
+        if self.tun.rights_ended() {
+            self.certs_changed();
+        } else {
+            self.close_unentitled();
+        }
     }
 
     /// Closes the connections peers opened here for something they may no longer do: a

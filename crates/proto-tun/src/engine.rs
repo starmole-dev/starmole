@@ -511,6 +511,14 @@ impl Engine {
         }
     }
 
+    /// Whether a peer that's routed to or connected may no longer use tun, as when time alone
+    /// ended the rule allowing it. [`Engine::set_peers`] then takes its routes and connection.
+    pub fn rights_ended(&self) -> bool {
+        let ended = |peer: &EndpointId| !self.config.policy.authorize(peer, &Capability::Tun);
+        let routed = self.hosts.lock().expect("hosts lock").clone();
+        routed.iter().any(|(_, peer)| ended(peer)) || self.links().iter().any(|l| ended(&l.peer))
+    }
+
     /// The networks this machine is on, if `accept_routes` asks.
     fn connected(&self) -> Vec<IpNet> {
         match self.config.accept_routes {
